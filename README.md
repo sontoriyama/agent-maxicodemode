@@ -62,7 +62,8 @@ Reproducible local benchmark against the pure-Node mock MCP server (including a 
 
 ## Quick Start
 
-Requires Node.js >= 20. Zero npm dependencies.
+Requires Node.js >= 20. Zero npm dependencies.  
+*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
 
 ```bash
 # Clone & verify (zero npm install needed; Linux, macOS, Windows)
@@ -70,23 +71,28 @@ git clone https://github.com/sontoriyama/agent-maxicodemode.git
 cd agent-maxicodemode
 npm test
 
-# 1. Discover tools from an existing .mcp.json (lazy-spawns only matching servers)
-node src/run.mjs --no-default-plugins --mcp-config .mcp.json --list-tools github
-
-# 2. Inline MCP server without a config file
+# 1. Discover tools from the bundled mock MCP server (or pass --mcp-config .mcp.json)
 node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
 
-# 3. Filter a previous spilled JSON output in JS without re-running tools
-node src/run.mjs -e 'return spill.read().result.filter((x) => x.status === "failed");'
+# 2. Batch 4 MCP calls in 1 turn (writes full JSON spill to .agent/out/)
+node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
+  return await mapBounded([1, 2, 3, 4], 4, (id, _i, signal) =>
+    tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })
+  );
+'
 
-# 4. Declarative CLI manifest discovery & execution
+# 3. Filter the spilled JSON from step 2 without re-running tools
+node src/run.mjs -e 'return spill.read().result.filter((x) => x.tag === "b");'
+
+# 4. Declarative CLI manifest discovery
 node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
 ```
 
-### CLI Flags & Environment Variables
+### CLI Modes, Flags & Environment Variables
 
+- `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `run({ tools, args, mapBounded, spill })` or a default function (supports relative `./` imports).
 - `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson`, `spill` in scope).
-- `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin` (note: ESM snippets via `data:` URL do not support relative `./` imports; use file mode `<program.mjs>` for local imports).
+- `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin` (ESM snippets via `data:` URL do not support relative `./` imports; use `<program.mjs>` for local imports).
 - `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config.
 - `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
