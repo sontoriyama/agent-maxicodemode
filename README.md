@@ -38,7 +38,7 @@ Even when a harness supports deferred MCP tool loading, direct tool-by-tool call
 1. **The N+1 round-trip tax:** Chaining 6–20 MCP or CLI calls burns turns, latency, and repeated approval prompts.
 2. **Context rot from intermediate payloads:** Dumping raw JSON from every intermediate call into the context window inflates token costs and degrades reasoning.
 
-**`agent-maxicodemode` brings local Code Mode to any agent that can run `node`** (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider) — no cloud sandbox, no daemon, zero npm dependencies:
+**How it solves both:**
 
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files required:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
@@ -54,18 +54,20 @@ Reproducible local benchmark against the pure-Node mock MCP server (including a 
 
 | Scenario | Direct tool calls | `agent-maxicodemode` | Winner |
 | :--- | :---: | :---: | :--- |
-| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~62 ms \| ~56 tok | **1 turn** \| ~132 ms \| ~49 tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
-| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~339 ms \| ~20 tok | **1 turn** \| **~178 ms** \| ~44 tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
-| 3. Single 1-step MCP call | **1 turn \| ~56 ms \| ~6 tok** | 1 turn \| ~131 ms \| ~48 tok | **Direct call** (lower startup overhead) |
+| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~62 ms \| ~56 stdout tok | **1 turn** \| ~132 ms \| ~49 stdout tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
+| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~339 ms \| ~20 stdout tok | **1 turn** \| **~178 ms** \| ~44 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
+| 3. Single 1-step MCP call | **1 turn \| ~56 ms \| ~6 stdout tok** | 1 turn \| ~131 ms \| ~48 stdout tok | **Direct call** (lower startup overhead) |
 
-*Note: wall-clock times above measure local Node process + IPC only; in real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt tokens.*
+*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures only returned payload bytes (including the runner's ~40-token JSON envelope). In real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt/history tokens.*
 
 ## Quick Start
 
 Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Run tests (Linux, macOS, Windows)
+# Clone & verify (zero npm install needed; Linux, macOS, Windows)
+git clone https://github.com/sontoriyama/agent-maxicodemode.git
+cd agent-maxicodemode
 npm test
 
 # 1. Discover tools from an existing .mcp.json (lazy-spawns only matching servers)
@@ -94,7 +96,7 @@ node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --
 
 ## Agent Integration
 
-Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, Cursor, Codex, Antigravity) or copy its rules into your `AGENTS.md`.
+Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider) or copy its rules into your `AGENTS.md`.
 
 ## Credits
 
