@@ -17,11 +17,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (bounded to 256 ids) remembers cancellations for ids that have not registered yet.
 - **CI `pack-smoke` could never pass:** the job grepped `'"name": "run_code"'` against the server's compact
   JSON, which has no space after the colon. The greps now tolerate whitespace (`"name"\s*:\s*"run_code"`).
+- **`read_spill` rejected the path it had just handed out on macOS.** `resolveSpillTarget` realpath'd
+  `CODEMODE_OUT_DIR` and compared the resolved target against a lexical path built from an envelope that
+  carries the directory **as configured**. On macOS `os.tmpdir()` lives under `/var`, a symlink to
+  `/private/var`, so every `read_spill({ path })` after a spill failed with
+  `spill.read path must stay inside CODEMODE_OUT_DIR`. The lexical containment check now accepts the
+  configured base and its realpath; the symlink-traversal guard still resolves and checks against the single
+  real base, so no escape becomes reachable.
 
 ### Tests
 
 - New deterministic regression test: one stdin chunk carrying a `run_code`, a queued `run_code` and the
   cancellation. It fails without the fix and passes with it.
+- Regression test for the spill-path case above, using a symlinked/junctioned output prefix (skipped where
+  directory symlinks are unavailable).
 
 ## [0.4.0] - 2026-12-06
 

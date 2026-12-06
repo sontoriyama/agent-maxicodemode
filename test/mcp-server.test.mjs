@@ -541,6 +541,49 @@ test('read_spill rejects non-regular files and symlinks that escape CODEMODE_OUT
   }
 });
 
+test('read_spill works when CODEMODE_OUT_DIR is reached through a symlinked prefix', async (t) => {
+  // Mirrors macOS, where os.tmpdir() lives under /var (a symlink to
+  // /private/var): the envelope carries the configured path while realpath
+  // rewrites it, and read_spill must accept the path it just handed out.
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-spill-link-'));
+  const realDir = join(dir, 'real');
+  const linkDir = join(dir, 'link');
+  mkdirSync(realDir, { recursive: true });
+  try {
+    symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    t.skip(`directory symlinks unavailable: ${err.code || err.message}`);
+    return;
+  }
+  const outDir = join(linkDir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return { payload: "Y".repeat(900) };' },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.ok(envelope.spill?.path, 'oversized envelope must carry spill.path');
+    const full = readFileSync(envelope.spill.path, 'utf8');
+
+    const pageMsg = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, offset: 0, maxChars: 200 },
+    }).promise;
+    assert.notEqual(pageMsg.result.isError, true, pageMsg.result.content[0].text);
+    const page = JSON.parse(pageMsg.result.content[0].text);
+    assert.equal(page.totalChars, full.length);
+    assert.equal(page.text, full.slice(0, 200));
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('an oversized catalog is truncated and list_tools is exposed as the escape hatch', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-big-'));
   const srv = startServer(

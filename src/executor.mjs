@@ -143,8 +143,15 @@ function resolveSpillTarget(baseDir, nameOrPath) {
 
   // Reject lexical escapes (`..`, bare `.`) before touching the filesystem so
   // the error message stays stable, then resolve symlinks and re-check.
-  const lexical = resolve(baseReal, String(nameOrPath));
-  if (!isInsideDir(baseReal, lexical)) {
+  //
+  // Both the configured base and its realpath are accepted lexically, because a
+  // spill path written into an envelope keeps the base as configured while
+  // `realpathSync` can rewrite it (macOS: `os.tmpdir()` lives under `/var`, a
+  // symlink to `/private/var`). The symlink-traversal guard below still checks
+  // the resolved target against the single real base, so this loosens nothing.
+  const baseLexical = resolve(baseDir);
+  const lexical = resolve(baseLexical, String(nameOrPath));
+  if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
     throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
   }
   const real = realpathSync(lexical);
