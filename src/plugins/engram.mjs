@@ -2,7 +2,8 @@
 import { assertPositiveInt, execTool, ToolCallError } from '../core.mjs';
 
 export const engram = {
-  async search({ query, project, limit = 10, all = false } = {}) {
+  async search({ query, project, limit = 10, all = false } = {}, opts) {
+    const signal = opts?.signal;
     if (typeof query !== 'string' || query.trim().length === 0) {
       throw new ToolCallError('engram.search', 'query must be a non-empty string');
     }
@@ -16,7 +17,7 @@ export const engram = {
       args.push('--project', project);
     }
     args.push('--', query);
-    return (await execTool('engram.search', 'engram', args)).trim();
+    return (await execTool('engram.search', 'engram', args, { signal })).trim();
   },
 };
 

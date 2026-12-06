@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -395,6 +395,73 @@ test('runner enforces CODEMODE_MAX_STDIN_BYTES and ignores commented export line
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     );
     assert.equal(JSON.parse(commented.stdout).result, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manifest tools forward AbortSignal via mapBounded, cancel in-flight children, and tolerate opts=null', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-abort-'));
+  const readyFile = join(dir, 'started.flag');
+  const reg = createRegistry({
+    plugins: [],
+    manifest: {
+      tools: {
+        'demo.sleep': {
+          cmd: process.execPath,
+          args: [
+            '-e',
+            'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => console.log("done"), 5000);',
+            '{{ready}}',
+          ],
+          params: { ready: { type: 'string', required: true } },
+          parse: 'text',
+        },
+        'demo.jsonEcho': {
+          cmd: process.execPath,
+          args: ['-e', 'console.log(JSON.stringify({ ok: true }))'],
+          parse: 'json',
+        },
+      },
+    },
+  });
+
+  try {
+    // opts = null must not throw TypeError
+    assert.deepEqual(await reg.call('demo.jsonEcho', {}, null), { ok: true });
+    assert.deepEqual(await reg.demo.jsonEcho({}, null), { ok: true });
+
+    // Pre-aborted signal rejects immediately on parse: 'json' branch too
+    await assert.rejects(
+      () => reg.call('demo.jsonEcho', {}, { signal: AbortSignal.abort() }),
+      ToolCallError,
+    );
+
+    // Wait for child process to actually start before triggering fail-fast abort,
+    // and verify the slow call itself rejects with ToolCallError.
+    let slowRejected = null;
+    const started = performance.now();
+    await assert.rejects(
+      () => mapBounded(['slow', 'fail'], 2, async (item, _idx, signal) => {
+        if (item === 'fail') {
+          const deadline = performance.now() + 3000;
+          while (!existsSync(readyFile) && performance.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          throw new Error('fail-fast');
+        }
+        try {
+          return await reg.call('demo.sleep', { ready: readyFile }, { signal });
+        } catch (err) {
+          slowRejected = err;
+          throw err;
+        }
+      }),
+      /fail-fast/,
+    );
+    assert.ok(existsSync(readyFile), 'child should have started before abort');
+    assert.ok(slowRejected instanceof ToolCallError, 'in-flight manifest call should reject with ToolCallError on abort');
+    assert.ok(performance.now() - started < 4000, 'manifest child process should abort well before 5s sleep');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

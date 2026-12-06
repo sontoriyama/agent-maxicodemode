@@ -19,25 +19,28 @@ export const PR_FIELDS = [
 export const ISSUE_FIELDS = ['number', 'state', 'labels', 'createdAt', 'updatedAt', 'comments'];
 
 export const gh = {
-  async prStatus({ repo, number, fields = PR_FIELDS } = {}) {
+  async prStatus({ repo, number, fields = PR_FIELDS } = {}, opts) {
+    const signal = opts?.signal;
     const validRepo = assertRepo('gh.prStatus', repo);
     const validNumber = assertPositiveInt('gh.prStatus', 'number', number);
     const validFields = assertFields('gh.prStatus', fields);
     return execJson('gh.prStatus', 'gh', [
       'pr', 'view', String(validNumber), '-R', validRepo, '--json', validFields.join(','),
-    ]);
+    ], { signal });
   },
 
-  async issueStatus({ repo, number, fields = ISSUE_FIELDS } = {}) {
+  async issueStatus({ repo, number, fields = ISSUE_FIELDS } = {}, opts) {
+    const signal = opts?.signal;
     const validRepo = assertRepo('gh.issueStatus', repo);
     const validNumber = assertPositiveInt('gh.issueStatus', 'number', number);
     const validFields = assertFields('gh.issueStatus', fields);
     return execJson('gh.issueStatus', 'gh', [
       'issue', 'view', String(validNumber), '-R', validRepo, '--json', validFields.join(','),
-    ]);
+    ], { signal });
   },
 
-  async searchPRs({ author, state = 'open', limit = 50 } = {}) {
+  async searchPRs({ author, state = 'open', limit = 50 } = {}, opts) {
+    const signal = opts?.signal;
     if (typeof author !== 'string' || (author !== '@me' && !SAFE_TOKEN_RE.test(author))) {
       throw new ToolCallError('gh.searchPRs', 'author must be @me or a valid non-flag username');
     }
@@ -51,7 +54,7 @@ export const gh = {
     ];
     if (state === 'merged') args.push('--merged');
     else if (state !== 'all') args.push('--state', state);
-    return execJson('gh.searchPRs', 'gh', args);
+    return execJson('gh.searchPRs', 'gh', args, { signal });
   },
 };
 

@@ -9,6 +9,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
+import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 export const DEFAULT_MAX_CHARS = 32000;
@@ -77,6 +78,8 @@ export function parseCliArgs(argv, env = process.env) {
     code: null,
     argsJson: undefined,
     manifestPath: env.CODEMODE_MANIFEST || null,
+    mcpConfigPath: env.CODEMODE_MCP_CONFIG || null,
+    mcpSpecs: [],
     plugins: env.CODEMODE_PLUGINS
       ? env.CODEMODE_PLUGINS.split(',').map((s) => s.trim()).filter(Boolean)
       : ['gh', 'engram'],
@@ -100,6 +103,16 @@ export function parseCliArgs(argv, env = process.env) {
       opts.manifestPath = argv[++i];
     } else if (arg.startsWith('--manifest=')) {
       opts.manifestPath = arg.slice('--manifest='.length);
+    } else if (arg === '--mcp-config') {
+      if (i + 1 >= argv.length) throw new Error('--mcp-config requires a file path');
+      opts.mcpConfigPath = argv[++i];
+    } else if (arg.startsWith('--mcp-config=')) {
+      opts.mcpConfigPath = arg.slice('--mcp-config='.length);
+    } else if (arg === '--mcp') {
+      if (i + 1 >= argv.length) throw new Error('--mcp requires "alias=command [args...]"');
+      opts.mcpSpecs.push(argv[++i]);
+    } else if (arg.startsWith('--mcp=')) {
+      opts.mcpSpecs.push(arg.slice('--mcp='.length));
     } else if (arg === '--plugins') {
       if (i + 1 >= argv.length) throw new Error('--plugins requires a comma-separated list');
       opts.plugins = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
@@ -198,10 +211,10 @@ function isDirectCliRun() {
 function printUsage() {
   console.error([
     'usage:',
-    '  agent-maxicodemode <program.mjs> [jsonArgs] [--manifest <file>] [--plugins <csv>|--no-default-plugins]',
-    '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>]',
-    '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>]',
-    '  agent-maxicodemode --list-tools [filter] [--manifest <file>]',
+    '  agent-maxicodemode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>|--no-default-plugins]',
+    '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  agent-maxicodemode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
   ].join('\n'));
 }
 
@@ -220,19 +233,42 @@ async function main() {
     process.exit(2);
   }
 
+  let mcpBridge = null;
   let registry;
   try {
+    const mcpServers = Object.create(null);
+    if (opts.mcpConfigPath) {
+      Object.assign(mcpServers, loadMcpConfig(opts.mcpConfigPath));
+    }
+    for (const spec of opts.mcpSpecs) {
+      const { alias, config } = parseMcpInlineSpec(spec);
+      mcpServers[alias] = config;
+    }
+    if (Object.keys(mcpServers).length > 0) {
+      mcpBridge = createMcpBridge(mcpServers);
+    }
     registry = createRegistry({
       plugins: opts.plugins,
       manifestPath: opts.manifestPath || undefined,
+      mcpBridge: mcpBridge || undefined,
     });
   } catch (e) {
+    await mcpBridge?.closeAll();
     console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(2);
   }
 
   if (opts.mode === 'list-tools') {
-    console.log(safeJsonStringify({ tools: registry.describe(opts.listFilter) }, 2));
+    try {
+      const staticTools = registry.describe(opts.listFilter);
+      const mcpTools = mcpBridge ? await mcpBridge.listAll(opts.listFilter) : [];
+      console.log(safeJsonStringify({ tools: [...staticTools, ...mcpTools] }, 2));
+    } catch (e) {
+      console.error(`[codemode] list-tools-failed: ${e instanceof Error ? e.message : String(e)}`);
+      process.exitCode = 1;
+    } finally {
+      await mcpBridge?.closeAll();
+    }
     return;
   }
 
@@ -282,6 +318,7 @@ async function main() {
     errorPayload = normalizeError(e);
   } finally {
     console.log = originalLog;
+    await mcpBridge?.closeAll();
   }
 
   const envelope = {

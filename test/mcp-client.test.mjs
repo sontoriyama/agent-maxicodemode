@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { mapBounded, ToolCallError } from '../src/core.mjs';
+import {
+  compactInputSchema,
+  createMcpBridge,
+  loadMcpConfig,
+  parseMcpInlineSpec,
+} from '../src/mcp-client.mjs';
+
+const execFileAsync = promisify(execFile);
+const MOCK_SERVER = resolve('test/fixtures/mock-mcp-server.mjs');
+const RUNNER = resolve('src/run.mjs');
+
+test('parseMcpInlineSpec and compactInputSchema parse specs and compress schemas cleanly', () => {
+  const parsed = parseMcpInlineSpec(`mock="${process.execPath}" "${MOCK_SERVER}"`);
+  assert.equal(parsed.alias, 'mock');
+  assert.equal(parsed.config.command, process.execPath);
+  assert.deepEqual(parsed.config.args, [MOCK_SERVER]);
+
+  assert.throws(() => parseMcpInlineSpec('__proto__=node x.mjs'), /invalid MCP server alias/);
+  assert.throws(() => parseMcpInlineSpec('noequals'), /expects/);
+
+  const compact = compactInputSchema({
+    type: 'object',
+    required: ['id'],
+    properties: {
+      id: { type: 'integer', description: 'Numeric identifier' },
+      mode: { type: 'string', enum: ['fast', 'deep'] },
+      tags: { type: 'array', items: { type: 'string' } },
+    },
+  });
+  assert.match(compact.id, /^integer \(required\)/);
+  assert.match(compact.mode, /^fast\|deep \(optional\)/);
+  assert.match(compact.tags, /^string\[\] \(optional\)/);
+});
+
+test('McpStdioClient tolerates dirty stdout, lists tools, batches calls via mapBounded, and unwraps errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-mcp-'));
+  const cfgPath = join(dir, 'mcp.json');
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      mcpServers: {
+        mock: { command: process.execPath, args: [MOCK_SERVER] },
+      },
+    }),
+  );
+
+  const bridge = createMcpBridge(loadMcpConfig(cfgPath));
+  try {
+    const listed = await bridge.listAll('mock');
+    assert.equal(listed.length, 3);
+    assert.equal(listed[0].name, 'mcp.mock.echo_item');
+    assert.match(listed[0].params.id, /^integer \(required\)/);
+
+    const batched = await mapBounded([1, 2, 3, 4], 2, (id, _i, signal) =>
+      bridge.namespace.mock.echo_item({ id, tag: 'b' }, { signal }),
+    );
+    assert.deepEqual(batched, [
+      { echoed: 1, tag: 'b' },
+      { echoed: 2, tag: 'b' },
+      { echoed: 3, tag: 'b' },
+      { echoed: 4, tag: 'b' },
+    ]);
+
+    await assert.rejects(
+      () => bridge.namespace.mock.fail_op({}),
+      (err) => err instanceof ToolCallError && /boom from mock mcp/.test(err.message),
+    );
+  } finally {
+    await bridge.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('McpStdioClient cancels in-flight MCP calls via AbortSignal and enforces per-call timeout', async () => {
+  const bridge = createMcpBridge({
+    mock: { command: process.execPath, args: [MOCK_SERVER] },
+  });
+
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      () => mapBounded(['slow', 'fail'], 2, async (kind, _i, signal) => {
+        if (kind === 'fail') {
+          await new Promise((r) => setTimeout(r, 30));
+          throw new Error('fail-fast');
+        }
+        return bridge.namespace.mock.slow_op({ ms: 5000 }, { signal });
+      }),
+      /fail-fast/,
+    );
+    assert.ok(Date.now() - started < 2000, 'in-flight MCP call should abort promptly');
+
+    await assert.rejects(
+      () => bridge.namespace.mock.slow_op({ ms: 5000 }, { timeout: 100 }),
+      (err) => err instanceof ToolCallError && /timed out/.test(err.message),
+    );
+  } finally {
+    await bridge.closeAll();
+  }
+});
+
+test('CLI --mcp supports --list-tools progressive discovery and inline -e batching with clean shutdown', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-mcp-cli-'));
+  const outDir = join(dir, 'out');
+  const mcpSpec = `mock="${process.execPath}" "${MOCK_SERVER}"`;
+
+  try {
+    const listed = await execFileAsync(
+      process.execPath,
+      [RUNNER, '--no-default-plugins', '--mcp', mcpSpec, '--list-tools', 'mock'],
+    );
+    const catalog = JSON.parse(listed.stdout).tools;
+    assert.equal(catalog.length, 3);
+    assert.equal(catalog[0].name, 'mcp.mock.echo_item');
+
+    const ran = await execFileAsync(
+      process.execPath,
+      [
+        RUNNER,
+        '--no-default-plugins',
+        '--mcp', mcpSpec,
+        '-e', 'return await mapBounded(args.ids, 2, (id, _i, signal) => tools.mcp.mock.echo_item({ id }, { signal }));',
+        '{"ids":[10,20,30]}',
+      ],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    const env = JSON.parse(ran.stdout);
+    assert.equal(env.ok, true);
+    assert.deepEqual(env.result, [
+      { echoed: 10, tag: 'a' },
+      { echoed: 20, tag: 'a' },
+      { echoed: 30, tag: 'a' },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

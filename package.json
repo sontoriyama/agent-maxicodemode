@@ -21,11 +21,12 @@
     ".": "./src/tools.mjs",
     "./run": "./src/run.mjs",
     "./manifest": "./src/manifest.mjs",
+    "./mcp": "./src/mcp-client.mjs",
     "./plugins/gh": "./src/plugins/gh.mjs",
     "./plugins/engram": "./src/plugins/engram.mjs"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test test/*.test.mjs"
   },
   "keywords": [
     "ai-agents",

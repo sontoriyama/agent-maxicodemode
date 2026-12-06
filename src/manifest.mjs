@@ -119,12 +119,13 @@ export function createManifestTools(manifest, sourceLabel = 'manifest') {
     const timeout = Number.isInteger(def.timeout) && def.timeout > 0 ? def.timeout : 180000;
     const paramsSpec = def.params && typeof def.params === 'object' ? def.params : {};
 
-    const fn = async (input = {}) => {
+    const fn = async (input = {}, opts) => {
+      const signal = opts?.signal;
       const argv = resolveArgv(name, argTemplates, paramsSpec, input);
       if (parse === 'json') {
-        return execJson(name, def.cmd, argv, { timeout });
+        return execJson(name, def.cmd, argv, { timeout, signal });
       }
-      return (await execTool(name, def.cmd, argv, { timeout })).trim();
+      return (await execTool(name, def.cmd, argv, { timeout, signal })).trim();
     };
 
     flat.set(name, fn);

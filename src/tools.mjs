@@ -37,14 +37,14 @@ function setNested(root, dottedName, fn) {
 }
 
 function deepFreeze(obj) {
-  if (!obj || typeof obj !== 'object') return obj;
+  if (!obj || typeof obj !== 'object' || Object.isFrozen(obj)) return obj;
   for (const key of Object.keys(obj)) {
     deepFreeze(obj[key]);
   }
   return Object.freeze(obj);
 }
 
-export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manifest } = {}) {
+export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manifest, mcpBridge } = {}) {
   const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
@@ -77,6 +77,10 @@ export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manif
     catalog.push(...loadedManifest.catalog);
   }
 
+  if (mcpBridge) {
+    registry.mcp = mcpBridge.namespace;
+  }
+
   registry.describe = (filter) => {
     if (!filter) return catalog.map((item) => ({ ...item }));
     const needle = String(filter).toLowerCase();
@@ -89,12 +93,21 @@ export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manif
       .map((item) => ({ ...item }));
   };
 
-  registry.call = async (toolName, input = {}) => {
+  registry.call = async (toolName, input = {}, opts) => {
     const fn = flat.get(toolName);
-    if (!fn) {
-      throw new ToolCallError(String(toolName), `unknown tool: ${toolName}`);
+    if (fn) {
+      return opts == null ? fn(input) : fn(input, opts);
     }
-    return fn(input);
+    if (mcpBridge && typeof toolName === 'string' && toolName.startsWith('mcp.')) {
+      const rest = toolName.slice(4);
+      const dot = rest.indexOf('.');
+      if (dot > 0 && dot < rest.length - 1) {
+        const alias = rest.slice(0, dot);
+        const rawTool = rest.slice(dot + 1);
+        return mcpBridge.getClient(alias).callTool(rawTool, input, opts ?? undefined);
+      }
+    }
+    throw new ToolCallError(String(toolName), `unknown tool: ${toolName}`);
   };
 
   return deepFreeze(registry);
