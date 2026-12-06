@@ -3,7 +3,7 @@
 **Short version: on PiG you should not use this runner.** PiG ships code mode natively — a
 `codemode` tool that runs JavaScript in QuickJS compiled to WebAssembly, inside the `pig`
 process, with no Node.js involved. This page exists so PiG users find that out before wiring
-a Node runner they do not need, and so the two or three cases where the runner still wins are
+a Node runner they do not need, and so the five cases where the runner still wins are
 written down honestly.
 
 Measured against `pig` 1.7.0 on Windows 11 (Node 24.22.1 available).
@@ -64,13 +64,13 @@ Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 ## Verify it in one turn
 
 ```bash
-pig -p 'Usa la tool codemode UNA vez: dentro del script llama tools.bash tres veces en
-paralelo (Promise.allSettled) con "node --version", "git rev-parse --short HEAD" y
-"echo hola". Devuelve solo {nodeVersion, head, echo}. No uses ninguna otra herramienta.'
+pig -p 'Use the codemode tool ONCE: inside the script call tools.bash three times in
+parallel (Promise.allSettled) with "node --version", "git rev-parse --short HEAD" and
+"echo hello". Return only {nodeVersion, head, echo}. Do not use any other tool.'
 ```
 
 Observed on 2026-12-06: **one** `codemode` call, `Wall time 0.2 seconds`, and the model received
-only `{"nodeVersion":"v24.22.1","head":"4fe547f","echo":"hola"}`. Same three commands through
+only `{"nodeVersion":"v24.22.1","head":"4fe547f","echo":"hello"}`. Same three commands through
 this runner cost one `node` startup (~130 ms) plus a `cmd.exe` quoting hazard on Windows.
 
 ## Where the runner still wins
@@ -105,7 +105,7 @@ cp -r skills/pig ~/.agents/skills/agent-maxicodemode-pig
 ```
 
 It says: use native `codemode`; fall back to `node <path>/src/run.mjs` only for the five cases
-above. Check it loads with `pig --skill agent-maxicodemode-pig -p 'di ok'`, or just look at the
+above. Check it loads with `pig --skill agent-maxicodemode-pig -p 'say ok'`, or just look at the
 skill list in a session.
 
 ## What a genuinely PiG-native variant would be
@@ -115,6 +115,6 @@ declares `gh` and `engram` as codemode **namespaces**, so a script calls `tools.
 instead of `tools.bash({ command: "gh pr view ... --json ..." })`. That is the only piece of this
 runner PiG lacks, and it is a `durable.Extension` with a `ToolNamespace`, not a Node program.
 
-Everything else here — the stdio MCP bridge, `mapBounded`, the output bounding, the spill — PiG
+Everything else here — the stdio MCP bridge, parallel fan-out (`Promise.allSettled`), the output bounding, the spill — PiG
 already does in-process. Duplicating it as a Node sidecar would add a process, a config file and
 a quoting layer to buy nothing.
