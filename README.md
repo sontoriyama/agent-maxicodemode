@@ -3,13 +3,13 @@
 [![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~42 kB packed](https://img.shields.io/badge/packed-~42_kB-informational)
+![Size: ~44 kB packed](https://img.shields.io/badge/packed-~44_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
-Pure Node.js (`>= 20`) ESM, `~42 kB` packed (`~139 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+Pure Node.js (`>= 20`) ESM, `~44 kB` packed (`~147 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
 
-> **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode** (plus CI/cron scripts that need a zero-dep stdio MCP batch client). If your harness already ships native Code Mode, use its built-in tool instead.
+> **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode**, MCP hosts that want to collapse multiple upstream MCP servers into 2–3 tools via `--serve-mcp`, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
 
 ### Before vs. After (fetch 10 GitHub issues, return only open ones)
 
@@ -34,6 +34,7 @@ mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
 - **Requires agent instructions:** An agent will not invoke this CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+
 ---
 
 ## Harness Fit
@@ -41,6 +42,7 @@ mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
 | Environment | Recommended? | Why |
 | :--- | :---: | :--- |
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
+| **MCP hosts with tool bloat** (e.g. Claude Desktop, Cursor, Windsurf, custom MCP clients) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to save prompt context. |
 | **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases where this runner still helps. |
 | **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI (`gh`, `engram`) queries. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
@@ -208,4 +210,3 @@ PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process
 ## License
 
 MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.
-ps://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.
