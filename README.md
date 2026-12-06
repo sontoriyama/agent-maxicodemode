@@ -1,6 +1,6 @@
 # mcp-code-mode
 
-[![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
+[![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
 ![Size: ~44 kB packed](https://img.shields.io/badge/packed-~44_kB-informational)
@@ -90,8 +90,8 @@ npx @sontoriyama/mcp-code-mode --version
 npm install -g @sontoriyama/mcp-code-mode
 
 # Or clone and run directly from source
-git clone https://github.com/sontoriyama/agent-maxicodemode.git
-cd agent-maxicodemode
+git clone https://github.com/sontoriyama/mcp-code-mode.git
+cd mcp-code-mode
 npm test
 ```
 

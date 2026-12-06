@@ -28,7 +28,7 @@ process. No Node.js, no sidecar, no `mcp-config`. Use it.
 
 ## Do not
 
-- Do not install or invoke the Node runner (`node .../agent-maxicodemode/src/run.mjs`) by habit.
+- Do not install or invoke the Node runner (`node .../mcp-code-mode/src/run.mjs`) by habit.
   It exists for harnesses without native code mode.
 - Do not use the script for 1–2 queries; a direct tool call is clearer and cheaper.
 - Do not use it for writes, pushes, comments or deletes. The script is sandboxed, but `tools.bash`

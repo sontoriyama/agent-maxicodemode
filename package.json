@@ -8,13 +8,13 @@
     "name": "sontoriyama",
     "url": "https://github.com/sontoriyama"
   },
-  "homepage": "https://github.com/sontoriyama/agent-maxicodemode#readme",
+  "homepage": "https://github.com/sontoriyama/mcp-code-mode#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sontoriyama/agent-maxicodemode.git"
+    "url": "git+https://github.com/sontoriyama/mcp-code-mode.git"
   },
   "bugs": {
-    "url": "https://github.com/sontoriyama/agent-maxicodemode/issues"
+    "url": "https://github.com/sontoriyama/mcp-code-mode/issues"
   },
   "engines": {
     "node": ">=20.0.0"
