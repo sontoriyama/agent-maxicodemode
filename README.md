@@ -83,10 +83,10 @@ Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
 # Run on demand (once published to npm)
-npx mcp-code-mode --version
+npx @sontoriyama/mcp-code-mode --version
 
 # Or install globally
-npm install -g mcp-code-mode
+npm install -g @sontoriyama/mcp-code-mode
 
 # Or clone and run directly from source
 git clone https://github.com/sontoriyama/agent-maxicodemode.git

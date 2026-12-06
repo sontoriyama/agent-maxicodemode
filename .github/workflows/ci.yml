@@ -35,7 +35,7 @@ jobs:
       - name: Install the packed tarball into a clean prefix
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
-          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/mcp-code-mode-*.tgz
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/sontoriyama-mcp-code-mode-*.tgz
       - name: Run the installed binary
         run: |
           "$RUNNER_TEMP/prefix/bin/mcp-code-mode" --version
