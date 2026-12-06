@@ -2,7 +2,7 @@
 // timeout/abort so the CLI front-end (run.mjs) and the MCP front-end
 // (mcp-server.mjs) run exactly the same program semantics.
 import { randomBytes } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
@@ -81,6 +81,24 @@ function isInsideDir(baseReal, candidateReal) {
     && !isAbsolute(rel);
 }
 
+function isFailedSpillHeader(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    if (!fstatSync(fd).isFile()) return true;
+    const buf = Buffer.allocUnsafe(1024);
+    const bytes = readSync(fd, buf, 0, buf.length, 0);
+    const head = buf.subarray(0, bytes).toString('utf8');
+    return /"ok"\s*:\s*false\b/.test(head);
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
 function resolveSpillTarget(baseDir, nameOrPath) {
   let baseReal;
   try {
@@ -118,8 +136,7 @@ function resolveSpillTarget(baseDir, nameOrPath) {
     files.sort((a, b) => b.mtime - a.mtime);
     if (files.length === 0) throw new Error('no spill files found in output directory');
     for (const file of files) {
-      const parsed = JSON.parse(readFileSync(file.path, 'utf8'));
-      if (parsed && parsed.ok !== false) return file.path;
+      if (!isFailedSpillHeader(file.path)) return file.path;
     }
     return files[0].path;
   }
@@ -159,7 +176,7 @@ export function readSpillPage(outDir, { name, path, offset = 0, maxChars = DEFAU
   const requested = Number(offset);
   const start = Number.isInteger(requested) && requested > 0 ? requested : 0;
   const limit = Number.isInteger(maxChars) && maxChars > 0
-    ? Math.min(Math.floor(maxChars), MAX_SPILL_PAGE_CHARS)
+    ? Math.max(2, Math.min(Math.floor(maxChars), MAX_SPILL_PAGE_CHARS))
     : DEFAULT_SPILL_PAGE_CHARS;
 
   const fd = openSync(target, 'r');
@@ -169,6 +186,9 @@ export function readSpillPage(outDir, { name, path, offset = 0, maxChars = DEFAU
   let charCount = 0;
   let text = '';
   try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error('spill.read target must be a regular file');
+    }
     for (;;) {
       const bytes = readSync(fd, buffer, 0, buffer.length, position);
       position += bytes;

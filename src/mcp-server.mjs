@@ -146,8 +146,13 @@ export async function runMcpServer({
   // itself uses the raw writer captured at import time, so it is unaffected.
   const stderrWrite = process.stderr.write.bind(process.stderr);
   process.stdout.write = (chunk, encoding, callback) => {
-    const cb = typeof encoding === 'function' ? encoding : callback;
-    stderrWrite(chunk, cb);
+    if (typeof encoding === 'function') {
+      stderrWrite(chunk, encoding);
+    } else if (encoding !== undefined) {
+      stderrWrite(chunk, encoding, callback);
+    } else {
+      stderrWrite(chunk, callback);
+    }
     return true;
   };
 

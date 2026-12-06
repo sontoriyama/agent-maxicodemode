@@ -61,6 +61,19 @@ test('readSpillPage streams from disk, reconstructs pages, and never splits surr
       offset = page.nextOffset;
     }
     assert.equal(pages.join(''), text);
+
+    // maxChars: 1 over astral characters must still make forward progress.
+    writeFileSync(join(outDir, 'emoji.json'), '😀😀');
+    const emojiPages = [];
+    let eOff = 0;
+    for (let i = 0; i < 10; i++) {
+      const page = readSpillPage(outDir, { name: 'emoji.json', offset: eOff, maxChars: 1 });
+      emojiPages.push(page.text);
+      if (page.nextOffset === null) break;
+      assert.ok(page.nextOffset > eOff, 'nextOffset must strictly advance');
+      eOff = page.nextOffset;
+    }
+    assert.equal(emojiPages.join(''), '😀😀');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
