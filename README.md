@@ -35,7 +35,6 @@ node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
 - **Requires agent instructions:** An agent will not invoke this CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
-
 ---
 
 ## Harness Fit
@@ -120,6 +119,49 @@ node src/run.mjs -e 'return spill.read().result.filter((x) => x.tag === "b");'
 node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
 ```
 
+## MCP Server Mode (`--serve-mcp`)
+
+`--serve-mcp` turns the runner into a local stdio MCP server that exposes **two or three** tools instead of one per upstream:
+
+- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson` and `spill.read()`, plus `listTools()` and `callTool()` injected into the program scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
+- **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }`. Last resort: prefer returning summaries from `run_code`.
+- **`list_tools`** — only exposed when the upstream catalog does not fit in the ~6 KB embedded budget.
+
+Wire format: JSON-RPC 2.0 over NDJSON. The server is **dual-era**: modern `2026-07-28` requests carry `_meta` (`io.modelcontextprotocol/protocolVersion`, `.../clientCapabilities`, optional `.../clientInfo`) and are served statelessly; legacy clients use `initialize`, and the handshake echoes the requested version (or `2025-11-25`). `server/discover` returns supported versions, capabilities, server info and short instructions. Unsupported versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
+
+```json
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "npx",
+      "args": ["-y", "agent-maxicodemode", "--serve-mcp"]
+    }
+  }
+}
+```
+
+To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mcp` or a config file):
+
+```json
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "npx",
+      "args": [
+        "-y", "agent-maxicodemode", "--serve-mcp",
+        "--mcp-config", "C:\\Users\\you\\.codemode\\upstreams.json"
+      ]
+    }
+  }
+}
+```
+
+**Do not declare the same upstream twice** (once at the host level and once inside the wrapper): you duplicate the tools, the context cost and the spawned processes. In server mode the `gh`/`engram` plugins are disabled by default; enable them explicitly with `--plugins`.
+
+**`--allow-tools` is the only enforceable control:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.gh.*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — filtering alone would be cosmetic. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
+
+> **Threat model:** this is not a sandbox. `--serve-mcp` *is* the opt-in. Anything the host can invoke runs with your user privileges, and untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`. Stdout/console/`process.exit` interception covers JavaScript writes only — not `fs.writeSync(1)` nor child processes with inherited stdio.
+
 ### CLI Modes, Flags & Environment Variables
 
 - `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `run({ tools, args, mapBounded, spill })` or a default function (supports relative `./` imports).
@@ -130,6 +172,9 @@ node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
 - `--plugins <csv>` / `CODEMODE_PLUGINS` / `--no-default-plugins`: select or disable built-in plugins (`gh,engram`).
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
+- `--serve-mcp`: run as a dual-era stdio MCP server (see [MCP Server Mode](#mcp-server-mode---serve-mcp)). Implies `--no-default-plugins` unless `--plugins` is passed explicitly; never reads a program from stdin.
+- `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
+- `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`.agent/out`), `CODEMODE_MCP_VERBOSE` (`1`).
 

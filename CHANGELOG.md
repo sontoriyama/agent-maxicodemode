@@ -5,6 +5,51 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - unreleased
+
+### Added
+
+- **`--serve-mcp`: dual-era MCP stdio server.** Exposes `run_code` and `read_spill` (plus `list_tools` when the
+  embedded catalog exceeds the ~6 KB budget) so a host can batch any number of upstream calls in one turn.
+  Serves modern `2026-07-28` requests carrying per-request `_meta` (`io.modelcontextprotocol/protocolVersion`,
+  `clientCapabilities`, `clientInfo`) statelessly, and answers the legacy `initialize` handshake (echoing the
+  requested version, else `2025-11-25`) for dual-era clients. `server/discover` advertises supported versions,
+  capabilities, server info and short instructions; unsupported versions return `-32022` with
+  `{ requested, supported }`; unknown tools/methods return `-32602`/`-32601` without crashing.
+- **`listTools(filter)` and `callTool(name, args, opts)` inside `run_code`**: discovery and execution in the
+  same call, so the embedded catalog is a hint instead of a hard limit.
+- **`read_spill`** with `offset`/`maxChars` returning `{ text, totalChars, offset, truncated, nextOffset }`,
+  path-contained to `CODEMODE_OUT_DIR`.
+- **`--allow-tools <csv>`** (exact names or `prefix*`): filters `tools/list`, `listTools()` and the embedded
+  catalog, and rejects denied calls through `tools.*`, `callTool()` and `tools.call()`.
+- **`--timeout-ms`** hard timeout per `run_code` (default `120000`).
+- Shared `src/executor.mjs` used by both front-ends: `executeProgram()` owns console/stdout/exit capture, the
+  spill envelope and an optional `AbortSignal`/timeout.
+- CI `pack-smoke` now drives `--serve-mcp` over the installed tarball (`server/discover` + `tools/list`), which
+  catches files missing from the package.
+
+### Changed
+
+- **MCP client negotiation is now dual-era and spec-verified.** It probes `server/discover` first on stdio,
+  caches the era per server process, accepts the version the server announces, and falls back to `initialize`
+  on any non-modern error. `clientInfo.version` comes from `package.json` instead of a hardcoded string.
+- `run_code` calls are serialized in a FIFO queue: one global stdout/console/exit patch per execution, no races
+  across concurrent MCP calls, while `mapBounded` keeps parallelism inside a program. Queued calls can be
+  cancelled before they start.
+- Cancellation aborts only the affected `run_code` (per-request `AbortController`); shared upstream clients are
+  never killed for a cancellation. A client that ignores cancellation and accumulates timeouts is recycled and
+  its in-flight requests fail with an explicit error.
+- `process.stdout.write` and `process.exit` are captured while a program runs (server mode and CLI alike), so a
+  program cannot corrupt the JSON envelope or the MCP transport.
+
+### Security
+
+- `--serve-mcp` is the only opt-in. No consent theatre flag is added; `--allow-tools` is documented as the only
+  enforceable control.
+- `gh`/`engram` plugins stay disabled by default in server mode.
+- README documents the prompt-injection threat model and warns against declaring the same upstreams twice
+  (host + wrapper).
+
 ## [0.3.3] - 2026-12-06
 
 ### Added
