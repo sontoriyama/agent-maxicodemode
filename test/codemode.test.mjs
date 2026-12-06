@@ -484,6 +484,19 @@ test('spill.read() filters previous spilled JSON in -e and blocks path traversal
     );
     assert.deepEqual(JSON.parse(filtered.stdout).result, [4, 5]);
 
+    // A failed follow-up turn spills ok:false; next spill.read() must still return last ok:true spill.
+    await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'throw new Error("typo-retry");'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    ).catch((e) => e);
+    const afterFailedTurn = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read().result;'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.deepEqual(JSON.parse(afterFailedTurn.stdout).result, [4, 5]);
+
     const escaped = await execFileAsync(
       process.execPath,
       [RUNNER, '-e', 'return spill.read("../outside.json");'],

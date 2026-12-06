@@ -3,7 +3,7 @@
 // against the local pure-Node mock MCP server (zero network flakiness, zero external deps).
 // Includes 2 multi-step scenarios where Code Mode wins and 1 single-step scenario where direct wins.
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -28,7 +28,12 @@ async function runRunner(args, outDir) {
 async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bench-'));
   const outDir = join(dir, 'out');
-  const mcpSpec = `mock="${process.execPath}" "${MOCK_SERVER}"`;
+  const mcpConfigPath = join(dir, 'mcp.json');
+  writeFileSync(
+    mcpConfigPath,
+    JSON.stringify({ mcpServers: { mock: { command: process.execPath, args: [MOCK_SERVER] } } }),
+    'utf8',
+  );
 
   try {
     // Scenario 1: 10 sequential MCP calls + filter/aggregate
@@ -43,7 +48,7 @@ async function main() {
     await bridge1.closeAll();
 
     const cm1 = await runRunner([
-      '--no-default-plugins', '--mcp', mcpSpec,
+      '--no-default-plugins', '--mcp-config', mcpConfigPath,
       '-e', 'const rows = await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })); return { total: rows.length, bCount: rows.filter((r) => r.tag === "b").length };',
       JSON.stringify({ ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }),
     ], outDir);
@@ -60,7 +65,7 @@ async function main() {
     await bridge2.closeAll();
 
     const cm2 = await runRunner([
-      '--no-default-plugins', '--mcp', mcpSpec,
+      '--no-default-plugins', '--mcp-config', mcpConfigPath,
       '-e', 'const rows = await mapBounded(args.n, 6, (ms, _i, signal) => tools.mcp.mock.slow_op({ ms }, { signal })); return { done: rows.length };',
       JSON.stringify({ n: [40, 40, 40, 40, 40, 40] }),
     ], outDir);
@@ -74,7 +79,7 @@ async function main() {
     await bridge3.closeAll();
 
     const cm3 = await runRunner([
-      '--no-default-plugins', '--mcp', mcpSpec,
+      '--no-default-plugins', '--mcp-config', mcpConfigPath,
       '-e', 'return await tools.mcp.mock.echo_item({ id: 1, tag: "a" });',
     ], outDir);
 

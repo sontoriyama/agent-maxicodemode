@@ -206,6 +206,10 @@ export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR 
           .map((f) => ({ path: resolve(baseDir, f), mtime: statSync(resolve(baseDir, f)).mtimeMs }))
           .sort((a, b) => b.mtime - a.mtime);
         if (files.length === 0) throw new Error('no spill files found in output directory');
+        for (const file of files) {
+          const parsed = JSON.parse(readFileSync(file.path, 'utf8'));
+          if (parsed && parsed.ok !== false) return parsed;
+        }
         target = files[0].path;
       } else {
         target = resolve(baseDir, String(nameOrPath));
