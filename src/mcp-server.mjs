@@ -161,6 +161,10 @@ export async function runMcpServer({
   const aliasTools = new Map();
   const aliasFailures = new Map();
   const inflight = new Map();
+  // Readline can emit several buffered lines in one tick, so a
+  // notifications/cancelled can arrive before the request it targets has
+  // registered its controller. Remember those ids and honour them on start.
+  const cancelledEarly = new Set();
   let catalogInFlight = null;
   let legacyInitialized = false;
   let shuttingDown = false;
@@ -238,7 +242,9 @@ export async function runMcpServer({
   }
 
   // Returns null when the request is acceptable, or an error tuple.
-  async function rejectEra(id, params) {
+  // Deliberately synchronous: tools/call must reach its AbortController
+  // registration before the event loop can deliver a cancellation for it.
+  function rejectEra(id, params) {
     const hasMeta = params && typeof params === 'object' && params._meta !== undefined;
     if (hasMeta) {
       const meta = parseModernMeta(params);
@@ -413,6 +419,9 @@ export async function runMcpServer({
     }
     const controller = new AbortController();
     inflight.set(id, controller);
+    if (cancelledEarly.delete(id)) {
+      controller.abort(new Error('run_code cancelled by client'));
+    }
     try {
       const outcome = await enqueueRun(async () => {
         if (controller.signal.aborted) {
@@ -511,7 +520,12 @@ export async function runMcpServer({
     const controller = inflight.get(requestId);
     if (controller) {
       controller.abort(new Error('run_code cancelled by client'));
+      return;
     }
+    if (cancelledEarly.size >= 256) {
+      cancelledEarly.delete(cancelledEarly.values().next().value);
+    }
+    cancelledEarly.add(requestId);
   }
 
   async function dispatch(line) {
@@ -543,17 +557,17 @@ export async function runMcpServer({
           legacyInitialized = true;
           return ok(id, initializeResult(params));
         case 'ping':
-          if (await rejectEra(id, params)) return undefined;
+          if (rejectEra(id, params)) return undefined;
           return ok(id, { resultType: 'complete' });
         case 'server/discover': {
-          if (await rejectEra(id, params)) return undefined;
+          if (rejectEra(id, params)) return undefined;
           return ok(id, discoverResult());
         }
         case 'tools/list':
-          if (await rejectEra(id, params)) return undefined;
+          if (rejectEra(id, params)) return undefined;
           return ok(id, { resultType: 'complete', tools: await wireTools() });
         case 'tools/call':
-          if (await rejectEra(id, params)) return undefined;
+          if (rejectEra(id, params)) return undefined;
           return handleToolCall(id, params);
         default:
           return fail(id, -32601, `Method not found: ${msg.method}`);

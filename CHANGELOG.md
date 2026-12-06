@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A `notifications/cancelled` could arrive before its target request registered its `AbortController`.**
+  `readline` emits every buffered line of one stdin chunk in the same tick, and `dispatch` reached the
+  `tools/call` branch only after `await rejectEra(...)` — an `async` function with no `await` inside — so a
+  cold server that received request + cancellation together saw an empty `inflight` map and ran the whole
+  program anyway. `rejectEra` is now synchronous (registration happens before yielding) and `cancelledEarly`
+  (bounded to 256 ids) remembers cancellations for ids that have not registered yet.
+- **CI `pack-smoke` could never pass:** the job grepped `'"name": "run_code"'` against the server's compact
+  JSON, which has no space after the colon. The greps now tolerate whitespace (`"name"\s*:\s*"run_code"`).
+
+### Tests
+
+- New deterministic regression test: one stdin chunk carrying a `run_code`, a queued `run_code` and the
+  cancellation. It fails without the fix and passes with it.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

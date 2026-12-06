@@ -63,12 +63,10 @@ function startServer(extraArgs = [], env = {}) {
     pending.clear();
   });
 
-  function call(method, params, timeoutMs = 20000) {
-    const id = nextId++;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  function expect(id, timeoutMs = 20000) {
     const promise = new Promise((resolveCall, rejectCall) => {
       const timer = setTimeout(() => {
-        if (pending.delete(id)) rejectCall(new Error(`timeout waiting for ${method}: ${stderrChunks.join('')}`));
+        if (pending.delete(id)) rejectCall(new Error(`timeout waiting for response ${id}: ${stderrChunks.join('')}`));
       }, timeoutMs);
       timer.unref?.();
       pending.set(id, {
@@ -76,12 +74,29 @@ function startServer(extraArgs = [], env = {}) {
         reject: (err) => { clearTimeout(timer); rejectCall(err); },
       });
     });
+    return promise;
+  }
+
+  function call(method, params, timeoutMs = 20000) {
+    const id = nextId++;
+    const promise = expect(id, timeoutMs);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     return { id, promise };
   }
 
   return {
     child,
     call,
+    expect,
+    // One stdin chunk is how a cold server sees pending input: readline emits
+    // every buffered line in the same tick, before any async handler
+    // continuation can run. Used to pin ordering guarantees.
+    batch(messages) {
+      const payload = messages
+        .map((message) => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+        .join('');
+      child.stdin.write(payload);
+    },
     notify(method, params) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
     },
@@ -334,6 +349,43 @@ test('cancelling a queued run_code frees the queue without affecting the next ex
     assert.match(slowMsg.result.content[0].text, /cancelled/);
 
     const fastMsg = await fast.promise;
+    assert.notEqual(fastMsg.result.isError, true);
+    const envelope = JSON.parse(fastMsg.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.result, 'fast');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a cancellation delivered in the same stdin chunk as its request still aborts the run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-cancel-tick-'));
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const slowId = 101;
+    const fastId = 102;
+    const slowPromise = srv.expect(slowId);
+    const fastPromise = srv.expect(fastId);
+    srv.batch([
+      {
+        id: slowId,
+        method: 'tools/call',
+        params: { _meta: meta(), name: 'run_code', arguments: { code: 'await new Promise((r) => setTimeout(r, 1000)); return "slow";' } },
+      },
+      {
+        id: fastId,
+        method: 'tools/call',
+        params: { _meta: meta(), name: 'run_code', arguments: { code: 'return "fast";' } },
+      },
+      { method: 'notifications/cancelled', params: { requestId: slowId, reason: 'same-chunk' } },
+    ]);
+
+    const slowMsg = await slowPromise;
+    assert.equal(slowMsg.result.isError, true);
+    assert.match(slowMsg.result.content[0].text, /cancelled/);
+
+    const fastMsg = await fastPromise;
     assert.notEqual(fastMsg.result.isError, true);
     const envelope = JSON.parse(fastMsg.result.content[0].text);
     assert.equal(envelope.ok, true);
