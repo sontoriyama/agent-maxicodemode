@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { boundOutput, DEFAULT_MAX_CHARS, parseMaxChars, safeJsonStringify } from '../src/run.mjs';
+import { execTool, ToolCallError, tools } from '../src/tools.mjs';
+
+const execFileAsync = promisify(execFile);
+const HERE = dirname(fileURLToPath(import.meta.url));
+const RUNNER = resolve(HERE, '../src/run.mjs');
+
+test('parseMaxChars falls back on empty, NaN, zero, or negative values', () => {
+  assert.equal(parseMaxChars(undefined), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars(''), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars('abc'), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars('0'), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars('0.5'), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars('-5'), DEFAULT_MAX_CHARS);
+  assert.equal(parseMaxChars('120'), 120);
+});
+
+test('boundOutput returns text unchanged when under limit and preserves head+tail over limit', () => {
+  const ok = boundOutput('hello world', 50);
+  assert.equal(ok.truncated, false);
+  assert.equal(ok.text, 'hello world');
+
+  const input = 'A'.repeat(100) + 'B'.repeat(100);
+  const res = boundOutput(input, 80);
+  assert.equal(res.truncated, true);
+  assert.ok(res.text.startsWith('A'));
+  assert.ok(res.text.endsWith('B'));
+  assert.ok(res.text.includes('code mode output truncated'));
+  assert.equal(res.text.length, 80);
+});
+
+test('safeJsonStringify handles BigInt, preserves shared non-circular refs, and marks true cycles', () => {
+  const shared = { id: 1 };
+  const obj = { count: 42n, a: shared, b: shared };
+  obj.self = obj;
+  const parsed = JSON.parse(safeJsonStringify(obj));
+  assert.equal(parsed.count, '42n');
+  assert.deepEqual(parsed.a, { id: 1 });
+  assert.deepEqual(parsed.b, { id: 1 });
+  assert.equal(parsed.self, '[Circular]');
+});
+
+test('tools validate arguments and reject flag injection with ToolCallError', async () => {
+  await assert.rejects(() => tools.gh.prStatus({ repo: '-bad/repo', number: 1 }), ToolCallError);
+  await assert.rejects(() => tools.gh.prStatus({ repo: 'owner/repo', number: '--web' }), ToolCallError);
+  await assert.rejects(() => tools.gh.issueStatus({ repo: 'owner/repo', number: 0 }), ToolCallError);
+  await assert.rejects(() => tools.gh.searchPRs({ author: '--all' }), ToolCallError);
+  await assert.rejects(() => tools.gh.searchPRs({ author: 'octocat', state: 'bogus' }), ToolCallError);
+  await assert.rejects(() => tools.engram.search({ query: '' }), ToolCallError);
+  await assert.rejects(() => tools.engram.search({ query: 'ok', project: '--evil' }), ToolCallError);
+});
+
+test('execTool extracts stdout when stderr is empty and preserves exit code', async () => {
+  await assert.rejects(
+    () => execTool('test.stdout', process.execPath, ['-e', 'console.log("boom from stdout"); process.exit(3)']),
+    (err) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.equal(err.toolName, 'test.stdout');
+      assert.ok(err.message.includes('boom from stdout'));
+      assert.ok(err.message.includes('code:3'));
+      return true;
+    },
+  );
+});
+
+test('runner executes program, captures BigInt/circular logs, and spills full output', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-'));
+  const outDir = join(dir, 'out');
+  const prog = join(dir, 'sample.mjs');
+  writeFileSync(
+    prog,
+    `export async function run({ args }) {
+      const c = { a: 1n }; c.self = c;
+      console.log('step', args.n, c);
+      return { doubled: BigInt(args.n * 2) };
+    }\n`,
+  );
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [RUNNER, prog, '{"n":21}'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.result.doubled, '42n');
+    assert.ok(parsed.logs[0].includes('[Circular]'));
+
+    const match = stderr.match(/full output: (.+)$/m);
+    assert.ok(match, 'stderr should report spill path');
+    const spilled = JSON.parse(readFileSync(match[1].trim(), 'utf8'));
+    assert.equal(spilled.result.doubled, '42n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner handles non-Error throws (throw null / throw "") cleanly with exit code 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-throw-'));
+  const outDir = join(dir, 'out');
+  const prog = join(dir, 'throw-null.mjs');
+  writeFileSync(prog, `export async function run() { throw null; }\n`);
+
+  try {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, prog], { env: { ...process.env, CODEMODE_OUT_DIR: outDir } }),
+      (err) => {
+        assert.equal(err.code, 1);
+        const parsed = JSON.parse(err.stdout);
+        assert.equal(parsed.ok, false);
+        assert.equal(parsed.error.kind, 'exception');
+        assert.equal(parsed.error.message, 'null');
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner truncates stdout on small CODEMODE_MAX_OUTPUT_CHARS and handles invalid env gracefully', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-trunc-'));
+  const outDir = join(dir, 'out');
+  const prog = join(dir, 'big.mjs');
+  writeFileSync(prog, `export async function run() { return { payload: 'X'.repeat(500) }; }\n`);
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [RUNNER, prog],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+    );
+    assert.ok(stdout.includes('code mode output truncated'));
+    assert.ok(stderr.includes('output-limit:'));
+
+    const resBad = await execFileAsync(
+      process.execPath,
+      [RUNNER, prog],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: 'abc' } },
+    );
+    const parsed = JSON.parse(resBad.stdout);
+    assert.equal(parsed.result.payload.length, 500);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner exits with code 2 on invalid jsonArgs and works via symlinked bin when permitted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bin-'));
+  const outDir = join(dir, 'out');
+  const prog = join(dir, 'noop.mjs');
+  writeFileSync(prog, `export async function run() { return { ok: 1 }; }\n`);
+  try {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, prog, '{bad-json']),
+      (err) => err.code === 2,
+    );
+
+    const linkPath = join(dir, 'bin-link.mjs');
+    let linked = false;
+    try {
+      symlinkSync(RUNNER, linkPath);
+      linked = true;
+    } catch {
+      // Windows without Developer Mode / admin cannot create file symlinks; skip symlink subcheck.
+    }
+    if (linked) {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [linkPath, prog],
+        { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+      );
+      assert.equal(JSON.parse(stdout).result.ok, 1);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
