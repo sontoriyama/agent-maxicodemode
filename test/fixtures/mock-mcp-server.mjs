@@ -62,6 +62,7 @@ rl.on('line', (line) => {
               properties: {
                 id: { type: 'integer', description: 'Numeric identifier' },
                 tag: { type: 'string', enum: ['a', 'b', 'c'] },
+                padBytes: { type: 'integer', description: 'Optional body padding size in bytes' },
               },
               required: ['id'],
             },
@@ -90,11 +91,16 @@ rl.on('line', (line) => {
     if (name === 'echo_item') {
       // Emit a server-initiated ping with colliding ID before replying to verify bidirectional JSON-RPC safety
       send({ jsonrpc: '2.0', id: req.id, method: 'ping' });
+      const payload = { echoed: args.id, tag: args.tag ?? 'a' };
+      const padBytes = Number(args.padBytes ?? 0);
+      if (Number.isFinite(padBytes) && padBytes > 0) {
+        payload.body = 'x'.repeat(Math.min(padBytes, 65536));
+      }
       send({
         jsonrpc: '2.0',
         id: req.id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify({ echoed: args.id, tag: args.tag ?? 'a' }) }],
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
         },
       });
       return;

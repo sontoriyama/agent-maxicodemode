@@ -36,7 +36,7 @@ async function main() {
   );
 
   try {
-    // Scenario 1: 10 sequential MCP calls + filter/aggregate
+    // Scenario 1: 10 sequential small MCP calls + filter/aggregate
     const bridge1 = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
     const t1Direct = performance.now();
     let directChars1 = 0;
@@ -53,7 +53,28 @@ async function main() {
       JSON.stringify({ ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }),
     ], outDir);
 
-    // Scenario 2: Fan-out 6 concurrent slow ops (40ms each)
+    // Scenario 2: 10 realistic ~4 KB MCP payloads (e.g. GitHub issues/PRs) + filter/project
+    const bridgeLarge = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
+    const tLargeDirect = performance.now();
+    let directCharsLarge = 0;
+    for (let id = 1; id <= 10; id++) {
+      const r = await bridgeLarge.namespace.mock.echo_item({
+        id,
+        tag: id % 2 === 0 ? 'b' : 'a',
+        padBytes: 4096,
+      });
+      directCharsLarge += JSON.stringify(r).length;
+    }
+    const directMsLarge = Math.round(performance.now() - tLargeDirect);
+    await bridgeLarge.closeAll();
+
+    const cmLarge = await runRunner([
+      '--no-default-plugins', '--mcp-config', mcpConfigPath,
+      '-e', 'const rows = await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a", padBytes: 4096 }, { signal })); return rows.filter((r) => r.tag === "b").map(({ echoed, tag }) => ({ id: echoed, tag }));',
+      JSON.stringify({ ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }),
+    ], outDir);
+
+    // Scenario 3: Fan-out 6 concurrent slow ops (40ms each)
     const bridge2 = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
     const t2Direct = performance.now();
     let directChars2 = 0;
@@ -70,7 +91,7 @@ async function main() {
       JSON.stringify({ n: [40, 40, 40, 40, 40, 40] }),
     ], outDir);
 
-    // Scenario 3: Single simple 1-step call (honest case where direct wins)
+    // Scenario 4: Single simple 1-step call (honest case where direct wins)
     const bridge3 = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
     const t3Direct = performance.now();
     const r3 = await bridge3.namespace.mock.echo_item({ id: 1, tag: 'a' });
@@ -85,25 +106,34 @@ async function main() {
 
     const rows = [
       {
-        scenario: '1. 10x MCP fetch + filter/aggregate',
+        scenario: '1. 10x small MCP fetch + aggregate',
         direct: `10 turns | ${directMs1}ms | ~${estTokens(directChars1)} tok`,
         codemode: `1 turn | ${cm1.ms}ms | ~${estTokens(cm1.chars)} tok`,
-        winner: 'agent-maxicodemode (10x fewer turns)',
+        winner: 'agent-maxicodemode (10x fewer turns; tiny payloads)',
       },
       {
-        scenario: '2. 6x concurrent slow MCP ops (40ms)',
+        scenario: '2. 10x ~4 KB synthetic MCP payloads + filter',
+        direct: `10 turns | ${directMsLarge}ms | ~${estTokens(directCharsLarge)} tok`,
+        codemode: `1 turn | ${cmLarge.ms}ms | ~${estTokens(cmLarge.chars)} tok`,
+        winner: `agent-maxicodemode (~${Math.round(directCharsLarge / cmLarge.chars)}x fewer payload tok)`,
+      },
+      {
+        scenario: '3. 6x concurrent slow MCP ops (40ms)',
         direct: `6 turns | ${directMs2}ms | ~${estTokens(directChars2)} tok`,
         codemode: `1 turn | ${cm2.ms}ms | ~${estTokens(cm2.chars)} tok`,
         winner: 'agent-maxicodemode (parallel + 6x fewer turns)',
       },
       {
-        scenario: '3. Single 1-step MCP call',
+        scenario: '4. Single 1-step MCP call',
         direct: `1 turn | ${directMs3}ms | ~${estTokens(directChars3)} tok`,
         codemode: `1 turn | ${cm3.ms}ms | ~${estTokens(cm3.chars)} tok`,
         winner: 'Direct call (lower overhead)',
       },
     ];
 
+    console.log(
+      `agent-maxicodemode benchmark | Node ${process.version} | ${process.platform}/${process.arch} | ${new Date().toISOString().slice(0, 10)}`,
+    );
     console.table(rows);
   } finally {
     rmSync(dir, { recursive: true, force: true });
