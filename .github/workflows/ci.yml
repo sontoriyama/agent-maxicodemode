@@ -48,6 +48,6 @@ jobs:
             '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
             | "$RUNNER_TEMP/prefix/bin/mcp-code-mode" --serve-mcp | tee "$RUNNER_TEMP/mcp.jsonl"
-          grep -q '"supportedVersions"' "$RUNNER_TEMP/mcp.jsonl"
-          grep -q '"name": "run_code"' "$RUNNER_TEMP/mcp.jsonl"
-          grep -q '"name": "read_spill"' "$RUNNER_TEMP/mcp.jsonl"
+          grep -Eq '"supportedVersions"[[:space:]]*:' "$RUNNER_TEMP/mcp.jsonl"
+          grep -Eq '"name"[[:space:]]*:[[:space:]]*"run_code"' "$RUNNER_TEMP/mcp.jsonl"
+          grep -Eq '"name"[[:space:]]*:[[:space:]]*"read_spill"' "$RUNNER_TEMP/mcp.jsonl"
