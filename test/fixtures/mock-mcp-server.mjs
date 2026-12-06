@@ -1,6 +1,11 @@
 // Pure-Node mock MCP stdio server for integration testing.
 // Deliberately emits non-JSON garbage on stdout at startup to test dirty-stdout resilience.
+import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+
+if (process.argv[2]) {
+  writeFileSync(process.argv[2], String(process.pid));
+}
 
 process.stdout.write('MOCK-MCP-BANNER: non-json startup noise should be ignored\n');
 
@@ -131,5 +136,15 @@ rl.on('line', (line) => {
       id: req.id,
       error: { code: -32601, message: `unknown tool: ${name}` },
     });
+    return;
   }
+
+  // Legacy-only server: unknown methods (e.g. server/discover) must fail fast
+  // so a dual-era client can fall back to the initialize handshake.
+  if (req.id === undefined) return;
+  send({
+    jsonrpc: '2.0',
+    id: req.id,
+    error: { code: -32601, message: `method not found: ${req.method}` },
+  });
 });

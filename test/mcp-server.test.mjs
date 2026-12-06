@@ -1,0 +1,450 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { createMcpBridge } from '../src/mcp-client.mjs';
+
+const RUNNER = resolve('src/run.mjs');
+const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
+const MODERN_MOCK = resolve('test/fixtures/modern-only-mcp-server.mjs');
+const BIG_CATALOG = resolve('test/fixtures/big-catalog-mcp-server.mjs');
+
+function meta(version = '2026-07-28') {
+  return {
+    'io.modelcontextprotocol/protocolVersion': version,
+    'io.modelcontextprotocol/clientCapabilities': {},
+    'io.modelcontextprotocol/clientInfo': { name: 'raw-test-client', version: '0.0.0' },
+  };
+}
+
+function mockSpec(extra = []) {
+  return `mock="${process.execPath}" "${MOCK}"${extra.map((arg) => ` "${arg}"`).join('')}`;
+}
+
+// Deliberately raw: no McpStdioClient, so the server wire format is validated
+// independently of the client implementation it ships with.
+function startServer(extraArgs = [], env = {}) {
+  const child = spawn(process.execPath, [RUNNER, '--serve-mcp', ...extraArgs], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  const stderrChunks = [];
+  let nextId = 1;
+  let closed = false;
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const entry = pending.get(msg.id);
+    if (entry) {
+      pending.delete(msg.id);
+      entry.resolve(msg);
+    }
+  });
+  child.stderr.on('data', (chunk) => stderrChunks.push(String(chunk)));
+  child.on('close', (code) => {
+    closed = true;
+    for (const entry of pending.values()) {
+      entry.reject(new Error(`server exited (code ${code}): ${stderrChunks.join('')}`));
+    }
+    pending.clear();
+  });
+
+  function call(method, params, timeoutMs = 20000) {
+    const id = nextId++;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    const promise = new Promise((resolveCall, rejectCall) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectCall(new Error(`timeout waiting for ${method}: ${stderrChunks.join('')}`));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(id, {
+        resolve: (msg) => { clearTimeout(timer); resolveCall(msg); },
+        reject: (err) => { clearTimeout(timer); rejectCall(err); },
+      });
+    });
+    return { id, promise };
+  }
+
+  return {
+    child,
+    call,
+    notify(method, params) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    },
+    stderr: () => stderrChunks.join(''),
+    async close() {
+      if (closed) return 0;
+      child.stdin.end();
+      return new Promise((resolveClose) => child.on('close', resolveClose));
+    },
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+test('serve-mcp exposes dual-era discovery and rejects era-less or version-less requests', async () => {
+  const srv = startServer();
+  try {
+    const discover = await srv.call('server/discover', { _meta: meta() }).promise;
+    assert.deepEqual(discover.result.supportedVersions, ['2026-07-28', '2025-11-25', '2024-11-05']);
+    assert.equal(discover.result.capabilities.tools !== undefined, true);
+    assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'agent-maxicodemode');
+    assert.match(discover.result.instructions, /run_code/);
+
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
+    assert.match(listed.result.tools[0].description, /NOT a sandbox/);
+    assert.equal(listed.result.tools[0].inputSchema.required[0], 'code');
+
+    const noMeta = await srv.call('tools/list', {}).promise;
+    assert.equal(noMeta.error.code, -32602);
+
+    const badVersion = await srv.call('tools/list', { _meta: meta('1999-01-01') }).promise;
+    assert.equal(badVersion.error.code, -32022);
+    assert.deepEqual(badVersion.error.data, { supported: ['2026-07-28'], requested: '1999-01-01' });
+
+    const unknown = await srv.call('tools/call', { _meta: meta(), name: 'nope', arguments: {} }).promise;
+    assert.equal(unknown.error.code, -32602);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('legacy initialize echoes the requested version and keeps the connection usable without _meta', async () => {
+  const srv = startServer();
+  try {
+    const init = await srv.call('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'legacy-client', version: '0.0.0' },
+    }).promise;
+    assert.equal(init.result.protocolVersion, '2024-11-05');
+    assert.equal(init.result.serverInfo.name, 'agent-maxicodemode');
+
+    const listed = await srv.call('tools/list', {}).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
+
+    const ran = await srv.call('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'console.log("legacy"); return args.n * 2;', args: { n: 21 } },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.deepEqual(envelope.logs, ['legacy']);
+    assert.equal(envelope.result, 42);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('run_code batches upstream calls in one turn through tools, listTools and callTool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-'));
+  const srv = startServer(['--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.match(listed.result.tools[0].description, /mcp\.mock\.echo_item/);
+    assert.match(listed.result.tools[0].description, /mcp\.mock\.slow_op/);
+
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: [
+          'const discovered = (await listTools("mock")).map((t) => t.name);',
+          'const direct = await callTool("mcp.mock.echo_item", { id: args.ids[0] });',
+          'const batched = await mapBounded(args.ids, 2, (id, _i, signal) => tools.mcp.mock.echo_item({ id }, { signal }));',
+          'console.log("batched", batched.length);',
+          'return { discovered, direct, batched };',
+        ].join('\n'),
+        args: { ids: [1, 2, 3] },
+      },
+    }).promise;
+    assert.notEqual(ran.result.isError, true);
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.deepEqual(envelope.logs, ['batched 3']);
+    assert.equal(envelope.result.discovered.includes('mcp.mock.echo_item'), true);
+    assert.deepEqual(envelope.result.direct, { echoed: 1, tag: 'a' });
+    assert.deepEqual(envelope.result.batched, [
+      { echoed: 1, tag: 'a' },
+      { echoed: 2, tag: 'a' },
+      { echoed: 3, tag: 'a' },
+    ]);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('run_code reports tool errors as isError and unknown tools as protocol errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-err-'));
+  const srv = startServer(['--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const failed = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.fail_op({});' },
+    }).promise;
+    assert.equal(failed.result.isError, true);
+    const envelope = JSON.parse(failed.result.content[0].text);
+    assert.equal(envelope.ok, false);
+    assert.match(envelope.error.message, /boom from mock mcp/);
+
+    const empty = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code: '   ' } }).promise;
+    assert.equal(empty.result.isError, true);
+    assert.match(empty.result.content[0].text, /non-empty/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('large run_code output spills and read_spill pages it to the end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-spill-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return { payload: "X".repeat(900) };' },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.ok(envelope.spill?.path, 'oversized envelope must carry spill.path');
+    const full = readFileSync(envelope.spill.path, 'utf8');
+
+    const pages = [];
+    let offset = 0;
+    let total = null;
+    for (let i = 0; i < 20; i++) {
+      const pageMsg = await srv.call('tools/call', {
+        _meta: meta(),
+        name: 'read_spill',
+        arguments: { path: envelope.spill.path, offset, maxChars: 120 },
+      }).promise;
+      const page = JSON.parse(pageMsg.result.content[0].text);
+      if (total === null) total = page.totalChars;
+      assert.equal(page.totalChars, full.length);
+      assert.equal(page.offset, offset);
+      pages.push(page.text);
+      if (page.nextOffset === null) {
+        assert.equal(page.truncated, false);
+        break;
+      }
+      assert.equal(page.truncated, true);
+      assert.equal(page.nextOffset, offset + page.text.length);
+      offset = page.nextOffset;
+    }
+    assert.ok(total >= full.length - 1);
+    assert.equal(pages.join(''), full.slice(0, pages.join('').length));
+    assert.ok(pages.join('').length > 300);
+
+    const escaped = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: '../escape.json' },
+    }).promise;
+    assert.equal(escaped.result.isError, true);
+    assert.match(escaped.result.content[0].text, /must stay inside/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cancelling a queued run_code frees the queue without affecting the next execution', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-cancel-'));
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const slow = srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'await new Promise((r) => setTimeout(r, 5000)); return "slow";' },
+    });
+    const fast = srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return "fast";' },
+    });
+
+    await waitFor(() => srv.child.exitCode === null, 1000);
+    await new Promise((r) => setTimeout(r, 100));
+    srv.notify('notifications/cancelled', { requestId: slow.id, reason: 'test' });
+
+    const slowMsg = await slow.promise;
+    assert.equal(slowMsg.result.isError, true);
+    assert.match(slowMsg.result.content[0].text, /cancelled/);
+
+    const fastMsg = await fast.promise;
+    assert.notEqual(fastMsg.result.isError, true);
+    const envelope = JSON.parse(fastMsg.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.result, 'fast');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--allow-tools filters the catalog and blocks denied tools at execution time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-allow-'));
+  const srv = startServer(
+    ['--allow-tools', 'run_code,read_spill,mcp.mock.echo_item', '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const description = listed.result.tools[0].description;
+    assert.match(description, /mcp\.mock\.echo_item/);
+    assert.doesNotMatch(description, /mcp\.mock\.slow_op/);
+    assert.doesNotMatch(description, /mcp\.mock\.fail_op/);
+
+    const throughNamespace = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.slow_op({ ms: 5 });' },
+    }).promise;
+    const namespaceEnvelope = JSON.parse(throughNamespace.result.content[0].text);
+    assert.equal(namespaceEnvelope.ok, false);
+    assert.match(namespaceEnvelope.error.message, /not allowed by --allow-tools/);
+
+    const throughCallTool = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await callTool("mcp.mock.fail_op", {});' },
+    }).promise;
+    const callToolEnvelope = JSON.parse(throughCallTool.result.content[0].text);
+    assert.equal(callToolEnvelope.ok, false);
+    assert.match(callToolEnvelope.error.message, /not allowed by --allow-tools/);
+
+    const allowed = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 9 });' },
+    }).promise;
+    const allowedEnvelope = JSON.parse(allowed.result.content[0].text);
+    assert.equal(allowedEnvelope.ok, true);
+    assert.deepEqual(allowedEnvelope.result, { echoed: 9, tag: 'a' });
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an oversized catalog is truncated and list_tools is exposed as the escape hatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-big-'));
+  const srv = startServer(
+    ['--mcp', `big="${process.execPath}" "${BIG_CATALOG}" 120`],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const names = listed.result.tools.map((t) => t.name);
+    assert.equal(names.includes('list_tools'), true);
+    const runCode = listed.result.tools.find((t) => t.name === 'run_code');
+    assert.ok(runCode.description.length <= 6000, `description was ${runCode.description.length} chars`);
+
+    const all = await srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise;
+    const catalog = JSON.parse(all.result.content[0].text);
+    assert.equal(catalog.tools.length, 120);
+    assert.equal(catalog.tools[0].name, 'mcp.big.tool_0');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('client detects modern-only and legacy-only upstreams and negotiates each era', async () => {
+  const modern = createMcpBridge({ modern: { command: process.execPath, args: [MODERN_MOCK] } });
+  try {
+    const tools = await modern.listAll();
+    assert.deepEqual(tools.map((t) => t.name), ['mcp.modern.modern_echo']);
+    assert.equal(modern.getClient('modern').era, 'modern');
+    assert.equal(modern.getClient('modern').protocolVersion, '2026-07-28');
+    const echoed = await modern.namespace.modern.modern_echo({ value: 'hi' });
+    assert.deepEqual(echoed, { value: 'hi' });
+  } finally {
+    await modern.closeAll();
+  }
+
+  const legacy = createMcpBridge({ legacy: { command: process.execPath, args: [MOCK] } });
+  try {
+    const tools = await legacy.listAll();
+    assert.equal(tools.length, 3);
+    assert.equal(legacy.getClient('legacy').era, 'legacy');
+    assert.equal(legacy.getClient('legacy').protocolVersion, '2024-11-05');
+  } finally {
+    await legacy.closeAll();
+  }
+});
+
+test('shutdown closes upstream children without leaving orphans', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-orphan-'));
+  const pidFile = join(dir, 'upstream.pid');
+  const srv = startServer(
+    ['--mcp', mockSpec([pidFile])],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  let upstreamPid = null;
+  try {
+    await srv.call('tools/list', { _meta: meta() }).promise;
+    upstreamPid = Number(readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isInteger(upstreamPid) && upstreamPid > 0);
+    const code = await srv.close();
+    assert.equal(code, 0);
+    const gone = await waitFor(() => {
+      try {
+        process.kill(upstreamPid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 5000);
+    assert.equal(gone, true, `upstream pid ${upstreamPid} is still alive`);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end against a real MCP upstream', { skip: process.env.CODEMODE_MCP_E2E !== '1' ? 'set CODEMODE_MCP_E2E=1 to run' : false }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-e2e-'));
+  const spec = process.env.CODEMODE_MCP_E2E_SPEC || mockSpec();
+  const srv = startServer(['--mcp', spec], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.ok(listed.result.tools.length >= 2);
+    const alias = spec.slice(0, spec.indexOf('='));
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: `return (await listTools("${alias}")).length;` },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+    assert.ok(envelope.result >= 1);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

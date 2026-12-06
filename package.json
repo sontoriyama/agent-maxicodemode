@@ -41,7 +41,7 @@
     "./plugins/engram": "./src/plugins/engram.mjs"
   },
   "scripts": {
-    "test": "node --test test/codemode.test.mjs test/mcp-client.test.mjs",
+    "test": "node --test test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs",
     "prepublishOnly": "npm test"
   },
   "publishConfig": {
