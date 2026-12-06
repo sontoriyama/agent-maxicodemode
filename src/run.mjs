@@ -16,7 +16,9 @@ export const DEFAULT_MAX_CHARS = 32000;
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const ESM_EXPORT_RE = /^\s*export\s+(?:default|async\s+function\s+run|function\s+run|const\s+run|\{[^}]*\brun\b)/m;
+const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected token 'export'|cannot use 'import\.meta' outside a module/i;
+
+export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -24,12 +26,6 @@ export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   }
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_STDIN_BYTES;
-}
-
-function stripCommentsForExportCheck(source) {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
 }
 
 export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
@@ -128,9 +124,19 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--list-tools=')) {
       opts.mode = 'list-tools';
       opts.listFilter = arg.slice('--list-tools='.length) || null;
+    } else if (arg === '--version' || arg === '-v') {
+      opts.mode = 'version';
+    } else if (arg === '--help' || arg === '-h') {
+      opts.mode = 'help';
+    } else if (arg.startsWith('--')) {
+      throw new Error(`unknown flag: ${arg}`);
     } else {
       positional.push(arg);
     }
+  }
+
+  if (opts.mode === 'version' || opts.mode === 'help') {
+    return opts;
   }
 
   if (opts.mode === 'list-tools') {
@@ -223,17 +229,24 @@ export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR 
   });
 }
 
-async function executeSourceCode(code, { tools, args, spill }) {
-  if (ESM_EXPORT_RE.test(stripCommentsForExportCheck(code))) {
-    const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
-    const mod = await import(dataUrl);
-    const run = mod.run ?? mod.default;
-    if (typeof run !== 'function') {
-      throw new Error('program must export run({ tools, args }) or a default function');
-    }
-    return run({ tools, args, mapBounded, spill });
+async function importModuleSource(code, { tools, args, spill }) {
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+  const mod = await import(dataUrl);
+  const run = mod.run ?? mod.default;
+  if (typeof run !== 'function') {
+    throw new Error('program must export run({ tools, args }) or a default function');
   }
-  const fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', code);
+  return run({ tools, args, mapBounded, spill });
+}
+
+async function executeSourceCode(code, { tools, args, spill }) {
+  let fn;
+  try {
+    fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', code);
+  } catch (err) {
+    if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
+    return importModuleSource(code, { tools, args, spill });
+  }
   return fn(tools, args, mapBounded, execTool, execJson, spill);
 }
 
@@ -246,14 +259,20 @@ function isDirectCliRun() {
   }
 }
 
-function printUsage() {
-  console.error([
+function usageText() {
+  return [
     'usage:',
     '  agent-maxicodemode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>|--no-default-plugins]',
     '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
     '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
     '  agent-maxicodemode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-  ].join('\n'));
+    '  agent-maxicodemode --version|-v',
+    '  agent-maxicodemode --help|-h',
+  ].join('\n');
+}
+
+function printUsage() {
+  console.error(usageText());
 }
 
 async function main() {
@@ -264,6 +283,16 @@ async function main() {
     console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
     printUsage();
     process.exit(2);
+  }
+
+  if (opts.mode === 'version') {
+    console.log(VERSION);
+    return;
+  }
+
+  if (opts.mode === 'help') {
+    console.log(usageText());
+    return;
   }
 
   if (!opts.mode) {
@@ -362,53 +391,72 @@ async function main() {
     await mcpBridge?.closeAll();
   }
 
-  const envelope = {
-    ok: !failed,
-    program: programLabel,
-    startedAt,
-    finishedAt: new Date().toISOString(),
-    logs,
-    ...(failed ? { error: errorPayload } : { result: result ?? null }),
-  };
-
-  let text;
-  try {
-    text = safeJsonStringify(envelope, 2);
-  } catch (e) {
-    failed = true;
-    text = safeJsonStringify(
-      {
-        ok: false,
-        program: programLabel,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        logs,
-        error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
-      },
-      2,
-    );
-  }
-
-  const maxChars = parseMaxChars();
-  const { text: shown, truncated } = boundOutput(text, maxChars);
+  const finishedAt = new Date().toISOString();
+  const stamp = startedAt.replace(/[:.]/g, '-');
+  const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
 
   let outPath = null;
   try {
     mkdirSync(outDir, { recursive: true, mode: 0o700 });
-    const stamp = startedAt.replace(/[:.]/g, '-');
-    const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
-    const candidatePath = resolve(outDir, `${spillStem}-${stamp}-${suffix}.json`);
-    writeFileSync(candidatePath, text, { mode: 0o600, flag: 'wx' });
-    outPath = candidatePath;
+    outPath = resolve(outDir, `${spillStem}-${stamp}-${suffix}.json`);
   } catch (e) {
-    console.error(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
+    console.error(`[codemode] spill-dir-failed: ${e instanceof Error ? e.message : String(e)}`);
   }
+
+  const serialize = (spillPath) => {
+    const envelope = {
+      ok: !failed,
+      version: VERSION,
+      program: programLabel,
+      startedAt,
+      finishedAt,
+      logs,
+      ...(failed ? { error: errorPayload } : { result: result ?? null }),
+      ...(spillPath ? { spill: { path: spillPath } } : {}),
+    };
+    try {
+      return safeJsonStringify(envelope, 2);
+    } catch (e) {
+      failed = true;
+      return safeJsonStringify(
+        {
+          ok: false,
+          version: VERSION,
+          program: programLabel,
+          startedAt,
+          finishedAt,
+          logs,
+          error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
+          ...(spillPath ? { spill: { path: spillPath } } : {}),
+        },
+        2,
+      );
+    }
+  };
+
+  const maxChars = parseMaxChars();
+  let text = serialize(null);
+  if (outPath && text.length > maxChars) {
+    text = serialize(outPath);
+  }
+
+  if (outPath) {
+    try {
+      writeFileSync(outPath, text, { mode: 0o600, flag: 'wx' });
+    } catch (e) {
+      console.error(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
+      outPath = null;
+      text = serialize(null);
+    }
+  }
+
+  const { text: shown, truncated } = boundOutput(text, maxChars);
 
   console.log(shown);
   if (truncated) {
-    console.error(`[codemode] output-limit: ${text.length} chars > ${maxChars}${outPath ? `; full output: ${outPath}` : ''}`);
+    console.error(`[codemode] v${VERSION} output-limit: ${text.length} chars > ${maxChars}${outPath ? `; full output: ${outPath}` : ''}`);
   } else {
-    console.error(`[codemode] ${text.length} chars${outPath ? `; full output: ${outPath}` : ''}`);
+    console.error(`[codemode] v${VERSION} ${text.length} chars${outPath ? `; full output: ${outPath}` : ''}`);
   }
   if (failed) process.exitCode = 1;
 }

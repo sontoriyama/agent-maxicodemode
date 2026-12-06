@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify } from '../src/run.mjs';
+import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -521,6 +521,86 @@ test('spill.read() filters previous spilled JSON in -e and blocks path traversal
     ).catch((e) => e);
     assert.equal(missing.code, 1);
     assert.match(JSON.parse(missing.stdout).error.message, /no spill files found/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--version prints the package version and --help prints usage to stdout, both exiting 0', async () => {
+  const version = await execFileAsync(process.execPath, [RUNNER, '--version']);
+  assert.equal(version.stdout.trim(), VERSION);
+  assert.match(VERSION, /^\d+\.\d+\.\d+$/);
+
+  const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
+  assert.match(help.stdout, /^usage:/m);
+  assert.match(help.stdout, /--version/);
+  assert.equal(help.stderr, '');
+});
+
+test('unknown long flags are usage errors (exit 2) instead of being imported as program paths', async () => {
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--nope']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /unknown flag: --nope/);
+      assert.match(err.stderr, /^usage:/m);
+      assert.equal(err.stdout, '');
+      return true;
+    },
+  );
+});
+
+test('envelope keeps version always and adds spill.path only when stdout was truncated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-envelope-'));
+  const outDir = join(dir, 'out');
+  try {
+    const small = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { nested: { ok: true } };'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    const smallEnvelope = JSON.parse(small.stdout);
+    assert.equal(smallEnvelope.version, VERSION);
+    assert.equal('spill' in smallEnvelope, false, 'non-truncated envelopes stay compact');
+    assert.ok(small.stderr.includes(`v${VERSION}`));
+    const smallPath = small.stderr.match(/full output: (.+)$/m)[1].trim();
+    assert.ok(existsSync(smallPath));
+    assert.deepEqual(JSON.parse(readFileSync(smallPath, 'utf8')).result, { nested: { ok: true } });
+
+    const big = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { payload: "X".repeat(500) };'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+    );
+    assert.ok(big.stdout.includes('code mode output truncated'));
+    const bigPath = big.stderr.match(/full output: (.+)$/m)[1].trim();
+    const spilled = JSON.parse(readFileSync(bigPath, 'utf8'));
+    assert.equal(spilled.version, VERSION);
+    assert.equal(spilled.spill.path, bigPath);
+    assert.equal(spilled.result.payload.length, 500);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('module syntax is detected from the parser, not from export-like strings in a snippet', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-esm-'));
+  const outDir = join(dir, 'out');
+  const env = { ...process.env, CODEMODE_OUT_DIR: outDir };
+  try {
+    const quoted = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'const doc = "\\nexport default 1";\nconst notImport = "import x from y";\nreturn doc.length + notImport.length;'],
+      { env },
+    );
+    assert.equal(JSON.parse(quoted.stdout).result, 17 + 15);
+
+    const module = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'export default async () => ({ mode: "module" });'],
+      { env },
+    );
+    assert.equal(JSON.parse(module.stdout).result.mode, 'module');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
