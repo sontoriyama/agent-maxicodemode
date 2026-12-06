@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify } from '../src/run.mjs';
-import { createManifestTools, createRegistry, execTool, mapBounded, ToolCallError, tools } from '../src/tools.mjs';
+import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -339,4 +339,63 @@ test('parseCliArgs handles plugin selection and manifest flags cleanly', () => {
   assert.deepEqual(parsed.plugins, ['gh']);
   assert.equal(parsed.manifestPath, 'tools.json');
   assert.equal(parsed.argsJson, '{"a":1}');
+});
+
+test('clampConcurrency bounds invalid, negative, and infinite values to 1..MAX_CONCURRENCY', () => {
+  assert.equal(clampConcurrency(undefined), 4);
+  assert.equal(clampConcurrency(0), 1);
+  assert.equal(clampConcurrency(-5), 1);
+  assert.equal(clampConcurrency(Number.NaN), 1);
+  assert.equal(clampConcurrency(Infinity), MAX_CONCURRENCY);
+  assert.equal(clampConcurrency(999), MAX_CONCURRENCY);
+  assert.equal(clampConcurrency(6), 6);
+});
+
+test('mapBounded aborts in-flight execTool child processes on first failure', async () => {
+  let aborted = false;
+  await assert.rejects(
+    () => mapBounded(['slow', 'fail'], 2, async (item, _idx, signal) => {
+      if (item === 'fail') {
+        await new Promise((r) => setTimeout(r, 30));
+        throw new Error('boom');
+      }
+      signal.addEventListener('abort', () => { aborted = true; });
+      return execTool('test.slow', process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { signal });
+    }),
+    /boom/,
+  );
+  assert.equal(aborted, true);
+});
+
+test('registry uses null-prototype frozen namespaces and rejects mutations', () => {
+  const reg = createRegistry({ plugins: ['gh'] });
+  assert.equal(Object.getPrototypeOf(reg), null);
+  assert.equal(Object.isFrozen(reg), true);
+  assert.equal(Object.isFrozen(reg.gh), true);
+  assert.throws(() => { reg.gh.injected = () => {}; }, TypeError);
+});
+
+test('runner enforces CODEMODE_MAX_STDIN_BYTES and ignores commented export lines in snippets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-harden-'));
+  const outDir = join(dir, 'out');
+  try {
+    const tooBig = await runWithStdin(
+      ['-'],
+      'return "' + 'A'.repeat(200) + '";',
+      { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_STDIN_BYTES: '64' },
+    );
+    assert.equal(tooBig.code, 1);
+    const errEnv = JSON.parse(tooBig.stdout);
+    assert.equal(errEnv.ok, false);
+    assert.ok(errEnv.error.message.includes('stdin exceeds limit'));
+
+    const commented = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', '// export async function run() {}\nreturn args.ok;', '{"ok":true}'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.equal(JSON.parse(commented.stdout).result, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

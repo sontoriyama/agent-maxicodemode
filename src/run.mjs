@@ -12,9 +12,24 @@ import { inspect } from 'node:util';
 import { createRegistry, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 export const DEFAULT_MAX_CHARS = 32000;
+export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const ESM_EXPORT_RE = /^\s*export\s+(?:default|async\s+function\s+run|function\s+run|const\s+run)/m;
+const ESM_EXPORT_RE = /^\s*export\s+(?:default|async\s+function\s+run|function\s+run|const\s+run|\{[^}]*\brun\b)/m;
+
+export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_MAX_STDIN_BYTES;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_STDIN_BYTES;
+}
+
+function stripCommentsForExportCheck(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+}
 
 export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -124,10 +139,16 @@ export function parseCliArgs(argv, env = process.env) {
   return opts;
 }
 
-async function readStdin() {
+async function readStdin(maxBytes = parseMaxStdinBytes()) {
   const chunks = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error(`stdin exceeds limit of ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -152,7 +173,7 @@ function normalizeError(err) {
 }
 
 async function executeSourceCode(code, { tools, args }) {
-  if (ESM_EXPORT_RE.test(code)) {
+  if (ESM_EXPORT_RE.test(stripCommentsForExportCheck(code))) {
     const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
     const mod = await import(dataUrl);
     const run = mod.run ?? mod.default;

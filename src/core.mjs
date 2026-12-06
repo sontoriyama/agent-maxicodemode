@@ -57,12 +57,13 @@ function extractErrorDetail(err, cmd) {
   return (detail || `${cmd} failed`) + suffix;
 }
 
-export async function execTool(toolName, cmd, args, { timeout = 180000 } = {}) {
+export async function execTool(toolName, cmd, args, { timeout = 180000, signal } = {}) {
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
       timeout,
+      signal,
       windowsHide: true,
     });
     return stdout;
@@ -80,19 +81,37 @@ export async function execJson(toolName, cmd, args, opts) {
   }
 }
 
+export const MAX_CONCURRENCY = 16;
+
+export function clampConcurrency(concurrency, fallback = 4) {
+  if (concurrency === undefined || concurrency === null) return fallback;
+  const n = Number(concurrency);
+  if (n === Infinity) return MAX_CONCURRENCY;
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(Math.floor(n), MAX_CONCURRENCY);
+}
+
 export async function mapBounded(items, concurrency, fn) {
   if (!Array.isArray(items)) {
     throw new TypeError('mapBounded: items must be an array');
   }
-  const limit = Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 4;
+  const limit = clampConcurrency(concurrency, 4);
   const results = new Array(items.length);
+  const controller = new AbortController();
   let next = 0;
+
   async function worker() {
-    while (next < items.length) {
+    while (next < items.length && !controller.signal.aborted) {
       const idx = next++;
-      results[idx] = await fn(items[idx], idx);
+      try {
+        results[idx] = await fn(items[idx], idx, controller.signal);
+      } catch (err) {
+        if (!controller.signal.aborted) controller.abort(err);
+        throw err;
+      }
     }
   }
+
   const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
   await Promise.all(workers);
   return results;

@@ -23,14 +23,14 @@ Most coding harnesses still do not ship a native Code Mode engine, or require cl
 ### Key properties
 
 - **Zero dependencies:** pure Node.js ESM (`>= 20`), runs anywhere `node` is installed.
-- **No temp files required:** run one-shot scripts inline (`--code` / `-e`) or over `stdin` (`-` / `--stdin`), or keep reusable `.mjs` programs on disk. Built-in `mapBounded(items, concurrency, fn)` is injected automatically.
+- **No temp files required:** run one-shot scripts inline (`--code` / `-e`) or over `stdin` (`-` / `--stdin`, bounded by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`), or keep reusable `.mjs` programs on disk. Built-in `mapBounded(items, concurrency, fn)` is injected automatically with concurrency clamped to `1..16` and a shared `AbortSignal` passed as the 3rd callback argument to cancel in-flight child processes on failure.
 - **Declarative CLI manifests + progressive discovery:** plug in **any** CLI (`git`, `kubectl`, `aws`, `docker`, internal CLIs) via a JSON manifest (`--manifest`) with typed parameter validation (`int`, `repo`, `safeToken`, `enum`, non-flag `string`) and inspect available tools on demand with `--list-tools [filter]` or `tools.describe()`.
 - **Decoupled optional plugins:** built-in `gh` and `engram` helpers live in `src/plugins/` and can be selected (`--plugins gh`) or disabled (`--no-default-plugins`) for a pure manifest setup.
 - **Bounded stdout + lossless disk spill:** full valid JSON is always written to `.agent/out/` (`0o600` permissions, unique PID+hex filename). If stdout exceeds `CODEMODE_MAX_OUTPUT_CHARS` (default `32000`), stdout is truncated head+tail as plain text so one huge response never kills your session.
 - **Read-only by convention (not a sandbox):** programs run with normal host Node.js privileges (`execTool` and `execJson` are also available in inline scope). Argument and manifest validation prevent accidental flag injection, not hostile code; keep writes and external side effects outside programs in explicit, visible tool calls.
 - **Inline / `stdin` ESM note:** ESM `export` snippets passed via `-e` or `stdin` run through `data:` URLs and therefore do not support relative `./` imports (use file mode `<program.mjs>` when you need local imports).
 
-> **Important:** Add `.agent/out/` to your project's `.gitignore` so spilled payloads are never committed.
+> **Important:** Add `.agent/` (or `.agent/out/`) to your project's `.gitignore` so spilled payloads are never committed accidentally.
 
 ## When to use (and when NOT to)
 
@@ -103,6 +103,7 @@ Every `{{param}}` is substituted into a single `execFile` argument (never shell-
 - `--no-default-plugins`: disable built-in plugins (pure manifest / custom mode).
 - `--list-tools [filter]`: print compact JSON catalog of registered tools and exit.
 - `CODEMODE_MAX_OUTPUT_CHARS`: max stdout chars before head+tail truncation (default: `32000`).
+- `CODEMODE_MAX_STDIN_BYTES`: max bytes accepted from `stdin` in `-`/`--stdin` mode (default: `1048576` = 1 MiB).
 - `CODEMODE_OUT_DIR`: directory for full JSON spill files (default: `.agent/out`).
 
 ## Agent Integration

@@ -5,9 +5,11 @@ import {
   assertFields,
   assertPositiveInt,
   assertRepo,
+  clampConcurrency,
   execJson,
   execTool,
   mapBounded,
+  MAX_CONCURRENCY,
   REPO_RE,
   SAFE_TOKEN_RE,
   ToolCallError,
@@ -27,15 +29,23 @@ function setNested(root, dottedName, fn) {
   for (let i = 0; i < parts.length - 1; i++) {
     const seg = parts[i];
     if (!Object.prototype.hasOwnProperty.call(cursor, seg) || typeof cursor[seg] !== 'object' || cursor[seg] === null) {
-      cursor[seg] = {};
+      cursor[seg] = Object.create(null);
     }
     cursor = cursor[seg];
   }
   cursor[parts.at(-1)] = fn;
 }
 
+function deepFreeze(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  for (const key of Object.keys(obj)) {
+    deepFreeze(obj[key]);
+  }
+  return Object.freeze(obj);
+}
+
 export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manifest } = {}) {
-  const registry = {};
+  const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
 
@@ -46,7 +56,7 @@ export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manif
     if (!plugin) {
       throw new Error(`unknown plugin: ${key} (available: ${Object.keys(BUILTIN_PLUGINS).join(', ')})`);
     }
-    registry[plugin.namespace] = plugin.api;
+    registry[plugin.namespace] = Object.assign(Object.create(null), plugin.api);
     for (const [fnName, fn] of Object.entries(plugin.api)) {
       flat.set(`${plugin.namespace}.${fnName}`, fn);
     }
@@ -87,7 +97,7 @@ export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manif
     return fn(input);
   };
 
-  return registry;
+  return deepFreeze(registry);
 }
 
 export const tools = createRegistry();
@@ -96,6 +106,7 @@ export {
   assertFields,
   assertPositiveInt,
   assertRepo,
+  clampConcurrency,
   createManifestTools,
   engram,
   execJson,
@@ -104,6 +115,7 @@ export {
   ISSUE_FIELDS,
   loadManifest,
   mapBounded,
+  MAX_CONCURRENCY,
   PR_FIELDS,
   REPO_RE,
   SAFE_TOKEN_RE,
