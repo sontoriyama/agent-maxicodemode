@@ -11,6 +11,7 @@ import {
   createMcpBridge,
   loadMcpConfig,
   parseMcpInlineSpec,
+  quoteCmdArg,
 } from '../src/mcp-client.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -164,6 +165,55 @@ test('CLI --mcp supports --list-tools progressive discovery and inline -e batchi
       { echoed: 30, tag: 'a' },
     ]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('quoteCmdArg safely quotes npm .cmd edge cases and rejects forbidden chars', () => {
+  assert.equal(quoteCmdArg(''), '""');
+  assert.equal(quoteCmdArg('plain'), 'plain');
+  assert.equal(quoteCmdArg('foo)'), '"foo)"');
+  assert.equal(quoteCmdArg('a,b;c=d'), '"a,b;c=d"');
+  assert.equal(quoteCmdArg('C:\\my dir\\'), '"C:\\my dir\\\\"');
+  assert.throws(() => quoteCmdArg('http://x/%20'), /forbidden character/);
+  assert.throws(() => quoteCmdArg('bad"arg'), /forbidden character/);
+  assert.throws(() => quoteCmdArg('bad\narg'), /forbidden character/);
+});
+
+test('McpStdioClient respawns cleanly after initialize timeout without stale close interference', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-mcp-respawn-'));
+  const marker = join(dir, 'first.done');
+  const script = join(dir, 'flaky-mcp.mjs');
+  writeFileSync(
+    script,
+    `import { existsSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const marker = process.argv[2];
+const slowFirst = !existsSync(marker);
+if (slowFirst) writeFileSync(marker, String(process.pid));
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    if (slowFirst) return; // hang first child to trigger initialize timeout
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\\n');
+  } else if (req.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid }) }] } }) + '\\n');
+  }
+});
+`,
+  );
+
+  const bridge = createMcpBridge({
+    flaky: { command: process.execPath, args: [script, marker], timeout: 150 },
+  });
+  try {
+    await assert.rejects(() => bridge.namespace.flaky.ping_tool({}), ToolCallError);
+    // Immediate respawn without sleep must succeed on a fresh child PID
+    const res = await bridge.namespace.flaky.ping_tool({}, { timeout: 3000 });
+    assert.equal(typeof res.pid, 'number');
+  } finally {
+    await bridge.closeAll();
     rmSync(dir, { recursive: true, force: true });
   }
 });

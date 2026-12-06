@@ -119,10 +119,10 @@ export function loadMcpConfig(configPath) {
 }
 
 export function compactInputSchema(schema) {
-  if (!schema || typeof schema !== 'object') return {};
+  const out = Object.create(null);
+  if (!schema || typeof schema !== 'object') return out;
   const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  const out = {};
   for (const [name, prop] of Object.entries(props)) {
     if (!prop || typeof prop !== 'object') {
       out[name] = required.has(name) ? 'any (required)' : 'any (optional)';
@@ -186,15 +186,25 @@ function unwrapMcpResult(toolName, result) {
 function resolveWindowsBatchTarget(command, env) {
   const ext = extname(command).toLowerCase();
   if (ext === '.cmd' || ext === '.bat') return command;
-  if (ext || command.includes('\\') || command.includes('/')) return null;
+  if (ext) return null;
 
-  const pathEnv = env?.PATH || env?.Path || process.env.PATH || process.env.Path || '';
-  const dirs = pathEnv.split(delimiter).filter(Boolean);
-  const pathext = (env?.PATHEXT || process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+  const pathext = (env?.PATHEXT || '.COM;.EXE;.BAT;.CMD')
     .split(';')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
 
+  if (command.includes('\\') || command.includes('/')) {
+    for (const candidateExt of pathext) {
+      const full = `${command}${candidateExt}`;
+      if (existsSync(full)) {
+        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
+      }
+    }
+    return null;
+  }
+
+  const pathEnv = env?.PATH || env?.Path || '';
+  const dirs = pathEnv.split(delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const candidateExt of pathext) {
       const full = join(dir, `${command}${candidateExt}`);
@@ -206,14 +216,14 @@ function resolveWindowsBatchTarget(command, env) {
   return null;
 }
 
-function quoteCmdArg(arg) {
+export function quoteCmdArg(arg) {
   const str = String(arg);
-  if (/[\r\n\0]/.test(str)) {
-    throw new Error('MCP command argument contains forbidden control character');
+  if (/[\r\n\0"%]/.test(str)) {
+    throw new Error('MCP .cmd/.bat argument contains forbidden character (newline, NUL, quote, or %)');
   }
   if (str.length === 0) return '""';
-  if (/[\s"&|<>^%!]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
+  if (/[\s&|<>^!(),;=]/.test(str)) {
+    return `"${str.replace(/\\+$/, '$&$&')}"`;
   }
   return str;
 }
@@ -296,12 +306,11 @@ export class McpStdioClient {
   }
 
   _resetChild(child, err) {
-    if (this.child === child) {
-      this.child = null;
-      this.readyPromise = null;
-      this.buffer = '';
-    }
-    this._failAll(err);
+    if (this.child !== child) return;
+    this.child = null;
+    this.readyPromise = null;
+    this.buffer = '';
+    if (err) this._failAll(err);
   }
 
   _spawnIfNeeded() {
@@ -326,6 +335,7 @@ export class McpStdioClient {
     this.buffer = '';
 
     child.stdin.on('error', (err) => {
+      if (this.child !== child) return;
       if (this.verbose) {
         process.stderr.write(`[mcp:${this.alias}:stdin-error] ${err.code || err.message}\n`);
       }
@@ -335,7 +345,10 @@ export class McpStdioClient {
     });
 
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => this._onStdoutChunk(chunk));
+    child.stdout.on('data', (chunk) => {
+      if (this.child !== child) return;
+      this._onStdoutChunk(chunk);
+    });
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
@@ -399,9 +412,9 @@ export class McpStdioClient {
   _onStdoutChunk(chunk) {
     this.buffer += chunk;
     if (this.buffer.length > MAX_BUFFER_CHARS) {
-      this.buffer = '';
-      this._failAll(new ToolCallError(`mcp.${this.alias}`, 'MCP stdout buffer exceeded limit'));
-      this._killTree(this.child, 'SIGKILL');
+      const doomed = this.child;
+      this._resetChild(doomed, new ToolCallError(`mcp.${this.alias}`, 'MCP stdout buffer exceeded limit'));
+      this._killTree(doomed, 'SIGKILL', { forceGroup: true });
       return;
     }
     let start = 0;
@@ -423,25 +436,36 @@ export class McpStdioClient {
     }
   }
 
-  _killTree(child, signal) {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  _killTree(child, signal, { forceGroup = false } = {}) {
+    if (!child) return;
+    const directAlive = child.exitCode === null && child.signalCode === null;
     if (process.platform === 'win32') {
+      if (!directAlive) return;
       if (signal === 'SIGKILL' && child.pid) {
         try {
-          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+          const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
             windowsHide: true,
             stdio: 'ignore',
-          }).unref?.();
+          });
+          killer.on('error', () => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try { child.kill(); } catch {}
+            }
+          });
+          killer.unref?.();
           return;
         } catch {}
       }
       try { child.kill(); } catch {}
       return;
     }
-    try {
-      if (child.pid) process.kill(-child.pid, signal);
-      else child.kill(signal);
-    } catch {
+    if (child.pid && (directAlive || forceGroup)) {
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {}
+    }
+    if (directAlive) {
       try { child.kill(signal); } catch {}
     }
   }
@@ -537,8 +561,8 @@ export class McpStdioClient {
           this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
         } catch (err) {
           const failedChild = this.child;
-          this.readyPromise = null;
-          this._killTree(failedChild, 'SIGKILL');
+          this._resetChild(failedChild);
+          this._killTree(failedChild, 'SIGKILL', { forceGroup: true });
           throw err;
         }
       })();
@@ -561,6 +585,7 @@ export class McpStdioClient {
       );
       if (Array.isArray(res?.tools)) {
         for (const t of res.tools) {
+          if (!t || typeof t.name !== 'string') continue;
           items.push({
             name: `mcp.${this.alias}.${t.name}`,
             rawName: t.name,
@@ -607,20 +632,22 @@ export class McpStdioClient {
         if (settled) return;
         settled = true;
         child.off('close', done);
+        child.off('error', done);
         clearTimeout(termTimer);
         clearTimeout(killTimer);
         resolveClose();
       };
       child.once('close', done);
+      child.once('error', done);
       try {
         child.stdin?.end();
       } catch {}
       const termTimer = setTimeout(() => {
-        this._killTree(child, 'SIGTERM');
+        this._killTree(child, 'SIGTERM', { forceGroup: true });
       }, 200);
       termTimer.unref?.();
       const killTimer = setTimeout(() => {
-        this._killTree(child, 'SIGKILL');
+        this._killTree(child, 'SIGKILL', { forceGroup: true });
         done();
       }, 700);
       killTimer.unref?.();
