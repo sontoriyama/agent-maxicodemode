@@ -39,8 +39,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Cancellation aborts only the affected `run_code` (per-request `AbortController`); shared upstream clients are
   never killed for a cancellation. A client that ignores cancellation and accumulates timeouts is recycled and
   its in-flight requests fail with an explicit error.
-- `process.stdout.write` and `process.exit` are captured while a program runs (server mode and CLI alike), so a
-  program cannot corrupt the JSON envelope or the MCP transport.
+- `process.stdout.write` and `process.exit` are captured while a program runs, so a program cannot corrupt
+  the JSON envelope or the MCP transport. In `--serve-mcp` the stdout writer is additionally diverted to
+  stderr for the whole server lifetime, so late writes from timers or floating promises after a run cannot
+  corrupt the JSON-RPC stream.
+- **Renamed the package to `mcp-code-mode`** (was `agent-maxicodemode`) ahead of the first npm publish. The CLI
+  binary, `bin` entry and MCP `serverInfo`/`clientInfo` names follow the package name; GitHub repository URLs
+  are unchanged.
 
 ### Fixed
 

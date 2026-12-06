@@ -1,6 +1,6 @@
 // Example program: batch PR status with bounded concurrency (default: 4 in flight).
 // Usage:
-//   agent-maxicodemode examples/pr-status.program.mjs '{"targets":[{"repo":"owner/repo","number":123}]}'
+//   mcp-code-mode examples/pr-status.program.mjs '{"targets":[{"repo":"owner/repo","number":123}]}'
 
 function summarizeChecks(rollup) {
   if (!Array.isArray(rollup) || rollup.length === 0) return 'none';

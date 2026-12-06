@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Reproducible, honest benchmark comparing direct tool-by-tool calls vs agent-maxicodemode
+// Reproducible, honest benchmark comparing direct tool-by-tool calls vs mcp-code-mode
 // against the local pure-Node mock MCP server (zero network flakiness, zero external deps).
 // Includes 2 multi-step scenarios where Code Mode wins and 1 single-step scenario where direct wins.
 import { execFile } from 'node:child_process';
@@ -109,19 +109,19 @@ async function main() {
         scenario: '1. 10x small MCP fetch + aggregate',
         direct: `10 turns | ${directMs1}ms | ~${estTokens(directChars1)} tok`,
         codemode: `1 turn | ${cm1.ms}ms | ~${estTokens(cm1.chars)} tok`,
-        winner: 'agent-maxicodemode (10x fewer turns; tiny payloads)',
+        winner: 'mcp-code-mode (10x fewer turns; tiny payloads)',
       },
       {
         scenario: '2. 10x ~4 KB synthetic MCP payloads + filter',
         direct: `10 turns | ${directMsLarge}ms | ~${estTokens(directCharsLarge)} tok`,
         codemode: `1 turn | ${cmLarge.ms}ms | ~${estTokens(cmLarge.chars)} tok`,
-        winner: `agent-maxicodemode (~${Math.round(directCharsLarge / cmLarge.chars)}x fewer payload tok)`,
+        winner: `mcp-code-mode (~${Math.round(directCharsLarge / cmLarge.chars)}x fewer payload tok)`,
       },
       {
         scenario: '3. 6x concurrent slow MCP ops (40ms)',
         direct: `6 turns | ${directMs2}ms | ~${estTokens(directChars2)} tok`,
         codemode: `1 turn | ${cm2.ms}ms | ~${estTokens(cm2.chars)} tok`,
-        winner: 'agent-maxicodemode (parallel + 6x fewer turns)',
+        winner: 'mcp-code-mode (parallel + 6x fewer turns)',
       },
       {
         scenario: '4. Single 1-step MCP call',
@@ -132,7 +132,7 @@ async function main() {
     ];
 
     console.log(
-      `agent-maxicodemode benchmark | Node ${process.version} | ${process.platform}/${process.arch} | ${new Date().toISOString().slice(0, 10)}`,
+      `mcp-code-mode benchmark | Node ${process.version} | ${process.platform}/${process.arch} | ${new Date().toISOString().slice(0, 10)}`,
     );
     console.table(rows);
   } finally {

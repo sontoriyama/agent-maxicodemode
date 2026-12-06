@@ -110,7 +110,7 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
     const discover = await srv.call('server/discover', { _meta: meta() }).promise;
     assert.deepEqual(discover.result.supportedVersions, ['2026-07-28', '2025-11-25', '2024-11-05']);
     assert.equal(discover.result.capabilities.tools !== undefined, true);
-    assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'agent-maxicodemode');
+    assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'mcp-code-mode');
     assert.match(discover.result.instructions, /run_code/);
 
     const listed = await srv.call('tools/list', { _meta: meta() }).promise;
@@ -141,7 +141,7 @@ test('legacy initialize echoes the requested version and keeps the connection us
       clientInfo: { name: 'legacy-client', version: '0.0.0' },
     }).promise;
     assert.equal(init.result.protocolVersion, '2024-11-05');
-    assert.equal(init.result.serverInfo.name, 'agent-maxicodemode');
+    assert.equal(init.result.serverInfo.name, 'mcp-code-mode');
 
     const listed = await srv.call('tools/list', {}).promise;
     assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);

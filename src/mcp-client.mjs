@@ -27,7 +27,7 @@ const MODERN_PROBE_TIMEOUT_MS = 2000;
 const RECYCLE_AFTER_TIMEOUTS = 2;
 
 const PKG = createRequire(import.meta.url)('../package.json');
-const CLIENT_INFO = Object.freeze({ name: 'agent-maxicodemode', version: PKG.version });
+const CLIENT_INFO = Object.freeze({ name: PKG.name, version: PKG.version });
 
 function isModernVersion(version) {
   return typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) && version >= MODERN_PROTOCOL_VERSION;

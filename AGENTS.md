@@ -1,6 +1,6 @@
-# AGENTS.md — Repository Rules for `agent-maxicodemode`
+# AGENTS.md — Repository Rules for `mcp-code-mode`
 
-This file guides coding agents contributing to **this repository**. For using `agent-maxicodemode` as a tool in other projects, see [`SKILL.md`](./SKILL.md).
+This file guides coding agents contributing to **this repository**. For using `mcp-code-mode` as a tool in other projects, see [`SKILL.md`](./SKILL.md).
 
 ## Architectural Invariants
 

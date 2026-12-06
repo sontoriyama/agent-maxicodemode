@@ -35,19 +35,19 @@ jobs:
       - name: Install the packed tarball into a clean prefix
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
-          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/agent-maxicodemode-*.tgz
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/mcp-code-mode-*.tgz
       - name: Run the installed binary
         run: |
-          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" --version
-          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" --help
-          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" -e 'return 1 + 1' | tee "$RUNNER_TEMP/envelope.json"
+          "$RUNNER_TEMP/prefix/bin/mcp-code-mode" --version
+          "$RUNNER_TEMP/prefix/bin/mcp-code-mode" --help
+          "$RUNNER_TEMP/prefix/bin/mcp-code-mode" -e 'return 1 + 1' | tee "$RUNNER_TEMP/envelope.json"
           grep -q '"result": 2' "$RUNNER_TEMP/envelope.json"
       - name: Smoke the installed MCP server mode
         run: |
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-            | "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" --serve-mcp | tee "$RUNNER_TEMP/mcp.jsonl"
+            | "$RUNNER_TEMP/prefix/bin/mcp-code-mode" --serve-mcp | tee "$RUNNER_TEMP/mcp.jsonl"
           grep -q '"supportedVersions"' "$RUNNER_TEMP/mcp.jsonl"
           grep -q '"name": "run_code"' "$RUNNER_TEMP/mcp.jsonl"
           grep -q '"name": "read_spill"' "$RUNNER_TEMP/mcp.jsonl"

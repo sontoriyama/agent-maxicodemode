@@ -18,7 +18,7 @@ export const DEFAULT_RUN_TIMEOUT_MS = 120000;
 const MAX_RUN_TIMEOUT_MS = 600000;
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 
-const SERVER_NAME = 'agent-maxicodemode';
+const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute JavaScript in a local Node process',
   '(not a sandbox). Inside the program use tools.<ns>.<tool>(input, opts), args, mapBounded(items, n, fn),',

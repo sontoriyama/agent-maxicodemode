@@ -1,5 +1,5 @@
 ---
-name: agent-maxicodemode-pig
+name: mcp-code-mode-pig
 description: Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool, not the Node runner; the runner is a fallback for five listed cases.
 ---
 

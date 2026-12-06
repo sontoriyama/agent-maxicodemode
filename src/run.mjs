@@ -186,13 +186,13 @@ function isDirectCliRun() {
 function usageText() {
   return [
     'usage:',
-    '  agent-maxicodemode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>|--no-default-plugins]',
-    '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  agent-maxicodemode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  agent-maxicodemode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--allow-tools <csv>] [--timeout-ms <n>]',
-    '  agent-maxicodemode --version|-v',
-    '  agent-maxicodemode --help|-h',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>|--no-default-plugins]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--allow-tools <csv>] [--timeout-ms <n>]',
+    '  mcp-code-mode --version|-v',
+    '  mcp-code-mode --help|-h',
   ].join('\n');
 }
 

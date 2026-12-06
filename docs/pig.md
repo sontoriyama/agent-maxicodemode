@@ -111,12 +111,12 @@ mode. Feeding it to PiG would send the model down the wrong path, so the PiG var
 separately:
 
 ```bash
-cp -r skills/pig ~/.agents/skills/agent-maxicodemode-pig
-# or: ~/.pig/agent/skills/agent-maxicodemode-pig/SKILL.md
+cp -r skills/pig ~/.agents/skills/mcp-code-mode-pig
+# or: ~/.pig/agent/skills/mcp-code-mode-pig/SKILL.md
 ```
 
 It says: use native `codemode`; fall back to `node <path>/src/run.mjs` only for the five cases
-above. Check it loads with `pig --skill agent-maxicodemode-pig -p 'say ok'`, or just look at the
+above. Check it loads with `pig --skill mcp-code-mode-pig -p 'say ok'`, or just look at the
 skill list in a session.
 
 ## What a genuinely PiG-native variant would be

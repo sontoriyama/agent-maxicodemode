@@ -1,4 +1,4 @@
-// Tool registry and public exports for agent-maxicodemode.
+// Tool registry and public exports for mcp-code-mode.
 // Built-in plugins (gh, engram) are decoupled into src/plugins/ and can be
 // selectively enabled or replaced via declarative CLI manifests.
 import {

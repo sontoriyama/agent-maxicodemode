@@ -1,5 +1,5 @@
 ---
-name: agent-maxicodemode
+name: mcp-code-mode
 description: Batch 4+ homogeneous read-only MCP or CLI queries into one tool call via inline/stdin/file JS execution with lazy stdio MCP bridge, progressive tool discovery, bounded output, and disk spill.
 ---
 
@@ -9,7 +9,7 @@ Use local Code Mode when a task needs **>= 4 read-only MCP or CLI calls** (or mu
 
 ## When to use
 
-- **Use `agent-maxicodemode`** for:
+- **Use `mcp-code-mode`** for:
   - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
   - >= 4 homogeneous CLI read queries (`--manifest` or built-in `gh`/`engram` plugins).
   - Filtering a previous large spill from `.agent/out/` via `spill.read()` without re-running tools.

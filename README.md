@@ -1,4 +1,4 @@
-# agent-maxicodemode
+# mcp-code-mode
 
 [![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
@@ -7,13 +7,13 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
-Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+Pure Node.js (`>= 20`) ESM, `~42 kB` packed (`~139 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
 
 > **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode** (plus CI/cron scripts that need a zero-dep stdio MCP batch client). If your harness already ships native Code Mode, use its built-in tool instead.
 
 ### Before vs. After (fetch 10 GitHub issues, return only open ones)
 
-| | Direct MCP tool calls | `agent-maxicodemode` |
+| | Direct MCP tool calls | `mcp-code-mode` |
 | :--- | :--- | :--- |
 | **LLM turns** | 10 sequential turns + approval prompts | **1 turn** |
 | **Context window** | 10 raw JSON payloads dumped into context | **Filtered JSON only** (full payload spilled to `.agent/out/`, `0600`) |
@@ -21,7 +21,7 @@ Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependenci
 
 ```bash
 # 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
-# (from a clone; once 0.3.3 is on npm, replace this with: agent-maxicodemode --no-default-plugins ...)
+# (from a clone; once 0.4.0 is on npm, replace this with: mcp-code-mode --no-default-plugins ...)
 node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
@@ -68,11 +68,11 @@ Direct tool-by-tool calling breaks down on multi-step read workflows in two ways
 
 Reproducible local benchmark against the pure-Node mock MCP server (`Node v24.22.1`, `win32/x64`, `2026-12-06`). It includes a tiny-payload case (token parity), a synthetic ~4 KB payload case (where the context win actually comes from), and a 1-step case where direct calling wins. Timings vary ±10–20% per run; run it yourself:
 
-| Scenario | Direct tool calls | `agent-maxicodemode` | Winner |
+| Scenario | Direct tool calls | `mcp-code-mode` | Winner |
 | :--- | :---: | :---: | :--- |
-| 1. 10x small MCP fetch + aggregate | 10 turns \| ~55 ms \| ~56 stdout tok | **1 turn** \| ~117 ms \| ~54 stdout tok | **`agent-maxicodemode`** (10x fewer turns; tiny payloads) |
-| 2. 10x ~4 KB synthetic MCP payloads + filter | 10 turns \| ~48 ms \| ~10,321 stdout tok | **1 turn** \| ~113 ms \| **~102 stdout tok** | **`agent-maxicodemode`** (~101x fewer payload tok; scenario-specific) |
-| 3. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~325 ms \| ~20 stdout tok | **1 turn** \| **~177 ms** \| ~49 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
+| 1. 10x small MCP fetch + aggregate | 10 turns \| ~55 ms \| ~56 stdout tok | **1 turn** \| ~117 ms \| ~54 stdout tok | **`mcp-code-mode`** (10x fewer turns; tiny payloads) |
+| 2. 10x ~4 KB synthetic MCP payloads + filter | 10 turns \| ~48 ms \| ~10,321 stdout tok | **1 turn** \| ~113 ms \| **~102 stdout tok** | **`mcp-code-mode`** (~101x fewer payload tok; scenario-specific) |
+| 3. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~325 ms \| ~20 stdout tok | **1 turn** \| **~177 ms** \| ~49 stdout tok | **`mcp-code-mode`** (parallel + 6x fewer turns) |
 | 4. Single 1-step MCP call | **1 turn \| ~50 ms \| ~6 stdout tok** | 1 turn \| ~109 ms \| ~54 stdout tok | **Direct call** (lower overhead) |
 
 *Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures returned payload bytes (`chars / 4`, including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn also adds 2–10 s and prompt/history overhead.*
@@ -83,10 +83,10 @@ Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
 # Run on demand (once published to npm)
-npx agent-maxicodemode --version
+npx mcp-code-mode --version
 
 # Or install globally
-npm install -g agent-maxicodemode
+npm install -g mcp-code-mode
 
 # Or clone and run directly from source
 git clone https://github.com/sontoriyama/agent-maxicodemode.git
@@ -134,7 +134,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. The server is **dual-era**: modern `2026-
   "mcpServers": {
     "codemode": {
       "command": "npx",
-      "args": ["-y", "agent-maxicodemode", "--serve-mcp"]
+      "args": ["-y", "mcp-code-mode", "--serve-mcp"]
     }
   }
 }
@@ -148,7 +148,7 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
     "codemode": {
       "command": "npx",
       "args": [
-        "-y", "agent-maxicodemode", "--serve-mcp",
+        "-y", "mcp-code-mode", "--serve-mcp",
         "--mcp-config", "C:\\Users\\you\\.codemode\\upstreams.json"
       ]
     }
@@ -186,7 +186,7 @@ Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. E
 For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio MCP servers configured in `.mcp.json`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, or cap stdout while spilling the full JSON for a follow-up `spill.read()` pass.
 
 **Why not write a normal checked-in script?**  
-If you run the same workflow every week, a checked-in script is better. `agent-maxicodemode` is for ad-hoc, one-shot batching during an agent session where you do not want to create throwaway `.mjs` files or re-implement MCP client boilerplate on every task.
+If you run the same workflow every week, a checked-in script is better. `mcp-code-mode` is for ad-hoc, one-shot batching during an agent session where you do not want to create throwaway `.mjs` files or re-implement MCP client boilerplate on every task.
 
 ## Agent Integration
 
