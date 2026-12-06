@@ -5,8 +5,8 @@
 // Full output is spilled to CODEMODE_OUT_DIR (default: .agent/out/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
@@ -185,7 +185,32 @@ function normalizeError(err) {
   return { kind: 'exception', message: formatLogPart(err) };
 }
 
-async function executeSourceCode(code, { tools, args }) {
+export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out')) {
+  const baseDir = resolve(outDir);
+  return Object.freeze({
+    dir: baseDir,
+    read(nameOrPath) {
+      let target;
+      if (!nameOrPath) {
+        const files = readdirSync(baseDir)
+          .filter((f) => f.endsWith('.json'))
+          .map((f) => ({ path: resolve(baseDir, f), mtime: statSync(resolve(baseDir, f)).mtimeMs }))
+          .sort((a, b) => b.mtime - a.mtime);
+        if (files.length === 0) throw new Error('no spill files found in output directory');
+        target = files[0].path;
+      } else {
+        target = resolve(baseDir, String(nameOrPath));
+        const rel = relative(baseDir, target);
+        if (rel.startsWith('..') || rel.includes('..\\') || rel.includes('../')) {
+          throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
+        }
+      }
+      return JSON.parse(readFileSync(target, 'utf8'));
+    },
+  });
+}
+
+async function executeSourceCode(code, { tools, args, spill }) {
   if (ESM_EXPORT_RE.test(stripCommentsForExportCheck(code))) {
     const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
     const mod = await import(dataUrl);
@@ -193,10 +218,10 @@ async function executeSourceCode(code, { tools, args }) {
     if (typeof run !== 'function') {
       throw new Error('program must export run({ tools, args }) or a default function');
     }
-    return run({ tools, args, mapBounded });
+    return run({ tools, args, mapBounded, spill });
   }
-  const fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', code);
-  return fn(tools, args, mapBounded, execTool, execJson);
+  const fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', code);
+  return fn(tools, args, mapBounded, execTool, execJson, spill);
 }
 
 function isDirectCliRun() {
@@ -295,6 +320,9 @@ async function main() {
   let failed = false;
   let errorPayload;
 
+  const outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out');
+  const spill = createSpillHelper(outDir);
+
   try {
     if (opts.mode === 'file') {
       const url = `${pathToFileURL(resolve(opts.programPath)).href}?t=${Date.now()}`;
@@ -303,15 +331,15 @@ async function main() {
       if (typeof run !== 'function') {
         throw new Error('program must export run({ tools, args }) or a default function');
       }
-      result = await run({ tools: registry, args, mapBounded });
+      result = await run({ tools: registry, args, mapBounded, spill });
     } else if (opts.mode === 'code') {
-      result = await executeSourceCode(opts.code, { tools: registry, args });
+      result = await executeSourceCode(opts.code, { tools: registry, args, spill });
     } else {
       const source = await readStdin();
       if (source.trim().length === 0) {
         throw new Error('stdin program is empty');
       }
-      result = await executeSourceCode(source, { tools: registry, args });
+      result = await executeSourceCode(source, { tools: registry, args, spill });
     }
   } catch (e) {
     failed = true;
@@ -353,7 +381,6 @@ async function main() {
 
   let outPath = null;
   try {
-    const outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out');
     mkdirSync(outDir, { recursive: true, mode: 0o700 });
     const stamp = startedAt.replace(/[:.]/g, '-');
     const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;

@@ -1,122 +1,82 @@
 # agent-maxicodemode
 
-**Local Code Mode for any shell-capable AI coding agent** — zero dependencies, zero MCP server, pure Node.js (`>= 20`).
+**Zero-dependency local Code Mode for MCP servers and CLIs** — pure Node.js (`>= 20`), `< 25 kB`, works in any shell-capable AI coding agent.
 
-Run inline JS (`-e` / `stdin`) or reusable `.mjs` programs to batch multiple read-only CLI queries into **one tool call**, discover CLI tools progressively via `--list-tools` / declarative manifests, and return a bounded JSON summary while spilling the full payload to disk.
+Discover, chain, filter, and batch **any stdio MCP server** (`.mcp.json` / `claude_desktop_config.json`) or local CLI into **one tool call** via inline JS (`-e`), `stdin` (`-`), or `.mjs` programs — with bounded stdout, lossless `0600` disk spill, and `spill.read()` follow-up filtering.
 
 ## Why this exists
 
-Industry work from **Anthropic** (*Code Execution with MCP / Programmatic Tool Calling*) and **Cloudflare** (*Code Mode*) showed why direct tool-by-tool calling breaks down on multi-step agent tasks:
+Even when a harness supports deferred MCP tool loading, direct tool-by-tool calling still breaks down on multi-step workflows:
 
-1. **The N+1 round-trip tax:** Calling a CLI 6–20 times in a row burns turns, latency, and repeated permission/safety checks.
-2. **Context rot from intermediate payloads:** Dumping raw JSON from every call into the context window degrades reasoning and inflates token costs.
+1. **The N+1 round-trip tax:** Chaining 6–20 MCP or CLI calls burns turns, latency, and repeated approval prompts.
+2. **Context rot from intermediate payloads:** Dumping raw JSON from every intermediate call into the context window inflates token costs and degrades reasoning.
 
-Most coding harnesses still do not ship a native Code Mode engine, or require cloud sandboxes/MCP proxies. **`agent-maxicodemode` brings the same pattern to any agent that can run `node`** (Claude Code, Command Code, Codex, Antigravity, Cursor, Aider, etc.):
+**`agent-maxicodemode` brings local Code Mode to any agent that can run `node`** (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider) — no cloud sandbox, no daemon, zero npm dependencies:
 
-| Metric (5 GitHub PRs + 1 issue) | Direct tool calls | Raw `node -e` | `agent-maxicodemode` |
-| :--- | :---: | :---: | :---: |
-| Tool calls / turns | 6–12 | 1 | **1** (`-e` or `stdin`, no temp file) |
-| Raw JSON in context | tens of KB | unbounded | **~1.7 KB** (aggregated + bounded) |
-| Overflow protection | none | none (blows up context) | **head+tail truncation + full `0600` spill** |
-| Tool discovery & CLI safety | ad-hoc | manual quoting | **`--list-tools` + declarative manifest + anti-flag-injection** |
+- **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
+- **No temp files required:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
+- **Bounded stdout + lossless spill + `spill.read()`:** Full valid JSON is always written to `.agent/out/` (`0o600`, `wx`). Oversized stdout is truncated head+tail so one huge payload never kills your session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
+- **Declarative CLI manifests & optional plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or use the optional `gh` / `engram` plugins (`--plugins` / `--no-default-plugins`).
+- **Honest security model (NOT a sandbox):** Programs run with normal host Node.js privileges (`execTool` and `execJson` are available in inline scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Keep writes and external side effects in explicit, visible tool calls.
 
-### Key properties
+> **Important:** Keep `.agent/out/` in your project's `.gitignore` so spilled payloads are never committed accidentally.
 
-- **Zero dependencies:** pure Node.js ESM (`>= 20`), runs anywhere `node` is installed.
-- **No temp files required:** run one-shot scripts inline (`--code` / `-e`) or over `stdin` (`-` / `--stdin`, bounded by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`), or keep reusable `.mjs` programs on disk. Built-in `mapBounded(items, concurrency, fn)` is injected automatically with concurrency clamped to `1..16` and a shared `AbortSignal` passed as the 3rd callback argument to cancel in-flight child processes on failure.
-- **Declarative CLI manifests + progressive discovery:** plug in **any** CLI (`git`, `kubectl`, `aws`, `docker`, internal CLIs) via a JSON manifest (`--manifest`) with typed parameter validation (`int`, `repo`, `safeToken`, `enum`, non-flag `string`) and inspect available tools on demand with `--list-tools [filter]` or `tools.describe()`.
-- **Decoupled optional plugins:** built-in `gh` and `engram` helpers live in `src/plugins/` and can be selected (`--plugins gh`) or disabled (`--no-default-plugins`) for a pure manifest setup.
-- **Bounded stdout + lossless disk spill:** full valid JSON is always written to `.agent/out/` (`0o600` permissions, unique PID+hex filename). If stdout exceeds `CODEMODE_MAX_OUTPUT_CHARS` (default `32000`), stdout is truncated head+tail as plain text so one huge response never kills your session.
-- **Read-only by convention (not a sandbox):** programs run with normal host Node.js privileges (`execTool` and `execJson` are also available in inline scope). Argument and manifest validation prevent accidental flag injection, not hostile code; keep writes and external side effects outside programs in explicit, visible tool calls.
-- **Inline / `stdin` ESM note:** ESM `export` snippets passed via `-e` or `stdin` run through `data:` URLs and therefore do not support relative `./` imports (use file mode `<program.mjs>` when you need local imports).
+## Honest Benchmark (`node bench/benchmark.mjs`)
 
-> **Important:** Add `.agent/` (or `.agent/out/`) to your project's `.gitignore` so spilled payloads are never committed accidentally.
+Reproducible local benchmark against the pure-Node mock MCP server (including a 1-step case where direct calling wins):
 
-## When to use (and when NOT to)
+| Scenario | Direct tool calls | `agent-maxicodemode` | Winner |
+| :--- | :---: | :---: | :--- |
+| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~62 ms \| ~56 tok | **1 turn** \| ~132 ms \| ~49 tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
+| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~339 ms \| ~20 tok | **1 turn** \| **~178 ms** \| ~44 tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
+| 3. Single 1-step MCP call | **1 turn \| ~56 ms \| ~6 tok** | 1 turn \| ~131 ms \| ~48 tok | **Direct call** (lower startup overhead) |
 
-| Workload | Use `agent-maxicodemode`? |
-| :--- | :--- |
-| >= 4 homogeneous CLI/API read queries (`gh`, `git`, `kubectl`, etc.) | **Yes** — cuts turns, latency, and context bloat |
-| 1–2 simple queries | **No** — direct tool call is simpler |
-| Local file reads / searches / edits | **No** — use your harness's native parallel/batched file tools |
-| Writes / destructive / external side effects | **No** — keep them in explicit, reviewable tool calls |
+*Note: wall-clock times above measure local Node process + IPC only; in real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt tokens.*
 
 ## Quick Start
 
 Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Run tests (Linux, macOS, Windows cmd.exe/PowerShell)
+# Run tests (Linux, macOS, Windows)
 npm test
 
-# 1. Progressive tool discovery (compact catalog, ~100 tokens)
-node src/run.mjs --list-tools
+# 1. Discover tools from an existing .mcp.json (lazy-spawns only matching servers)
+node src/run.mjs --no-default-plugins --mcp-config .mcp.json --list-tools github
+
+# 2. Chain & filter MCP calls in 1 turn (zero temp files)
+node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
+  const items = await mapBounded(args.ids, 4, (id, _i, signal) =>
+    tools.mcp.github.get_issue({ id }, { signal })
+  );
+  return items.filter((x) => x.state === "open").map((x) => ({ id: x.id, title: x.title }));
+' '{"ids":[1,2,3,4]}'
+
+# 3. Inline MCP server without a config file
+node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
+
+# 4. Filter a previous spilled JSON output in JS without re-running tools
+node src/run.mjs -e 'return spill.read().result.filter((x) => x.status === "failed");'
+
+# 5. Declarative CLI manifest discovery & execution
 node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
-
-# 2. Inline execution (zero temp files on disk)
-node src/run.mjs -e "return await mapBounded(args.nums, 4, async (n) => n * 2)" '{"nums":[1,2,3,4]}'
-
-# 3. Stdin execution (ideal for heredocs / multi-line snippets)
-node src/run.mjs - '{"targets":[{"repo":"owner/repo","number":123}]}' <<'EOF'
-return await mapBounded(args.targets, 4, async (t) => {
-  const p = await tools.gh.prStatus(t);
-  return { number: p.number, state: p.state, review: p.reviewDecision };
-});
-EOF
-
-# 4. Reusable file mode
-node src/run.mjs examples/pr-status.program.mjs '{"targets":[{"repo":"owner/repo","number":123}]}'
 ```
-
-On Windows `cmd.exe`, use double quotes with escaped inner quotes:
-
-```cmd
-node src/run.mjs -e "return args.n * 2" "{\"n\":21}"
-```
-
-## Declarative CLI Manifests
-
-Define any read-only CLI in a JSON file (see [`examples/codemode.tools.json`](./examples/codemode.tools.json)) and pass `--manifest <file>` (or set `CODEMODE_MANIFEST`):
-
-```json
-{
-  "tools": {
-    "git.status": {
-      "description": "Short git status for a repository directory",
-      "cmd": "git",
-      "args": ["-C", "{{dir}}", "status", "--short"],
-      "params": { "dir": { "type": "string", "default": "." } },
-      "parse": "text"
-    }
-  }
-}
-```
-
-Every `{{param}}` is substituted into a single `execFile` argument (never shell-interpolated) and rejects leading `-` by default to prevent flag injection. Call it in code as `await tools.git.status({ dir: '.' })` or `await tools.call('git.status', { dir: '.' })`.
 
 ### CLI Flags & Environment Variables
 
-- `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson` in scope).
-- `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin`.
+- `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson`, `spill` in scope).
+- `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin` (note: ESM snippets via `data:` URL do not support relative `./` imports; use file mode `<program.mjs>` for local imports).
+- `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config.
+- `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
-- `--plugins <csv>` / `CODEMODE_PLUGINS`: select built-in plugins (default: `gh,engram`).
-- `--no-default-plugins`: disable built-in plugins (pure manifest / custom mode).
-- `--list-tools [filter]`: print compact JSON catalog of registered tools and exit.
-- `CODEMODE_MAX_OUTPUT_CHARS`: max stdout chars before head+tail truncation (default: `32000`).
-- `CODEMODE_MAX_STDIN_BYTES`: max bytes accepted from `stdin` in `-`/`--stdin` mode (default: `1048576` = 1 MiB).
-- `CODEMODE_OUT_DIR`: directory for full JSON spill files (default: `.agent/out`).
+- `--plugins <csv>` / `CODEMODE_PLUGINS` / `--no-default-plugins`: select or disable built-in plugins (`gh,engram`).
+- `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
+- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`.agent/out`), `CODEMODE_MCP_VERBOSE` (`1`).
 
 ## Agent Integration
 
-Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (or copy its rules into your `AGENTS.md`).
-
-## Credits & Design Lineage
-
-Inspired by code-mode designs across the agentic ecosystem:
-- **dsh (`deepseek-harness`)**: single execution transport (`run_code`) + typed tool SDK + fresh worker isolation.
-- **`qwen-code`**: bounded head+tail output with disk spill.
-- **Anthropic & Cloudflare Code Mode**: keeping intermediate tool payloads and large tool catalogs out of the model context window.
+Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, Cursor, Codex, Antigravity) or copy its rules into your `AGENTS.md`.
 
 ## License
 
-MIT © 2026 sontoriyama
+MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [VozFlow](https://vozflow.com), fast voice dictation.

@@ -183,12 +183,22 @@ function unwrapMcpResult(toolName, result) {
   return result.content ?? result;
 }
 
-function resolveWindowsBatchTarget(command, env) {
+function getEnvVar(env, name) {
+  if (!env) return undefined;
+  if (env[name] !== undefined) return env[name];
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
+function resolveWindowsBatchTarget(command, env, cwd) {
   const ext = extname(command).toLowerCase();
-  if (ext === '.cmd' || ext === '.bat') return command;
+  if (ext === '.cmd' || ext === '.bat') return command.replaceAll('/', '\\');
   if (ext) return null;
 
-  const pathext = (env?.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+  const pathext = (getEnvVar(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD')
     .split(';')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
@@ -196,14 +206,17 @@ function resolveWindowsBatchTarget(command, env) {
   if (command.includes('\\') || command.includes('/')) {
     for (const candidateExt of pathext) {
       const full = `${command}${candidateExt}`;
-      if (existsSync(full)) {
-        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
+      const probe = cwd ? resolve(cwd, full) : full;
+      if (existsSync(probe)) {
+        return candidateExt === '.cmd' || candidateExt === '.bat'
+          ? full.replaceAll('/', '\\')
+          : null;
       }
     }
     return null;
   }
 
-  const pathEnv = env?.PATH || env?.Path || '';
+  const pathEnv = getEnvVar(env, 'PATH') || '';
   const dirs = pathEnv.split(delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const candidateExt of pathext) {
@@ -228,11 +241,11 @@ export function quoteCmdArg(arg) {
   return str;
 }
 
-function buildSpawnSpec(command, args, env) {
+function buildSpawnSpec(command, args, env, cwd) {
   if (process.platform === 'win32') {
-    const batchTarget = resolveWindowsBatchTarget(command, env);
+    const batchTarget = resolveWindowsBatchTarget(command, env, cwd);
     if (batchTarget) {
-      const comspec = env?.ComSpec || process.env.ComSpec || 'cmd.exe';
+      const comspec = getEnvVar(env, 'ComSpec') || process.env.ComSpec || 'cmd.exe';
       const cmdLine = [quoteCmdArg(batchTarget), ...args.map(quoteCmdArg)].join(' ');
       return {
         cmd: comspec,
@@ -320,7 +333,7 @@ export class McpStdioClient {
     }
     const baseEnv = this.config.inheritEnv === false ? {} : { ...process.env };
     const env = this.config.env ? { ...baseEnv, ...this.config.env } : baseEnv;
-    const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env);
+    const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env, this.config.cwd);
 
     const child = spawn(spec.cmd, spec.args, {
       cwd: this.config.cwd,
@@ -440,8 +453,8 @@ export class McpStdioClient {
     if (!child) return;
     const directAlive = child.exitCode === null && child.signalCode === null;
     if (process.platform === 'win32') {
-      if (!directAlive) return;
-      if (signal === 'SIGKILL' && child.pid) {
+      if (!directAlive || signal !== 'SIGKILL') return;
+      if (child.pid) {
         try {
           const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
             windowsHide: true,
@@ -561,8 +574,12 @@ export class McpStdioClient {
           this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
         } catch (err) {
           const failedChild = this.child;
-          this._resetChild(failedChild);
-          this._killTree(failedChild, 'SIGKILL', { forceGroup: true });
+          if (failedChild) {
+            this._resetChild(failedChild);
+            this._killTree(failedChild, 'SIGKILL', { forceGroup: true });
+          } else {
+            this.readyPromise = null;
+          }
           throw err;
         }
       })();

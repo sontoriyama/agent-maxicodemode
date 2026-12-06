@@ -1,7 +1,7 @@
 {
   "name": "agent-maxicodemode",
-  "version": "0.2.0",
-  "description": "Zero-dependency local code-mode runner for AI coding agents: inline/stdin/file execution, declarative CLI manifests, progressive tool discovery, bounded output, and disk spill.",
+  "version": "0.3.0",
+  "description": "Zero-dependency local Code Mode runner for MCP servers and CLIs: inline/stdin/file execution, lazy stdio MCP bridge, progressive tool discovery, bounded output, and disk spill.",
   "type": "module",
   "license": "MIT",
   "engines": {

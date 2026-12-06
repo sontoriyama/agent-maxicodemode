@@ -466,3 +466,32 @@ test('manifest tools forward AbortSignal via mapBounded, cancel in-flight childr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('spill.read() filters previous spilled JSON in -e and blocks path traversal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-read-'));
+  const outDir = join(dir, 'out');
+  try {
+    await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { items: [1, 2, 3, 4, 5] };'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+
+    const filtered = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'const prev = spill.read(); return prev.result.items.filter((x) => x > 3);'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    assert.deepEqual(JSON.parse(filtered.stdout).result, [4, 5]);
+
+    const escaped = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read("../outside.json");'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    ).catch((e) => e);
+    assert.equal(escaped.code, 1);
+    assert.match(JSON.parse(escaped.stdout).error.message, /must stay inside/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
