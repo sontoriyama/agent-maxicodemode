@@ -4,7 +4,8 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
-import { createSpillHelper, executeProgram, parseMaxChars, readSpillPage } from './executor.mjs';
+import { boundOutput, createSpillHelper, executeProgram, parseMaxChars, readSpillPage, safeJsonStringify } from './executor.mjs';
+import { mergeSignals } from './core.mjs';
 import { ToolCallError } from './tools.mjs';
 
 const MODERN_VERSION = '2026-07-28';
@@ -34,8 +35,11 @@ function clip(text, max) {
 }
 
 export function makeAllowMatcher(allowTools) {
+  if (allowTools === null || allowTools === undefined) return () => true;
   const entries = Array.isArray(allowTools) ? allowTools.map((e) => String(e).trim()).filter(Boolean) : [];
-  if (entries.length === 0) return () => true;
+  // An explicit but empty allow-list means "allow nothing", never "allow all".
+  // Only an absent flag (null/undefined) keeps the filter disabled.
+  if (entries.length === 0) return () => false;
   const exact = new Set();
   const prefixes = [];
   for (const entry of entries) {
@@ -49,7 +53,7 @@ export function createScopedTools(registry, { signal, isAllowed = () => true } =
   const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
   const bind = (name, fn) => (input = {}, opts) => {
     if (!isAllowed(name)) throw denied(name);
-    return fn(input, { signal, ...(opts ?? {}) });
+    return fn(input, { ...(opts ?? {}), signal: mergeSignals(signal, opts?.signal) });
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
   // Proxy over non-configurable properties must return the exact same value.
@@ -67,7 +71,7 @@ export function createScopedTools(registry, { signal, isAllowed = () => true } =
             return (toolName, input, opts) => {
               const tool = String(toolName);
               if (!isAllowed(tool)) throw denied(tool);
-              return value(tool, input, { signal, ...(opts ?? {}) });
+              return value(tool, input, { ...(opts ?? {}), signal: mergeSignals(signal, opts?.signal) });
             };
           }
           return bind(name, value);
@@ -134,6 +138,19 @@ export async function runMcpServer({
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
 }) {
+  // stdout is the JSON-RPC transport. A finished or aborted program can still
+  // fire timers or floating promises, and those writes must never reach the
+  // transport. Divert process.stdout.write to stderr for the whole server
+  // lifetime; during a run the executor replaces the same property to capture
+  // into that run's logs and restores this diverter afterwards. The transport
+  // itself uses the raw writer captured at import time, so it is unaffected.
+  const stderrWrite = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (chunk, encoding, callback) => {
+    const cb = typeof encoding === 'function' ? encoding : callback;
+    stderrWrite(chunk, cb);
+    return true;
+  };
+
   const isAllowed = makeAllowMatcher(allowTools);
   const spill = createSpillHelper(outDir);
   const aliasTools = new Map();
@@ -169,6 +186,37 @@ export async function runMcpServer({
     ...(isError ? { isError: true } : {}),
   });
   const toolError = (id, message) => toolText(id, message, true);
+
+  // executeProgram always keeps the full envelope on disk, but its `text` can be
+  // far larger than maxChars. Never hand that verbatim to the host: return a
+  // small, valid-JSON envelope that points at the spill file instead.
+  function boundRunText(outcome) {
+    if (outcome.text.length <= outcome.maxChars) return outcome.text;
+    if (!outcome.spillPath) return boundOutput(outcome.text, outcome.maxChars).text;
+
+    const { envelope } = outcome;
+    const core = {
+      ok: outcome.ok,
+      ...(outcome.ok ? {} : { error: envelope.error }),
+      truncated: true,
+      totalChars: outcome.text.length,
+      spill: { path: outcome.spillPath },
+    };
+    const full = {
+      version: envelope.version,
+      program: envelope.program,
+      startedAt: envelope.startedAt,
+      finishedAt: envelope.finishedAt,
+      logs: envelope.logs,
+      hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; page spill.path with read_spill.',
+      ...core,
+    };
+    for (const candidate of [full, core]) {
+      const text = safeJsonStringify(candidate);
+      if (text.length <= outcome.maxChars) return text;
+    }
+    return boundOutput(safeJsonStringify(core), outcome.maxChars).text;
+  }
 
   function parseModernMeta(params) {
     const meta = params && typeof params === 'object' ? params._meta : undefined;
@@ -365,39 +413,54 @@ export async function runMcpServer({
         if (controller.signal.aborted) {
           throw new Error('run_code was cancelled before it started');
         }
-        const scopeTools = createScopedTools(registry, { signal: controller.signal, isAllowed });
-        return executeProgram({
-          mode: 'code',
-          source: code,
-          args: args?.args && typeof args.args === 'object' ? args.args : {},
-          registry: scopeTools,
-          spill,
-          outDir,
-          label: 'run_code',
-          spillStem: 'run_code',
-          version,
-          maxChars: parseMaxChars(),
-          timeoutMs: clampTimeout(args?.timeoutMs),
-          signal: controller.signal,
-          isolateProcess: true,
-          listTools: async (filter) => {
-            const entries = await ensureCatalog();
-            const needle = filter ? String(filter).toLowerCase() : null;
-            return entries
-              .filter((entry) => !needle
-                || entry.name.toLowerCase().includes(needle)
-                || String(entry.description ?? '').toLowerCase().includes(needle))
-              .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
-          },
-          callTool: async (name, input, opts) => {
-            if (!isAllowed(String(name))) {
-              throw new ToolCallError(String(name), `tool not allowed by --allow-tools: ${name}`);
-            }
-            return registry.call(String(name), input ?? {}, { signal: controller.signal, ...(opts ?? {}) });
-          },
-        });
+        const runTimeoutMs = clampTimeout(args?.timeoutMs);
+        // Abort the same controller the scoped tools and callTool receive, so a
+        // hard timeout also cancels in-flight upstream MCP requests instead of
+        // leaving them running with no notifications/cancelled.
+        const timeoutTimer = setTimeout(() => {
+          controller.abort(new Error(`run_code timed out after ${runTimeoutMs}ms`));
+        }, runTimeoutMs);
+        timeoutTimer.unref?.();
+        try {
+          const scopeTools = createScopedTools(registry, { signal: controller.signal, isAllowed });
+          return await executeProgram({
+            mode: 'code',
+            source: code,
+            args: args?.args && typeof args.args === 'object' ? args.args : {},
+            registry: scopeTools,
+            spill,
+            outDir,
+            label: 'run_code',
+            spillStem: 'run_code',
+            version,
+            maxChars: parseMaxChars(),
+            timeoutMs: runTimeoutMs,
+            signal: controller.signal,
+            isolateProcess: true,
+            listTools: async (filter) => {
+              const entries = await ensureCatalog();
+              const needle = filter ? String(filter).toLowerCase() : null;
+              return entries
+                .filter((entry) => !needle
+                  || entry.name.toLowerCase().includes(needle)
+                  || String(entry.description ?? '').toLowerCase().includes(needle))
+                .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+            },
+            callTool: async (name, input, opts) => {
+              if (!isAllowed(String(name))) {
+                throw new ToolCallError(String(name), `tool not allowed by --allow-tools: ${name}`);
+              }
+              return registry.call(String(name), input ?? {}, {
+                ...(opts ?? {}),
+                signal: mergeSignals(controller.signal, opts?.signal),
+              });
+            },
+          });
+        } finally {
+          clearTimeout(timeoutTimer);
+        }
       });
-      return toolText(id, outcome.text, !outcome.ok);
+      return toolText(id, boundRunText(outcome), !outcome.ok);
     } catch (e) {
       return toolError(id, e instanceof Error ? e.message : String(e));
     } finally {

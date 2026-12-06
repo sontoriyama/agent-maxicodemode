@@ -2,9 +2,10 @@
 // timeout/abort so the CLI front-end (run.mjs) and the MCP front-end
 // (mcp-server.mjs) run exactly the same program semantics.
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import { execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
@@ -71,21 +72,50 @@ export function normalizeError(err) {
   return { kind: 'exception', message: formatLogPart(err) };
 }
 
+function isInsideDir(baseReal, candidateReal) {
+  const rel = relative(baseReal, candidateReal);
+  return rel !== ''
+    && rel !== '.'
+    && rel !== '..'
+    && !rel.startsWith(`..${sep}`)
+    && !isAbsolute(rel);
+}
+
 function resolveSpillTarget(baseDir, nameOrPath) {
+  let baseReal;
+  try {
+    baseReal = realpathSync(baseDir);
+  } catch (err) {
+    if ((err?.code === 'ENOENT' || err?.code === 'ENOTDIR') && !nameOrPath) {
+      throw new Error('no spill files found in output directory');
+    }
+    throw err;
+  }
+
   if (!nameOrPath) {
     let entries;
     try {
-      entries = readdirSync(baseDir);
+      entries = readdirSync(baseReal);
     } catch (err) {
       if (err?.code === 'ENOENT') {
         throw new Error('no spill files found in output directory');
       }
       throw err;
     }
-    const files = entries
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => ({ path: resolve(baseDir, f), mtime: statSync(resolve(baseDir, f)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
+    const files = [];
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue;
+      try {
+        const real = realpathSync(resolve(baseReal, entry));
+        if (!isInsideDir(baseReal, real)) continue;
+        const st = lstatSync(real);
+        if (!st.isFile()) continue;
+        files.push({ path: real, mtime: st.mtimeMs });
+      } catch {
+        continue;
+      }
+    }
+    files.sort((a, b) => b.mtime - a.mtime);
     if (files.length === 0) throw new Error('no spill files found in output directory');
     for (const file of files) {
       const parsed = JSON.parse(readFileSync(file.path, 'utf8'));
@@ -93,12 +123,21 @@ function resolveSpillTarget(baseDir, nameOrPath) {
     }
     return files[0].path;
   }
-  const target = resolve(baseDir, String(nameOrPath));
-  const rel = relative(baseDir, target);
-  if (rel === '' || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
+
+  // Reject lexical escapes (`..`, bare `.`) before touching the filesystem so
+  // the error message stays stable, then resolve symlinks and re-check.
+  const lexical = resolve(baseReal, String(nameOrPath));
+  if (!isInsideDir(baseReal, lexical)) {
     throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
   }
-  return target;
+  const real = realpathSync(lexical);
+  if (!isInsideDir(baseReal, real)) {
+    throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
+  }
+  if (!lstatSync(real).isFile()) {
+    throw new Error('spill.read target must be a regular file');
+  }
+  return real;
 }
 
 export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out')) {
@@ -111,23 +150,60 @@ export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR 
   });
 }
 
-export function readSpillPage(outDir, { name, path, offset = 0, maxChars = 20000 } = {}) {
-  const baseDir = resolve(outDir);
-  const target = resolveSpillTarget(baseDir, name ?? path);
-  const text = readFileSync(target, 'utf8');
-  const totalChars = text.length;
+const SPILL_READ_CHUNK_BYTES = 64 * 1024;
+const DEFAULT_SPILL_PAGE_CHARS = 20000;
+const MAX_SPILL_PAGE_CHARS = 1000000;
+
+export function readSpillPage(outDir, { name, path, offset = 0, maxChars = DEFAULT_SPILL_PAGE_CHARS } = {}) {
+  const target = resolveSpillTarget(resolve(outDir), name ?? path);
   const requested = Number(offset);
-  const start = Number.isInteger(requested) && requested > 0
-    ? Math.min(requested, totalChars)
-    : 0;
-  const limit = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 20000;
-  const end = Math.min(totalChars, start + limit);
+  const start = Number.isInteger(requested) && requested > 0 ? requested : 0;
+  const limit = Number.isInteger(maxChars) && maxChars > 0
+    ? Math.min(Math.floor(maxChars), MAX_SPILL_PAGE_CHARS)
+    : DEFAULT_SPILL_PAGE_CHARS;
+
+  const fd = openSync(target, 'r');
+  const decoder = new StringDecoder('utf8');
+  const buffer = Buffer.allocUnsafe(SPILL_READ_CHUNK_BYTES);
+  let position = 0;
+  let charCount = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, position);
+      position += bytes;
+      const chunk = bytes === 0 ? decoder.end() : decoder.write(buffer.subarray(0, bytes));
+      if (chunk.length > 0) {
+        const chunkStart = charCount;
+        const chunkEnd = charCount + chunk.length;
+        if (text.length < limit) {
+          const from = Math.max(start, chunkStart);
+          const to = Math.min(start + limit, chunkEnd);
+          if (to > from) text += chunk.slice(from - chunkStart, to - chunkStart);
+        }
+        charCount = chunkEnd;
+      }
+      if (bytes === 0) break;
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  // Never end a page on a lone high surrogate: it would be mangled when the
+  // host re-encodes it. Drop it so the next page starts on a clean code point.
+  if (text.length > 0) {
+    const last = text.charCodeAt(text.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) text = text.slice(0, -1);
+  }
+
+  const pageOffset = Math.min(start, charCount);
+  const nextOffset = pageOffset + text.length < charCount ? pageOffset + text.length : null;
   return {
-    text: text.slice(start, end),
-    totalChars,
-    offset: start,
-    truncated: end < totalChars,
-    nextOffset: end < totalChars ? end : null,
+    text,
+    totalChars: charCount,
+    offset: pageOffset,
+    truncated: nextOffset !== null,
+    nextOffset,
   };
 }
 

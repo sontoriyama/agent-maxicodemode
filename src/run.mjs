@@ -339,10 +339,6 @@ async function main() {
   if (!outcome.ok) process.exitCode = 1;
 }
 
-function truncated(outcome, boundTruncated) {
-  return boundTruncated || outcome.truncated;
-}
-
 if (isDirectCliRun()) {
   main().catch((e) => {
     console.error(`[codemode] fatal: ${e instanceof Error ? e.message : String(e)}`);

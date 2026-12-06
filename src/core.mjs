@@ -15,6 +15,23 @@ export class ToolCallError extends Error {
   }
 }
 
+// A per-call signal (e.g. mapBounded's item signal) must not shadow the run's
+// signal, or a timeout would stop cancelling that call.
+export function mergeSignals(primary, secondary) {
+  if (!primary) return secondary;
+  if (!secondary || primary === secondary) return primary;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([primary, secondary]);
+  const controller = new AbortController();
+  const abort = () => controller.abort(primary.aborted ? primary.reason : secondary.reason);
+  if (primary.aborted || secondary.aborted) {
+    abort();
+    return controller.signal;
+  }
+  primary.addEventListener('abort', abort, { once: true });
+  secondary.addEventListener('abort', abort, { once: true });
+  return controller.signal;
+}
+
 export function assertPositiveInt(toolName, field, value) {
   const n = Number(value);
   if (!Number.isInteger(n) || n <= 0) {

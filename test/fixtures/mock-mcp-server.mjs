@@ -1,11 +1,12 @@
 // Pure-Node mock MCP stdio server for integration testing.
 // Deliberately emits non-JSON garbage on stdout at startup to test dirty-stdout resilience.
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 if (process.argv[2]) {
   writeFileSync(process.argv[2], String(process.pid));
 }
+const cancelLog = process.argv[3];
 
 process.stdout.write('MOCK-MCP-BANNER: non-json startup noise should be ignored\n');
 
@@ -45,6 +46,7 @@ rl.on('line', (line) => {
 
   if (req.method === 'notifications/cancelled') {
     const cancelId = req.params?.requestId;
+    if (cancelLog) appendFileSync(cancelLog, `${cancelId} ${req.params?.reason ?? ''}\n`);
     const timer = inFlight.get(cancelId);
     if (timer) {
       clearTimeout(timer);

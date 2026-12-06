@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-12-06
 
 ### Added
 
@@ -41,6 +41,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its in-flight requests fail with an explicit error.
 - `process.stdout.write` and `process.exit` are captured while a program runs (server mode and CLI alike), so a
   program cannot corrupt the JSON envelope or the MCP transport.
+
+### Fixed
+
+- `run_code` output in `--serve-mcp` is now bounded to `CODEMODE_MAX_OUTPUT_CHARS`: when the envelope spills,
+  the host receives a compact, valid-JSON envelope with `truncated`, `totalChars` and `spill.path` instead of
+  the full payload. `read_spill` still pages the complete envelope.
+- A `run_code` timeout now aborts in-flight upstream calls: the timeout fires the same `AbortController` the
+  scoped tools receive, and per-call signals (e.g. `mapBounded`) are composed instead of shadowing it, so
+  upstreams get `notifications/cancelled` instead of being left running.
+- Removed an unused helper from `src/run.mjs`.
+- In `--serve-mcp`, writes that outlive a `run_code` (fired timers, floating promises, an aborted program)
+  are diverted to stderr instead of the JSON-RPC stdout, so a stray `console.log`/`process.stdout.write` can
+  no longer corrupt the transport.
+- `read_spill` resolves symlinks with `realpath`, rejects non-regular files (FIFO/device/directory) via
+  `lstat`, and reads the file in bounded chunks instead of loading it whole, so a large spill cannot OOM the
+  server; paging also no longer splits surrogate pairs at page boundaries.
+- `--allow-tools ""` (or any explicit empty list) now denies every tool instead of silently allowing all;
+  only an absent flag disables the filter.
 
 ### Security
 

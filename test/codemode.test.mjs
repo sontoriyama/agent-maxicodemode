@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
+import { readSpillPage } from '../src/executor.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +36,34 @@ test('boundOutput returns text unchanged when under limit and preserves head+tai
   assert.ok(res.text.endsWith('B'));
   assert.ok(res.text.includes('code mode output truncated'));
   assert.equal(res.text.length, 80);
+});
+
+test('readSpillPage streams from disk, reconstructs pages, and never splits surrogate pairs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-page-'));
+  const outDir = join(dir, 'out');
+  mkdirSync(outDir, { recursive: true });
+  try {
+    const text = 'abcd😀efgh😀ijkl'.repeat(120);
+    writeFileSync(join(outDir, 'big.json'), text);
+
+    const pages = [];
+    let offset = 0;
+    for (let i = 0; i < 100000; i++) {
+      const page = readSpillPage(outDir, { name: 'big.json', offset, maxChars: 7 });
+      assert.equal(page.totalChars, text.length);
+      pages.push(page.text);
+      if (page.text.length > 0) {
+        const last = page.text.charCodeAt(page.text.length - 1);
+        assert.ok(!(last >= 0xd800 && last <= 0xdbff), 'a page must not end on a high surrogate');
+      }
+      if (page.nextOffset === null) break;
+      assert.equal(page.nextOffset, offset + page.text.length);
+      offset = page.nextOffset;
+    }
+    assert.equal(pages.join(''), text);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('safeJsonStringify handles BigInt, preserves shared non-circular refs, and marks true cycles', () => {

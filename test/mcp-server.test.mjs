@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -34,11 +34,13 @@ function startServer(extraArgs = [], env = {}) {
   });
   const pending = new Map();
   const stderrChunks = [];
+  const stdoutLines = [];
   let nextId = 1;
   let closed = false;
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   rl.on('line', (line) => {
+    stdoutLines.push(line);
     if (!line.trim()) return;
     let msg;
     try {
@@ -84,6 +86,7 @@ function startServer(extraArgs = [], env = {}) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
     },
     stderr: () => stderrChunks.join(''),
+    stdout: () => stdoutLines.join('\n'),
     async close() {
       if (closed) return 0;
       child.stdin.end();
@@ -228,8 +231,11 @@ test('large run_code output spills and read_spill pages it to the end', async ()
       name: 'run_code',
       arguments: { code: 'return { payload: "X".repeat(900) };' },
     }).promise;
-    const envelope = JSON.parse(ran.result.content[0].text);
+    const text = ran.result.content[0].text;
+    assert.ok(text.length <= 300, `run_code text must be bounded to maxChars, got ${text.length}`);
+    const envelope = JSON.parse(text);
     assert.equal(envelope.ok, true);
+    assert.equal(envelope.truncated, true);
     assert.ok(envelope.spill?.path, 'oversized envelope must carry spill.path');
     const full = readFileSync(envelope.spill.path, 'utf8');
 
@@ -266,6 +272,38 @@ test('large run_code output spills and read_spill pages it to the end', async ()
     }).promise;
     assert.equal(escaped.result.isError, true);
     assert.match(escaped.result.content[0].text, /must stay inside/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a run_code timeout aborts in-flight upstream calls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-timeout-'));
+  const cancelLog = join(dir, 'cancelled.log');
+  const srv = startServer(['--mcp', mockSpec([join(dir, 'mock.pid'), cancelLog])], {
+    CODEMODE_OUT_DIR: join(dir, 'out'),
+  });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: 'return await mapBounded([1, 2], 2, (_id, _i, signal) => tools.mcp.mock.slow_op({ ms: 5000 }, { signal }));',
+        timeoutMs: 150,
+      },
+    }).promise;
+    assert.equal(ran.result.isError, true);
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, false);
+    assert.match(envelope.error.message, /timed out after 150ms/);
+
+    const cancelled = await waitFor(
+      () => existsSync(cancelLog)
+        && readFileSync(cancelLog, 'utf8').split('\n').filter((line) => line.includes('aborted')).length >= 2,
+      3000,
+    );
+    assert.equal(cancelled, true, 'an in-flight upstream call must receive notifications/cancelled');
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
@@ -345,6 +383,106 @@ test('--allow-tools filters the catalog and blocks denied tools at execution tim
     const allowedEnvelope = JSON.parse(allowed.result.content[0].text);
     assert.equal(allowedEnvelope.ok, true);
     assert.deepEqual(allowedEnvelope.result, { echoed: 9, tag: 'a' });
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('serve-mcp diverts post-run stdout writes to stderr so the transport stays clean', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-leak-'));
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: [
+          'setTimeout(() => {',
+          '  console.log("LEAK_LOG");',
+          '  console.info("LEAK_INFO");',
+          '  process.stdout.write("LEAK_RAW");',
+          '}, 40);',
+          'return "ok";',
+        ].join('\n'),
+      },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, true);
+
+    const leaked = await waitFor(() => /LEAK_RAW/.test(srv.stderr()), 5000);
+    assert.equal(leaked, true, 'late writes must be diverted to stderr');
+    assert.doesNotMatch(srv.stdout(), /LEAK_LOG|LEAK_INFO|LEAK_RAW/);
+    assert.match(srv.stderr(), /LEAK_LOG/);
+    assert.match(srv.stderr(), /LEAK_INFO/);
+
+    // The transport is still usable and every stdout line still parses as JSON-RPC.
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--allow-tools "" denies every tool instead of allowing all', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-allow-empty-'));
+  const srv = startServer(
+    ['--allow-tools', '', '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.doesNotMatch(listed.result.tools[0].description, /mcp\.mock\.echo_item/);
+
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 1 });' },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.equal(envelope.ok, false);
+    assert.match(envelope.error.message, /not allowed by --allow-tools/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read_spill rejects non-regular files and symlinks that escape CODEMODE_OUT_DIR', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-spill-guard-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir });
+  try {
+    // One run forces the server to create outDir.
+    await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code: 'return 1;' } }).promise;
+
+    const sub = join(outDir, 'sub');
+    mkdirSync(sub, { recursive: true });
+    const asDir = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: sub },
+    }).promise;
+    assert.equal(asDir.result.isError, true);
+    assert.match(asDir.result.content[0].text, /regular file/);
+
+    const secret = join(dir, 'secret.json');
+    writeFileSync(secret, JSON.stringify({ ok: true }));
+    const link = join(outDir, 'escape.json');
+    try {
+      symlinkSync(secret, link, 'file');
+    } catch (err) {
+      t.skip(`symlinks unavailable: ${err.code || err.message}`);
+      return;
+    }
+    const escaped = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: link },
+    }).promise;
+    assert.equal(escaped.result.isError, true);
+    assert.match(escaped.result.content[0].text, /must stay inside/);
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });
