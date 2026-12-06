@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Keeping the path out of non-truncated envelopes avoids paying ~30 tokens per call for a path the
   caller does not need (visible in `bench/benchmark.mjs`).
 - Tests for the CLI meta flags, usage errors, envelope fields, and module-syntax detection.
+- Benchmark scenario with synthetic ~4 KB payloads (10.3k payload tokens across 10 direct calls
+  vs ~102 in one turn) and a reproducible Node/platform/date header. The tiny-payload scenario now
+  states that it saves turns, not tokens.
 - `CHANGELOG.md`, a `prepublishOnly` test gate, and a publish workflow that uses npm provenance.
 - CI installs the packed tarball into a clean prefix and runs the installed binary.
 
@@ -26,8 +29,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the `data:` module path is used only for real module syntax. Export-like text inside strings no
   longer misroutes a snippet.
 - CI matrix adds Node 24 on Linux, macOS and Windows.
-- README: added an Install section, clarified that the program never touches disk while the full
-  result is always spilled, and documented the new flags and exit codes.
+- README: reframed around who the tool is for (shell-only harnesses without native Code Mode),
+  added explicit limitations and security model, a harness-fit table, an FAQ ("why not `node -e`?"),
+  the real Install section, and refreshed flags/exit-code docs.
 
 ## [0.3.2] - 2026-12-06
 

@@ -6,8 +6,10 @@
 ![Size: ~28 kB packed](https://img.shields.io/badge/packed-~28_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Collapse N chained MCP/CLI tool calls into 1 shell turn.**  
-Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
+**Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
+Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+
+> **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode** (plus CI/cron scripts that need a zero-dep stdio MCP batch client). If your harness already ships native Code Mode, use its built-in tool instead.
 
 ### Before vs. After (fetch 10 GitHub issues, return only open ones)
 
@@ -19,6 +21,7 @@ Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependenci
 
 ```bash
 # 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
+# (from a clone; once 0.3.3 is on npm, replace this with: agent-maxicodemode --no-default-plugins ...)
 node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
@@ -27,50 +30,79 @@ node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
 ```
 
-> **Security model:** Not a sandbox. Scripts run with normal host Node.js privileges. Designed for read/filter/batch orchestration; keep destructive writes in explicit tool calls.
+### Explicit Limitations & Security Model
+
+- **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
+- **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
+- **Requires agent instructions:** An agent will not invoke this CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+
+---
+
+## Harness Fit
+
+| Environment | Recommended? | Why |
+| :--- | :---: | :--- |
+| **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
+| **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases where this runner still helps. |
+| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI (`gh`, `engram`) queries. |
+| **Non-agentic automation** (CI, cron, local scripts) | **Yes** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 
 ---
 
 ## Why this exists
 
-Even when a harness supports deferred MCP tool loading, direct tool-by-tool calling still breaks down on multi-step workflows:
+Direct tool-by-tool calling breaks down on multi-step read workflows in two ways:
 
 1. **The N+1 round-trip tax:** Chaining 6–20 MCP or CLI calls burns turns, latency, and repeated approval prompts.
-2. **Context rot from intermediate payloads:** Dumping raw JSON from every intermediate call into the context window inflates token costs and degrades reasoning.
+2. **Context rot from large intermediate payloads:** Dumping 10 raw 2–10 KB JSON objects into the context window inflates token costs and degrades reasoning. (On tiny payloads, batching saves turns and approvals rather than tokens—see the benchmark below.)
 
-**How it solves both:**
+**What the runner provides:**
 
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
-- **No temp files required:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
-- **Bounded stdout + lossless spill + `spill.read()`:** Full valid JSON is always written to `.agent/out/` (`0o600`, `wx`). Oversized stdout is truncated head+tail so one huge payload never kills your session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
+- **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
+- **Bounded stdout + lossless spill + `spill.read()`:** Full valid JSON is always written to `.agent/out/` (`0o600`, `wx`). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
 - **Declarative CLI manifests & optional plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or use the optional `gh` / `engram` plugins (`--plugins` / `--no-default-plugins`).
-- **Honest security model (NOT a sandbox):** Programs run with normal host Node.js privileges (`execTool` and `execJson` are available in inline scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Keep writes and external side effects in explicit, visible tool calls.
 
 > **Important:** Keep `.agent/out/` in your project's `.gitignore` so spilled payloads are never committed accidentally.
 
 ## Honest Benchmark (`node bench/benchmark.mjs`)
 
-Reproducible local benchmark against the pure-Node mock MCP server (including a 1-step case where direct calling wins):
+Reproducible local benchmark against the pure-Node mock MCP server (`Node v24.22.1`, `win32/x64`, `2026-12-06`). It includes a tiny-payload case (token parity), a synthetic ~4 KB payload case (where the context win actually comes from), and a 1-step case where direct calling wins. Timings vary ±10–20% per run; run it yourself:
 
 | Scenario | Direct tool calls | `agent-maxicodemode` | Winner |
 | :--- | :---: | :---: | :--- |
-| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~56 ms \| ~56 stdout tok | **1 turn** \| ~113 ms \| ~54 stdout tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
-| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~328 ms \| ~20 stdout tok | **1 turn** \| **~161 ms** \| ~49 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
-| 3. Single 1-step MCP call | **1 turn \| ~48 ms \| ~6 stdout tok** | 1 turn \| ~111 ms \| ~54 stdout tok | **Direct call** (lower startup overhead) |
+| 1. 10x small MCP fetch + aggregate | 10 turns \| ~55 ms \| ~56 stdout tok | **1 turn** \| ~117 ms \| ~54 stdout tok | **`agent-maxicodemode`** (10x fewer turns; tiny payloads) |
+| 2. 10x ~4 KB synthetic MCP payloads + filter | 10 turns \| ~48 ms \| ~10,321 stdout tok | **1 turn** \| ~113 ms \| **~102 stdout tok** | **`agent-maxicodemode`** (~101x fewer payload tok; scenario-specific) |
+| 3. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~325 ms \| ~20 stdout tok | **1 turn** \| **~177 ms** \| ~49 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
+| 4. Single 1-step MCP call | **1 turn \| ~50 ms \| ~6 stdout tok** | 1 turn \| ~109 ms \| ~54 stdout tok | **Direct call** (lower overhead) |
 
-*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures only returned payload bytes (including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt/history tokens.*
+*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures returned payload bytes (`chars / 4`, including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn also adds 2–10 s and prompt/history overhead.*
 
-## Quick Start (from source)
+## Install
 
-Requires Node.js >= 20. Zero npm dependencies.  
-*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
+Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Clone & verify (the mock MCP fixture ships only in the repo, not in the tarball)
+# Run on demand (once published to npm)
+npx agent-maxicodemode --version
+
+# Or install globally
+npm install -g agent-maxicodemode
+
+# Or clone and run directly from source
 git clone https://github.com/sontoriyama/agent-maxicodemode.git
 cd agent-maxicodemode
 npm test
+```
 
+If `npx` returns a 404, that version is not on the registry yet; use the source route.
+
+## Quick Start (from source)
+
+*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*  
+*(The mock MCP fixture ships only in the repo, not in the npm tarball.)*
+
+```bash
 # 1. Discover tools from the bundled mock MCP server (or pass --mcp-config .mcp.json)
 node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
 
@@ -101,23 +133,23 @@ node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`.agent/out`), `CODEMODE_MCP_VERBOSE` (`1`).
 
-Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a
-JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries
-`spill.path`, so the next turn can filter the full file without parsing stderr. The spill file always
-holds the unbounded envelope, and stderr names it on every run. Exit codes: `0` program ran
-(`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing
-runs, no spill).
+Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries `spill.path`, so the next turn can filter the full file without parsing stderr. The spill file always holds the unbounded envelope, and stderr names it on every run. Exit codes: `0` program ran (`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing runs, no spill).
+
+## FAQ
+
+**Why not just run `node -e`?**  
+For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio MCP servers configured in `.mcp.json`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, or cap stdout while spilling the full JSON for a follow-up `spill.read()` pass.
+
+**Why not write a normal checked-in script?**  
+If you run the same workflow every week, a checked-in script is better. `agent-maxicodemode` is for ad-hoc, one-shot batching during an agent session where you do not want to create throwaway `.mjs` files or re-implement MCP client boilerplate on every task.
 
 ## Agent Integration
 
-Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider) or copy its rules into your `AGENTS.md`.
+Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory or copy its rules into your `AGENTS.md`.
 
 ### PiG (`pig`)
 
-PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process, no Node), so this
-runner is **not** the right tool there. [`docs/pig.md`](./docs/pig.md) has the API mapping, the one
-settings line that enables the native tool, a one-turn verification recipe, and the five cases where
-the runner still wins. A ready-to-install PiG skill lives in [`skills/pig`](./skills/pig/SKILL.md).
+PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process, no Node), so this runner is **not** the right tool there. [`docs/pig.md`](./docs/pig.md) has the API mapping, the one settings line that enables the native tool, a one-turn verification recipe, and the five cases where the runner still wins. A ready-to-install PiG skill lives in [`skills/pig`](./skills/pig/SKILL.md).
 
 ## Credits
 
