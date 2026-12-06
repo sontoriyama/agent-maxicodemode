@@ -17,11 +17,11 @@ const execFileAsync = promisify(execFile);
 const MOCK_SERVER = resolve('test/fixtures/mock-mcp-server.mjs');
 const RUNNER = resolve('src/run.mjs');
 
-test('parseMcpInlineSpec and compactInputSchema parse specs and compress schemas cleanly', () => {
-  const parsed = parseMcpInlineSpec(`mock="${process.execPath}" "${MOCK_SERVER}"`);
+test('parseMcpInlineSpec preserves empty quoted args and compactInputSchema handles union types', () => {
+  const parsed = parseMcpInlineSpec(`mock="${process.execPath}" --sep "" "${MOCK_SERVER}"`);
   assert.equal(parsed.alias, 'mock');
   assert.equal(parsed.config.command, process.execPath);
-  assert.deepEqual(parsed.config.args, [MOCK_SERVER]);
+  assert.deepEqual(parsed.config.args, ['--sep', '', MOCK_SERVER]);
 
   assert.throws(() => parseMcpInlineSpec('__proto__=node x.mjs'), /invalid MCP server alias/);
   assert.throws(() => parseMcpInlineSpec('noequals'), /expects/);
@@ -32,12 +32,36 @@ test('parseMcpInlineSpec and compactInputSchema parse specs and compress schemas
     properties: {
       id: { type: 'integer', description: 'Numeric identifier' },
       mode: { type: 'string', enum: ['fast', 'deep'] },
+      nullable: { type: ['string', 'null'] },
       tags: { type: 'array', items: { type: 'string' } },
     },
   });
   assert.match(compact.id, /^integer \(required\)/);
   assert.match(compact.mode, /^fast\|deep \(optional\)/);
+  assert.match(compact.nullable, /^string\|null \(optional\)/);
   assert.match(compact.tags, /^string\[\] \(optional\)/);
+});
+
+test('MCP proxy ignores JSON/string coercion traps and pre-aborted signal does not spawn child', async () => {
+  const bridge = createMcpBridge({
+    mock: { command: process.execPath, args: [MOCK_SERVER] },
+  });
+  try {
+    // Accessing toJSON / toString / valueOf must NOT spawn or invoke a tool
+    assert.equal(bridge.namespace.mock.toJSON, undefined);
+    assert.equal(bridge.namespace.mock.toString, undefined);
+    assert.equal(bridge.namespace.mock.valueOf, undefined);
+    assert.equal(JSON.stringify(bridge.namespace.mock), '{}');
+
+    // Pre-aborted signal must reject immediately without spawning
+    await assert.rejects(
+      () => bridge.namespace.mock.echo_item({ id: 1 }, { signal: AbortSignal.abort() }),
+      ToolCallError,
+    );
+    assert.equal(bridge.getClient('mock').child, null);
+  } finally {
+    await bridge.closeAll();
+  }
 });
 
 test('McpStdioClient tolerates dirty stdout, lists tools, batches calls via mapBounded, and unwraps errors', async () => {

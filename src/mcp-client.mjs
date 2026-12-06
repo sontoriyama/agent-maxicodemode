@@ -1,15 +1,24 @@
 // Zero-dependency stdio MCP (JSON-RPC 2.0 over NDJSON) client with lazy-spawn,
 // AbortSignal cancellation (notifications/cancelled), dirty-stdout tolerance,
-// schema compaction, and clean shutdown.
+// bidirectional JSON-RPC (server ping), bounded stdout buffer, schema compaction,
+// Windows .cmd/.bat handling, and process-tree clean shutdown.
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
 
 const SAFE_ALIAS_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const RESERVED_ALIASES = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call', 'close', 'list']);
+const IGNORED_PROXY_PROPS = new Set([
+  ...RESERVED_ALIASES,
+  'then', 'catch', 'finally',
+  'toJSON', 'toString', 'valueOf', 'toLocaleString',
+  'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+  'inspect', '$$typeof',
+]);
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_LIST_PAGES = 20;
+const MAX_BUFFER_CHARS = 16 * 1024 * 1024;
 const PROTOCOL_VERSION = '2024-11-05';
 
 export function validateMcpAlias(alias) {
@@ -22,13 +31,14 @@ export function validateMcpAlias(alias) {
 function tokenizeCommand(raw) {
   const tokens = [];
   let current = '';
+  let hasToken = false;
   let quote = null;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
     if (quote) {
       if (ch === quote) {
         quote = null;
-      } else if (ch === '\\' && quote === '"' && raw[i + 1] === '"') {
+      } else if (ch === '\\' && quote === '"' && (raw[i + 1] === '"' || raw[i + 1] === '\\')) {
         current += raw[++i];
       } else {
         current += ch;
@@ -37,17 +47,20 @@ function tokenizeCommand(raw) {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      hasToken = true;
     } else if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (hasToken) {
         tokens.push(current);
         current = '';
+        hasToken = false;
       }
     } else {
       current += ch;
+      hasToken = true;
     }
   }
   if (quote) throw new Error(`unterminated quote in --mcp command: ${raw}`);
-  if (current.length > 0) tokens.push(current);
+  if (hasToken) tokens.push(current);
   return tokens;
 }
 
@@ -77,12 +90,29 @@ export function loadMcpConfig(configPath) {
     if (!cfg || typeof cfg.command !== 'string' || cfg.command.trim().length === 0) {
       throw new Error(`MCP server "${alias}" must specify a non-empty "command"`);
     }
+    if (cfg.args !== undefined && !Array.isArray(cfg.args)) {
+      throw new Error(`MCP server "${alias}" "args" must be an array`);
+    }
+    let env;
+    if (cfg.env !== undefined) {
+      if (!cfg.env || typeof cfg.env !== 'object' || Array.isArray(cfg.env)) {
+        throw new Error(`MCP server "${alias}" "env" must be a plain object`);
+      }
+      env = {};
+      for (const [k, v] of Object.entries(cfg.env)) {
+        if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+          throw new Error(`MCP server "${alias}" env.${k} must be a primitive`);
+        }
+        env[k] = String(v);
+      }
+    }
     servers[alias] = {
       command: cfg.command,
       args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
-      env: cfg.env && typeof cfg.env === 'object' ? { ...cfg.env } : undefined,
+      env,
       cwd: typeof cfg.cwd === 'string' ? cfg.cwd : undefined,
       timeout: Number.isInteger(cfg.timeout) && cfg.timeout > 0 ? cfg.timeout : DEFAULT_TIMEOUT_MS,
+      inheritEnv: cfg.inheritEnv !== false,
     };
   }
   return servers;
@@ -103,16 +133,22 @@ export function compactInputSchema(schema) {
       typeLabel = prop.enum.slice(0, 6).map(String).join('|') + (prop.enum.length > 6 ? '|...' : '');
     } else if (Array.isArray(prop.anyOf) && prop.anyOf.length > 0) {
       typeLabel = prop.anyOf.map((s) => s?.type || 'any').slice(0, 4).join('|');
+    } else if (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) {
+      typeLabel = prop.oneOf.map((s) => s?.type || 'any').slice(0, 4).join('|');
+    } else if (Array.isArray(prop.type) && prop.type.length > 0) {
+      typeLabel = prop.type.slice(0, 4).join('|');
     } else if (prop.type === 'array') {
       typeLabel = `${prop.items?.type || 'any'}[]`;
     } else if (typeof prop.type === 'string') {
       typeLabel = prop.type;
     }
-    const reqTag = required.has(name)
-      ? 'required'
-      : prop.default !== undefined
-        ? `default: ${JSON.stringify(prop.default)}`
-        : 'optional';
+    let reqTag = 'optional';
+    if (required.has(name)) {
+      reqTag = 'required';
+    } else if (prop.default !== undefined) {
+      const defStr = JSON.stringify(prop.default);
+      reqTag = `default: ${defStr.length > 32 ? `${defStr.slice(0, 29)}...` : defStr}`;
+    }
     const desc = typeof prop.description === 'string' && prop.description.trim()
       ? ` — ${prop.description.trim().slice(0, 72)}`
       : '';
@@ -124,10 +160,12 @@ export function compactInputSchema(schema) {
 function unwrapMcpResult(toolName, result) {
   if (!result || typeof result !== 'object') return result ?? null;
   if (result.isError) {
-    const firstText = Array.isArray(result.content)
-      ? result.content.find((c) => c?.type === 'text' && typeof c.text === 'string')?.text
-      : undefined;
-    throw new ToolCallError(toolName, firstText || 'MCP tool returned isError=true');
+    const texts = Array.isArray(result.content)
+      ? result.content
+        .filter((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.length > 0)
+        .map((c) => c.text)
+      : [];
+    throw new ToolCallError(toolName, texts.length > 0 ? texts.join('\n') : 'MCP tool returned isError=true');
   }
   if (result.structuredContent !== undefined) return result.structuredContent;
   if (Array.isArray(result.content) && result.content.length === 1 && result.content[0]?.type === 'text') {
@@ -145,17 +183,125 @@ function unwrapMcpResult(toolName, result) {
   return result.content ?? result;
 }
 
+function resolveWindowsBatchTarget(command, env) {
+  const ext = extname(command).toLowerCase();
+  if (ext === '.cmd' || ext === '.bat') return command;
+  if (ext || command.includes('\\') || command.includes('/')) return null;
+
+  const pathEnv = env?.PATH || env?.Path || process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(delimiter).filter(Boolean);
+  const pathext = (env?.PATHEXT || process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  for (const dir of dirs) {
+    for (const candidateExt of pathext) {
+      const full = join(dir, `${command}${candidateExt}`);
+      if (existsSync(full)) {
+        return candidateExt === '.cmd' || candidateExt === '.bat' ? full : null;
+      }
+    }
+  }
+  return null;
+}
+
+function quoteCmdArg(arg) {
+  const str = String(arg);
+  if (/[\r\n\0]/.test(str)) {
+    throw new Error('MCP command argument contains forbidden control character');
+  }
+  if (str.length === 0) return '""';
+  if (/[\s"&|<>^%!]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildSpawnSpec(command, args, env) {
+  if (process.platform === 'win32') {
+    const batchTarget = resolveWindowsBatchTarget(command, env);
+    if (batchTarget) {
+      const comspec = env?.ComSpec || process.env.ComSpec || 'cmd.exe';
+      const cmdLine = [quoteCmdArg(batchTarget), ...args.map(quoteCmdArg)].join(' ');
+      return {
+        cmd: comspec,
+        args: ['/d', '/s', '/c', `"${cmdLine}"`],
+        windowsVerbatimArguments: true,
+      };
+    }
+  }
+  return { cmd: command, args, windowsVerbatimArguments: false };
+}
+
+function raceWithAbort(promise, toolName, { signal, timeout } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new ToolCallError(toolName, 'aborted'));
+  }
+  if (!signal && !(Number.isInteger(timeout) && timeout > 0)) {
+    return promise;
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new ToolCallError(toolName, 'aborted while waiting for MCP initialization'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (Number.isInteger(timeout) && timeout > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(new ToolCallError(toolName, `MCP initialization timed out after ${timeout}ms`));
+      }, timeout);
+      timer.unref?.();
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
 export class McpStdioClient {
-  constructor(alias, config, { verbose = false } = {}) {
+  constructor(alias, config, opts) {
     this.alias = validateMcpAlias(alias);
     this.config = config;
-    this.verbose = verbose || process.env.CODEMODE_MCP_VERBOSE === '1';
+    this.verbose = Boolean(opts?.verbose) || process.env.CODEMODE_MCP_VERBOSE === '1';
     this.child = null;
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = '';
     this.readyPromise = null;
+    this.closePromise = null;
     this.closed = false;
+  }
+
+  _resetChild(child, err) {
+    if (this.child === child) {
+      this.child = null;
+      this.readyPromise = null;
+      this.buffer = '';
+    }
+    this._failAll(err);
   }
 
   _spawnIfNeeded() {
@@ -163,14 +309,30 @@ export class McpStdioClient {
     if (this.closed) {
       throw new ToolCallError(`mcp.${this.alias}`, 'MCP client is closed');
     }
-    const child = spawn(this.config.command, this.config.args ?? [], {
+    const baseEnv = this.config.inheritEnv === false ? {} : { ...process.env };
+    const env = this.config.env ? { ...baseEnv, ...this.config.env } : baseEnv;
+    const spec = buildSpawnSpec(this.config.command, this.config.args ?? [], env);
+
+    const child = spawn(spec.cmd, spec.args, {
       cwd: this.config.cwd,
-      env: this.config.env ? { ...process.env, ...this.config.env } : process.env,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
+      detached: process.platform !== 'win32',
       windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
     });
     this.child = child;
+    this.buffer = '';
+
+    child.stdin.on('error', (err) => {
+      if (this.verbose) {
+        process.stderr.write(`[mcp:${this.alias}:stdin-error] ${err.code || err.message}\n`);
+      }
+      if (!this.closed && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
+        this._failAll(new ToolCallError(`mcp.${this.alias}`, `stdin error: ${err.message}`));
+      }
+    });
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this._onStdoutChunk(chunk));
@@ -181,46 +343,76 @@ export class McpStdioClient {
     });
 
     child.on('error', (err) => {
-      this._failAll(new ToolCallError(`mcp.${this.alias}`, `spawn failed: ${err.message}`));
+      this._resetChild(child, new ToolCallError(`mcp.${this.alias}`, `spawn failed: ${err.message}`));
     });
 
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       const reason = signal ? `signal ${signal}` : `code ${code}`;
-      this._failAll(new ToolCallError(`mcp.${this.alias}`, `MCP server exited unexpectedly (${reason})`));
-      this.child = null;
-      this.readyPromise = null;
+      this._resetChild(child, new ToolCallError(`mcp.${this.alias}`, `MCP server exited unexpectedly (${reason})`));
     });
+  }
+
+  _handleLine(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      if (this.verbose) {
+        process.stderr.write(`[mcp:${this.alias}:stdout-ignored] ${line.slice(0, 160)}\n`);
+      }
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    // 1) Incoming server request or notification (prevent client/server ID collision)
+    if (typeof msg.method === 'string') {
+      if (msg.id !== undefined && msg.id !== null) {
+        try {
+          if (msg.method === 'ping') {
+            this._send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else {
+            this._send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: `Method not found: ${msg.method}` },
+            });
+          }
+        } catch {}
+      }
+      return;
+    }
+
+    // 2) Response to one of our pending requests
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      entry.cleanup();
+      if (msg.error !== undefined && msg.error !== null) {
+        const errMsg = msg.error.message || JSON.stringify(msg.error);
+        entry.reject(new ToolCallError(entry.toolName, errMsg));
+      } else {
+        entry.resolve(msg.result);
+      }
+    }
   }
 
   _onStdoutChunk(chunk) {
     this.buffer += chunk;
-    let idx;
-    while ((idx = this.buffer.indexOf('\n')) !== -1) {
-      const line = this.buffer.slice(0, idx).replace(/\r$/, '').trim();
-      this.buffer = this.buffer.slice(idx + 1);
-      if (!line) continue;
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        // Tolerate dirty stdout (banners/logs) without crashing JSON-RPC framing
-        if (this.verbose) {
-          process.stderr.write(`[mcp:${this.alias}:stdout-ignored] ${line.slice(0, 160)}\n`);
-        }
-        continue;
-      }
-      if (msg && typeof msg === 'object' && msg.id !== undefined && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        entry.cleanup();
-        if (msg.error) {
-          const errMsg = msg.error.message || JSON.stringify(msg.error);
-          entry.reject(new ToolCallError(entry.toolName, errMsg));
-        } else {
-          entry.resolve(msg.result);
-        }
-      }
+    if (this.buffer.length > MAX_BUFFER_CHARS) {
+      this.buffer = '';
+      this._failAll(new ToolCallError(`mcp.${this.alias}`, 'MCP stdout buffer exceeded limit'));
+      this._killTree(this.child, 'SIGKILL');
+      return;
     }
+    let start = 0;
+    let idx;
+    while ((idx = this.buffer.indexOf('\n', start)) !== -1) {
+      const line = this.buffer.slice(start, idx).replace(/\r$/, '').trim();
+      start = idx + 1;
+      if (!line) continue;
+      this._handleLine(line);
+    }
+    if (start > 0) this.buffer = this.buffer.slice(start);
   }
 
   _failAll(err) {
@@ -228,6 +420,29 @@ export class McpStdioClient {
       this.pending.delete(id);
       entry.cleanup();
       entry.reject(err);
+    }
+  }
+
+  _killTree(child, signal) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform === 'win32') {
+      if (signal === 'SIGKILL' && child.pid) {
+        try {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          }).unref?.();
+          return;
+        } catch {}
+      }
+      try { child.kill(); } catch {}
+      return;
+    }
+    try {
+      if (child.pid) process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      try { child.kill(signal); } catch {}
     }
   }
 
@@ -241,10 +456,14 @@ export class McpStdioClient {
   _request(toolName, method, params, opts) {
     const timeout = opts?.timeout;
     const signal = opts?.signal;
-    this._spawnIfNeeded();
+    if (this.closed) {
+      return Promise.reject(new ToolCallError(toolName, 'MCP client is closed'));
+    }
     if (signal?.aborted) {
       return Promise.reject(new ToolCallError(toolName, 'aborted'));
     }
+
+    this._spawnIfNeeded();
 
     const id = this.nextId++;
     const ms = Number.isInteger(timeout) && timeout > 0
@@ -300,24 +519,36 @@ export class McpStdioClient {
   async ensureReady(opts) {
     const signal = opts?.signal;
     const timeout = opts?.timeout;
-    if (this.readyPromise) return this.readyPromise;
-    this.readyPromise = (async () => {
-      await this._request(`mcp.${this.alias}`, 'initialize', {
-        protocolVersion: PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: 'agent-maxicodemode', version: '0.3.0' },
-      }, { signal, timeout });
-      this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    })();
-    try {
-      await this.readyPromise;
-    } catch (err) {
-      this.readyPromise = null;
-      throw err;
+    const toolName = `mcp.${this.alias}`;
+    if (this.closed) {
+      throw new ToolCallError(toolName, 'MCP client is closed');
     }
+    if (signal?.aborted) {
+      throw new ToolCallError(toolName, 'aborted');
+    }
+    if (!this.readyPromise) {
+      this.readyPromise = (async () => {
+        try {
+          await this._request(toolName, 'initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: { name: 'agent-maxicodemode', version: '0.3.0' },
+          }, { timeout: this.config.timeout ?? DEFAULT_TIMEOUT_MS });
+          this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        } catch (err) {
+          const failedChild = this.child;
+          this.readyPromise = null;
+          this._killTree(failedChild, 'SIGKILL');
+          throw err;
+        }
+      })();
+      // Prevent unhandled rejection if every waiter aborted before handshake failed
+      this.readyPromise.catch(() => {});
+    }
+    await raceWithAbort(this.readyPromise, toolName, { signal, timeout });
   }
 
-  async listTools(opts = {}) {
+  async listTools(opts) {
     await this.ensureReady(opts);
     const items = [];
     let cursor;
@@ -340,13 +571,13 @@ export class McpStdioClient {
           });
         }
       }
-      if (!res?.nextCursor) break;
+      if (!res?.nextCursor || res.nextCursor === cursor) break;
       cursor = res.nextCursor;
     }
     return items;
   }
 
-  async callTool(rawToolName, args = {}, opts = {}) {
+  async callTool(rawToolName, args = {}, opts) {
     await this.ensureReady(opts);
     const fullName = `mcp.${this.alias}.${rawToolName}`;
     const res = await this._request(fullName, 'tools/call', {
@@ -356,41 +587,49 @@ export class McpStdioClient {
     return unwrapMcpResult(fullName, res);
   }
 
-  async close() {
+  close() {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
     this._failAll(new ToolCallError(`mcp.${this.alias}`, 'MCP client closed'));
     const child = this.child;
     this.child = null;
     this.readyPromise = null;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    this.buffer = '';
 
-    await new Promise((resolveClose) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      this.closePromise = Promise.resolve();
+      return this.closePromise;
+    }
+
+    this.closePromise = new Promise((resolveClose) => {
       let settled = false;
       const done = () => {
         if (settled) return;
         settled = true;
+        child.off('close', done);
         clearTimeout(termTimer);
         clearTimeout(killTimer);
         resolveClose();
       };
-      child.once('exit', done);
+      child.once('close', done);
       try {
         child.stdin?.end();
       } catch {}
       const termTimer = setTimeout(() => {
-        try { child.kill('SIGTERM'); } catch {}
+        this._killTree(child, 'SIGTERM');
       }, 200);
       termTimer.unref?.();
       const killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch {}
+        this._killTree(child, 'SIGKILL');
         done();
       }, 700);
       killTimer.unref?.();
     });
+    return this.closePromise;
   }
 }
 
-export function createMcpBridge(servers = {}, opts = {}) {
+export function createMcpBridge(servers = {}, opts) {
   const clients = new Map();
   const configs = Object.create(null);
   for (const [alias, cfg] of Object.entries(servers)) {
@@ -418,9 +657,8 @@ export function createMcpBridge(servers = {}, opts = {}) {
     serverProxies[alias] = new Proxy(Object.freeze(base), {
       get(target, prop) {
         if (typeof prop !== 'string') return undefined;
-        if (prop === 'then') return undefined;
         if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
-        if (RESERVED_ALIASES.has(prop)) return undefined;
+        if (IGNORED_PROXY_PROPS.has(prop)) return undefined;
         return (args = {}, callOpts) => getClient(alias).callTool(prop, args, callOpts);
       },
     });
@@ -430,17 +668,29 @@ export function createMcpBridge(servers = {}, opts = {}) {
 
   async function listAll(filter) {
     const needle = filter ? String(filter).toLowerCase() : null;
-    const targetAliases = Object.keys(configs).filter((alias) => {
-      if (!needle) return true;
-      // If filter matches a server alias directly, only spawn matching server(s);
-      // otherwise query all configured servers to match by tool name/description.
-      return alias.toLowerCase() === needle || `mcp.${alias}`.toLowerCase() === needle;
-    });
-    const aliasesToQuery = targetAliases.length > 0 ? targetAliases : Object.keys(configs);
+    const allAliases = Object.keys(configs);
+    const matchingPrefix = needle
+      ? allAliases.filter((alias) => {
+        const a = alias.toLowerCase();
+        return a === needle
+          || needle === `mcp.${a}`
+          || needle.startsWith(`${a}.`)
+          || needle.startsWith(`mcp.${a}.`);
+      })
+      : allAliases;
+    const aliasesToQuery = matchingPrefix.length > 0 ? matchingPrefix : allAliases;
+
+    const settled = await Promise.allSettled(
+      aliasesToQuery.map((alias) => getClient(alias).listTools()),
+    );
     const results = [];
-    for (const alias of aliasesToQuery) {
-      const listed = await getClient(alias).listTools();
-      for (const item of listed) {
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i];
+      if (outcome.status === 'rejected') {
+        process.stderr.write(`[codemode] mcp:${aliasesToQuery[i]} list-tools failed: ${outcome.reason?.message || outcome.reason}\n`);
+        continue;
+      }
+      for (const item of outcome.value) {
         if (
           !needle
           || item.name.toLowerCase().includes(needle)

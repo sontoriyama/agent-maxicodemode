@@ -88,6 +88,8 @@ rl.on('line', (line) => {
   if (req.method === 'tools/call') {
     const { name, arguments: args = {} } = req.params ?? {};
     if (name === 'echo_item') {
+      // Emit a server-initiated ping with colliding ID before replying to verify bidirectional JSON-RPC safety
+      send({ jsonrpc: '2.0', id: req.id, method: 'ping' });
       send({
         jsonrpc: '2.0',
         id: req.id,
