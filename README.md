@@ -1,8 +1,35 @@
 # agent-maxicodemode
 
-**Zero-dependency local Code Mode for MCP servers and CLIs** — pure Node.js (`>= 20`), `< 25 kB`, works in any shell-capable AI coding agent.
+[![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
+![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
+![Size: < 25 kB](https://img.shields.io/badge/size-%3C%2025_kB-informational)
+![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Discover, chain, filter, and batch **any stdio MCP server** (`.mcp.json` / `claude_desktop_config.json`) or local CLI into **one tool call** via inline JS (`-e`), `stdin` (`-`), or `.mjs` programs — with bounded stdout, lossless `0600` disk spill, and `spill.read()` follow-up filtering.
+**Collapse N chained MCP/CLI tool calls into 1 shell turn.**  
+Pure Node.js (`>= 20`) ESM, `< 25 kB`, zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
+
+### Before vs. After (fetch 10 GitHub issues, return only open ones)
+
+| | Direct MCP tool calls | `agent-maxicodemode` |
+| :--- | :--- | :--- |
+| **LLM turns** | 10 sequential turns + approval prompts | **1 turn** |
+| **Context window** | 10 raw JSON payloads dumped into context | **Filtered JSON only** (full payload spilled to `.agent/out/`, `0600`) |
+| **Execution** | Serial round-trips | **Bounded concurrency** (`mapBounded`) |
+
+```bash
+# 1 turn, 0 temp files — lazy-spawns only the touched MCP server from .mcp.json
+node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
+  const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
+    tools.mcp.github.get_issue({ id }, { signal })
+  );
+  return issues.filter((x) => x.state === "open").map(({ id, title }) => ({ id, title }));
+' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
+```
+
+> **Security model:** Not a sandbox. Scripts run with normal host Node.js privileges. Designed for read/filter/batch orchestration; keep destructive writes in explicit tool calls.
+
+---
 
 ## Why this exists
 
@@ -44,21 +71,13 @@ npm test
 # 1. Discover tools from an existing .mcp.json (lazy-spawns only matching servers)
 node src/run.mjs --no-default-plugins --mcp-config .mcp.json --list-tools github
 
-# 2. Chain & filter MCP calls in 1 turn (zero temp files)
-node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
-  const items = await mapBounded(args.ids, 4, (id, _i, signal) =>
-    tools.mcp.github.get_issue({ id }, { signal })
-  );
-  return items.filter((x) => x.state === "open").map((x) => ({ id: x.id, title: x.title }));
-' '{"ids":[1,2,3,4]}'
-
-# 3. Inline MCP server without a config file
+# 2. Inline MCP server without a config file
 node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
 
-# 4. Filter a previous spilled JSON output in JS without re-running tools
+# 3. Filter a previous spilled JSON output in JS without re-running tools
 node src/run.mjs -e 'return spill.read().result.filter((x) => x.status === "failed");'
 
-# 5. Declarative CLI manifest discovery & execution
+# 4. Declarative CLI manifest discovery & execution
 node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
 ```
 
