@@ -21,4 +21,17 @@ node bench/benchmark.mjs
 npm pack --dry-run
 ```
 
-All 6 CI jobs (`ubuntu / macos / windows × Node 20 / 22`) must stay green.
+All 9 CI jobs (`ubuntu / macos / windows × Node 20 / 22 / 24`) must stay green, plus the
+`pack-smoke` job that installs the packed tarball into a clean prefix and runs the binary.
+
+## Releasing
+
+1. Bump `version` in `package.json` and add the matching `CHANGELOG.md` entry in the same change.
+2. Run `npm test`, `node bench/benchmark.mjs` and `npm pack --dry-run` from a clean tree.
+3. Push `main` and create the GitHub Release for the tag (`gh release create vX.Y.Z --notes-file ...`).
+   Publishing the release triggers `.github/workflows/publish.yml`.
+4. The workflow publishes with `--provenance`. It expects npm trusted publishing configured for this
+   repository and the `publish.yml` workflow; otherwise add an `NPM_TOKEN` secret and export it as
+   `NODE_AUTH_TOKEN`.
+
+Never publish from a dirty tree or from a branch other than `main`.

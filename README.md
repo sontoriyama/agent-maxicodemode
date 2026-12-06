@@ -3,11 +3,11 @@
 [![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~26 kB packed](https://img.shields.io/badge/packed-~26_kB-informational)
+![Size: ~28 kB packed](https://img.shields.io/badge/packed-~28_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Collapse N chained MCP/CLI tool calls into 1 shell turn.**  
-Pure Node.js (`>= 20`) ESM, `~26 kB` packed (`~58 kB` source), zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
+Pure Node.js (`>= 20`) ESM, `~28 kB` packed (`~89 kB` unpacked), zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
 
 ### Before vs. After (fetch 10 GitHub issues, return only open ones)
 
@@ -18,7 +18,7 @@ Pure Node.js (`>= 20`) ESM, `~26 kB` packed (`~58 kB` source), zero dependencies
 | **Execution** | Serial round-trips | **Bounded concurrency** (`mapBounded`) |
 
 ```bash
-# 1 turn, 0 temp files — lazy-spawns only the touched MCP server from .mcp.json
+# 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
 node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
@@ -54,19 +54,19 @@ Reproducible local benchmark against the pure-Node mock MCP server (including a 
 
 | Scenario | Direct tool calls | `agent-maxicodemode` | Winner |
 | :--- | :---: | :---: | :--- |
-| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~62 ms \| ~56 stdout tok | **1 turn** \| ~132 ms \| ~49 stdout tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
-| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~339 ms \| ~20 stdout tok | **1 turn** \| **~178 ms** \| ~44 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
-| 3. Single 1-step MCP call | **1 turn \| ~56 ms \| ~6 stdout tok** | 1 turn \| ~131 ms \| ~48 stdout tok | **Direct call** (lower startup overhead) |
+| 1. 10x MCP fetch + filter/aggregate | 10 turns \| ~56 ms \| ~56 stdout tok | **1 turn** \| ~113 ms \| ~54 stdout tok | **`agent-maxicodemode`** (10x fewer LLM turns) |
+| 2. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~328 ms \| ~20 stdout tok | **1 turn** \| **~161 ms** \| ~49 stdout tok | **`agent-maxicodemode`** (parallel + 6x fewer turns) |
+| 3. Single 1-step MCP call | **1 turn \| ~48 ms \| ~6 stdout tok** | 1 turn \| ~111 ms \| ~54 stdout tok | **Direct call** (lower startup overhead) |
 
-*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures only returned payload bytes (including the runner's ~40-token JSON envelope). In real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt/history tokens.*
+*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures only returned payload bytes (including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn adds 2–10 s and thousands of prompt/history tokens.*
 
-## Quick Start
+## Quick Start (from source)
 
 Requires Node.js >= 20. Zero npm dependencies.  
 *Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
 
 ```bash
-# Clone & verify (zero npm install needed; Linux, macOS, Windows)
+# Clone & verify (the mock MCP fixture ships only in the repo, not in the tarball)
 git clone https://github.com/sontoriyama/agent-maxicodemode.git
 cd agent-maxicodemode
 npm test
@@ -98,7 +98,15 @@ node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
 - `--plugins <csv>` / `CODEMODE_PLUGINS` / `--no-default-plugins`: select or disable built-in plugins (`gh,engram`).
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
+- `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`.agent/out`), `CODEMODE_MCP_VERBOSE` (`1`).
+
+Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a
+JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries
+`spill.path`, so the next turn can filter the full file without parsing stderr. The spill file always
+holds the unbounded envelope, and stderr names it on every run. Exit codes: `0` program ran
+(`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing
+runs, no spill).
 
 ## Agent Integration
 

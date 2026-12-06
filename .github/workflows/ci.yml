@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     runs-on: ${{ matrix.os }}
 
@@ -24,3 +24,21 @@ jobs:
         run: npm test
       - name: Verify package tarball
         run: npm pack --dry-run
+
+  pack-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the packed tarball into a clean prefix
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install -g --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/agent-maxicodemode-*.tgz
+      - name: Run the installed binary
+        run: |
+          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" --version
+          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" --help
+          "$RUNNER_TEMP/prefix/bin/agent-maxicodemode" -e 'return 1 + 1' | tee "$RUNNER_TEMP/envelope.json"
+          grep -q '"result": 2' "$RUNNER_TEMP/envelope.json"
