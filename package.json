@@ -19,6 +19,8 @@
   "files": [
     "src/",
     "examples/",
+    "docs/",
+    "skills/",
     "SKILL.md",
     "README.md",
     "LICENSE"

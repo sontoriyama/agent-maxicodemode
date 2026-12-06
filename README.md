@@ -3,11 +3,11 @@
 [![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~22 kB packed](https://img.shields.io/badge/packed-~22_kB-informational)
+![Size: ~26 kB packed](https://img.shields.io/badge/packed-~26_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Collapse N chained MCP/CLI tool calls into 1 shell turn.**  
-Pure Node.js (`>= 20`) ESM, `~22 kB` packed (`~58 kB` source), zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
+Pure Node.js (`>= 20`) ESM, `~26 kB` packed (`~58 kB` source), zero dependencies, no daemon, no cloud sandbox. Works with any coding agent that can run `node` (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider).
 
 ### Before vs. After (fetch 10 GitHub issues, return only open ones)
 
@@ -103,6 +103,13 @@ node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --
 ## Agent Integration
 
 Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, Cursor, Codex, Command Code, Antigravity, Aider) or copy its rules into your `AGENTS.md`.
+
+### PiG (`pig`)
+
+PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process, no Node), so this
+runner is **not** the right tool there. [`docs/pig.md`](./docs/pig.md) has the API mapping, the one
+settings line that enables the native tool, a one-turn verification recipe, and the five cases where
+the runner still wins. A ready-to-install PiG skill lives in [`skills/pig`](./skills/pig/SKILL.md).
 
 ## Credits
 

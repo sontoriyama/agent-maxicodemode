@@ -1,0 +1,120 @@
+# Using this with PiG (`pig`)
+
+**Short version: on PiG you should not use this runner.** PiG ships code mode natively — a
+`codemode` tool that runs JavaScript in QuickJS compiled to WebAssembly, inside the `pig`
+process, with no Node.js involved. This page exists so PiG users find that out before wiring
+a Node runner they do not need, and so the two or three cases where the runner still wins are
+written down honestly.
+
+Measured against `pig` 1.7.0 on Windows 11 (Node 24.22.1 available).
+
+## The native equivalent
+
+```jsonc
+// ~/.pig/agent/settings.json
+{
+  "defaultTools": ["+codemode"],
+  "codemode": { "mode": "on", "inlineBudget": 3000 }
+}
+```
+
+`+codemode` keeps the default `read`, `bash`, `edit`, `write` and adds the script tool.
+`tool_search` is deliberately left out: with no MCP servers configured it has nothing to
+search, and PiG activates it by itself for a server with `deferred` exposure.
+
+Reference: `pig docs path` → `codemode.md`.
+
+## API mapping
+
+Same job, different runtime. The differences that bite when you port a script:
+
+| This repo (Node) | PiG `codemode` |
+| --- | --- |
+| `mapBounded(items, n, fn)` + `{ signal }` | `Promise.allSettled([...])` — there is **no** `mapBounded` |
+| `tools.mcp.github.get_issue(...)` | `tools.mcp__github__get_issue({...})` (double underscore) |
+| `tools.gh.*`, `tools.engram.*` plugins | `tools.bash({ command })`, or an MCP server's tools |
+| `--mcp-config .mcp.json` / `--mcp "alias=cmd"` | `mcp.json` managed by `pig` / `/mcp`; exposure `codemode` by default |
+| `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
+| `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
+| `CODEMODE_MAX_OUTPUT_CHARS` (32000) | `// @options: {"max_output_tokens": N}` (default 10000) |
+| `spill.read()` on `.agent/out/` | the tool result names a temp file; `tools.read({ path })` it |
+| `jsonArgs` argument | `args` is not a thing; inline the data in the script or `load(key)` it |
+| (none) | `store(key, value)` / `load(key)` between calls |
+| (none) | `models.classify()` / `models.generateImages()` |
+
+An options line must be the **first line** of the script:
+
+```js
+// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}
+const [a, b] = await Promise.allSettled([
+  tools.bash({ command: "gh pr view 1 --json state,title" }),
+  tools.bash({ command: "gh issue view 2 --json state,labels" }),
+]);
+return [a, b].map((r) => (r.status === "fulfilled" ? r.value.output.trim().slice(0, 200) : r.reason.message));
+```
+
+The sandbox has no Node APIs, no file system of its own, no network and **no timers**. A script
+reaches the outside world only through `tools.*` and `models`. The script is isolated; the tools
+it calls are not — `tools.bash` runs on the host with your privileges. Keep reads inside the
+script and external side effects in explicit tool calls, exactly as `SKILL.md` says.
+
+Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
+(`PI_CODEMODE_MAX_WORKERS`), no nested `codemode` calls.
+
+## Verify it in one turn
+
+```bash
+pig -p 'Usa la tool codemode UNA vez: dentro del script llama tools.bash tres veces en
+paralelo (Promise.allSettled) con "node --version", "git rev-parse --short HEAD" y
+"echo hola". Devuelve solo {nodeVersion, head, echo}. No uses ninguna otra herramienta.'
+```
+
+Observed on 2026-12-06: **one** `codemode` call, `Wall time 0.2 seconds`, and the model received
+only `{"nodeVersion":"v24.22.1","head":"4fe547f","echo":"hola"}`. Same three commands through
+this runner cost one `node` startup (~130 ms) plus a `cmd.exe` quoting hazard on Windows.
+
+## Where the runner still wins
+
+Be specific, keep it short. Inside PiG, reach for `src/run.mjs` only when one of these applies:
+
+1. **The program needs Node APIs.** `fs`, `net`, `crypto`, `timers`, `process`, a local socket, a
+   library from `node_modules`. `codemode` forbids all of it.
+2. **You want declarative CLI manifests.** `--manifest` gives typed argument validation and
+   `execFile` without a shell, which is what keeps flag injection and context blowups out. PiG's
+   `codemode` has no manifest layer.
+3. **You want the spill inside the repo.** `.agent/out/` is a stable, `.gitignore`-able path you
+   own; PiG writes to its own temp files with generated names.
+4. **One script shared across harnesses.** A `.mjs` program that Claude Code, Codex and Command
+   Code run unchanged has value that an in-session script does not.
+5. **A stable tool catalog as an artifact.** `--list-tools` prints compacted JSON you can commit,
+   diff, or use in CI. `codemode`'s discovery lives inside the session.
+
+For everything else on PiG — N homogeneous read queries, fan-out with a concurrency cap, filtering
+a payload before it reaches the model — the native tool is faster to start and has no quoting
+layer.
+
+## Installing the skill variant
+
+`SKILL.md` at the repository root is written for harnesses where this runner is the only code
+mode. Feeding it to PiG would send the model down the wrong path, so the PiG variant ships
+separately:
+
+```bash
+cp -r skills/pig ~/.agents/skills/agent-maxicodemode-pig
+# or: ~/.pig/agent/skills/agent-maxicodemode-pig/SKILL.md
+```
+
+It says: use native `codemode`; fall back to `node <path>/src/run.mjs` only for the five cases
+above. Check it loads with `pig --skill agent-maxicodemode-pig -p 'di ok'`, or just look at the
+skill list in a session.
+
+## What a genuinely PiG-native variant would be
+
+Not implemented, and probably not worth it now that `codemode` exists: a Go extension that
+declares `gh` and `engram` as codemode **namespaces**, so a script calls `tools.gh.pr_status(...)`
+instead of `tools.bash({ command: "gh pr view ... --json ..." })`. That is the only piece of this
+runner PiG lacks, and it is a `durable.Extension` with a `ToolNamespace`, not a Node program.
+
+Everything else here — the stdio MCP bridge, `mapBounded`, the output bounding, the spill — PiG
+already does in-process. Duplicating it as a Node sidecar would add a process, a config file and
+a quoting layer to buy nothing.
