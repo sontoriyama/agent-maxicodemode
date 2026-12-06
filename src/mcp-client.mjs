@@ -4,6 +4,7 @@
 // Windows .cmd/.bat handling, and process-tree clean shutdown.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
 
@@ -19,7 +20,26 @@ const IGNORED_PROXY_PROPS = new Set([
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_LIST_PAGES = 20;
 const MAX_BUFFER_CHARS = 16 * 1024 * 1024;
-const PROTOCOL_VERSION = '2024-11-05';
+const MODERN_PROTOCOL_VERSION = '2026-07-28';
+const LEGACY_PROTOCOL_VERSION = '2025-11-25';
+const LEGACY_FALLBACK_VERSIONS = [LEGACY_PROTOCOL_VERSION, '2024-11-05'];
+const MODERN_PROBE_TIMEOUT_MS = 2000;
+const RECYCLE_AFTER_TIMEOUTS = 2;
+
+const PKG = createRequire(import.meta.url)('../package.json');
+const CLIENT_INFO = Object.freeze({ name: 'agent-maxicodemode', version: PKG.version });
+
+function isModernVersion(version) {
+  return typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) && version >= MODERN_PROTOCOL_VERSION;
+}
+
+export function modernMeta(protocolVersion = MODERN_PROTOCOL_VERSION) {
+  return {
+    'io.modelcontextprotocol/protocolVersion': protocolVersion,
+    'io.modelcontextprotocol/clientInfo': { ...CLIENT_INFO },
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+}
 
 export function validateMcpAlias(alias) {
   if (typeof alias !== 'string' || !SAFE_ALIAS_RE.test(alias) || RESERVED_ALIASES.has(alias)) {
@@ -316,6 +336,15 @@ export class McpStdioClient {
     this.readyPromise = null;
     this.closePromise = null;
     this.closed = false;
+    this.era = null; // 'modern' | 'legacy'
+    this.protocolVersion = null;
+    this.serverInfo = null;
+    this.instructions = undefined;
+    this.timeoutStreak = 0;
+  }
+
+  _modernMeta(protocolVersion = this.protocolVersion ?? MODERN_PROTOCOL_VERSION) {
+    return modernMeta(protocolVersion);
   }
 
   _resetChild(child, err) {
@@ -413,9 +442,13 @@ export class McpStdioClient {
       const entry = this.pending.get(msg.id);
       this.pending.delete(msg.id);
       entry.cleanup();
+      this.timeoutStreak = 0;
       if (msg.error !== undefined && msg.error !== null) {
         const errMsg = msg.error.message || JSON.stringify(msg.error);
-        entry.reject(new ToolCallError(entry.toolName, errMsg));
+        const err = new ToolCallError(entry.toolName, errMsg);
+        if (msg.error.code !== undefined) err.code = msg.error.code;
+        if (msg.error.data !== undefined) err.data = msg.error.data;
+        entry.reject(err);
       } else {
         entry.resolve(msg.result);
       }
@@ -515,6 +548,18 @@ export class McpStdioClient {
         try {
           this._send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'timeout' } });
         } catch {}
+        this.timeoutStreak += 1;
+        const doomed = this.child;
+        if (this.timeoutStreak >= RECYCLE_AFTER_TIMEOUTS && doomed) {
+          this._resetChild(
+            doomed,
+            new ToolCallError(
+              `mcp.${this.alias}`,
+              `MCP server "${this.alias}" ignored cancellation and timed out ${this.timeoutStreak} times; client recycled`,
+            ),
+          );
+          this._killTree(doomed, 'SIGKILL', { forceGroup: true });
+        }
         rejectPromise(new ToolCallError(toolName, `MCP request "${method}" timed out after ${ms}ms`));
       }, ms);
       timer.unref?.();
@@ -544,13 +589,24 @@ export class McpStdioClient {
       });
 
       try {
-        this._send({ jsonrpc: '2.0', id, method, params });
+        const payloadParams = this._withRequestMeta(method, params);
+        this._send({ jsonrpc: '2.0', id, method, params: payloadParams });
       } catch (err) {
         this.pending.delete(id);
         cleanup();
         rejectPromise(err);
       }
     });
+  }
+
+  _withRequestMeta(method, params) {
+    if (this.era !== 'modern' || method === 'server/discover' || method === 'initialize') {
+      return params;
+    }
+    return {
+      ...(params && typeof params === 'object' ? params : {}),
+      _meta: this._modernMeta(),
+    };
   }
 
   async ensureReady(opts) {
@@ -564,29 +620,102 @@ export class McpStdioClient {
       throw new ToolCallError(toolName, 'aborted');
     }
     if (!this.readyPromise) {
-      this.readyPromise = (async () => {
-        try {
-          await this._request(toolName, 'initialize', {
-            protocolVersion: PROTOCOL_VERSION,
-            capabilities: {},
-            clientInfo: { name: 'agent-maxicodemode', version: '0.3.0' },
-          }, { timeout: this.config.timeout ?? DEFAULT_TIMEOUT_MS });
-          this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-        } catch (err) {
-          const failedChild = this.child;
-          if (failedChild) {
-            this._resetChild(failedChild);
-            this._killTree(failedChild, 'SIGKILL', { forceGroup: true });
-          } else {
-            this.readyPromise = null;
-          }
-          throw err;
+      this.readyPromise = this._negotiate(toolName).catch((err) => {
+        const failedChild = this.child;
+        if (failedChild) {
+          this._resetChild(failedChild);
+          this._killTree(failedChild, 'SIGKILL', { forceGroup: true });
         }
-      })();
+        this.era = null;
+        this.protocolVersion = null;
+        throw err;
+      });
       // Prevent unhandled rejection if every waiter aborted before handshake failed
       this.readyPromise.catch(() => {});
     }
     await raceWithAbort(this.readyPromise, toolName, { signal, timeout });
+  }
+
+  // Dual-era negotiation, stdio rules: probe server/discover first (modern),
+  // any non-modern error means the server predates per-request _meta, so fall
+  // back to the initialize handshake on the same child.
+  async _negotiate(toolName) {
+    const probeTimeout = Math.min(
+      Number.isInteger(this.config.timeout) && this.config.timeout > 0
+        ? this.config.timeout
+        : DEFAULT_TIMEOUT_MS,
+      MODERN_PROBE_TIMEOUT_MS,
+    );
+    try {
+      const res = await this._request(
+        toolName,
+        'server/discover',
+        { _meta: this._modernMeta(MODERN_PROTOCOL_VERSION) },
+        { timeout: probeTimeout },
+      );
+      this.era = 'modern';
+      this.protocolVersion = MODERN_PROTOCOL_VERSION;
+      this._absorbDiscover(res);
+      return;
+    } catch (err) {
+      if (this.verbose) {
+        process.stderr.write(`[mcp:${this.alias}:negotiate] discover failed (code ${err?.code}): ${err?.message}\n`);
+      }
+      if (err?.code === -32022 && Array.isArray(err?.data?.supported)) {
+        const chosen = err.data.supported.find((v) => isModernVersion(v));
+        if (chosen) {
+          const res = await this._request(
+            toolName,
+            'server/discover',
+            { _meta: this._modernMeta(chosen) },
+            { timeout: probeTimeout },
+          );
+          this.era = 'modern';
+          this.protocolVersion = chosen;
+          this._absorbDiscover(res);
+          return;
+        }
+      } else if (err?.code === -32020 || err?.code === -32021) {
+        // A recognized modern error means the server speaks the modern era;
+        // let the next real request surface the actionable failure.
+        this.era = 'modern';
+        this.protocolVersion = MODERN_PROTOCOL_VERSION;
+        return;
+      }
+    }
+    await this._initializeLegacy(toolName);
+  }
+
+  _absorbDiscover(res) {
+    const info = res?._meta?.['io.modelcontextprotocol/serverInfo'];
+    if (info && typeof info === 'object') this.serverInfo = info;
+    if (typeof res?.instructions === 'string') this.instructions = res.instructions;
+  }
+
+  async _initializeLegacy(toolName) {
+    let lastError;
+    for (const version of LEGACY_FALLBACK_VERSIONS) {
+      try {
+        const res = await this._request(toolName, 'initialize', {
+          protocolVersion: version,
+          capabilities: {},
+          clientInfo: { ...CLIENT_INFO },
+        }, { timeout: this.config.timeout ?? DEFAULT_TIMEOUT_MS });
+        this.era = 'legacy';
+        this.protocolVersion = typeof res?.protocolVersion === 'string' ? res.protocolVersion : version;
+        if (res?.serverInfo && typeof res.serverInfo === 'object') this.serverInfo = res.serverInfo;
+        if (typeof res?.instructions === 'string') this.instructions = res.instructions;
+        this._send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+        return;
+      } catch (err) {
+        lastError = err;
+        // Only a deliberate version rejection justifies retrying an older
+        // revision; a hang or transport failure must not respawn the child.
+        const rejectedVersion = err?.code === -32602 && /protocol/i.test(String(err?.message ?? ''));
+        if (!rejectedVersion) break;
+      }
+    }
+    throw lastError ?? new ToolCallError(toolName, 'MCP initialization failed');
   }
 
   async listTools(opts) {

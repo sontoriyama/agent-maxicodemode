@@ -1,22 +1,29 @@
 #!/usr/bin/env node
 // Local code-mode runner: one fresh Node process per program or inline snippet.
-// Supports file mode (<program.mjs>), inline mode (--code / -e), and stdin (- / --stdin).
+// Supports file mode (<program.mjs>), inline mode (--code / -e), stdin (- / --stdin),
+// progressive discovery (--list-tools) and MCP server mode (--serve-mcp).
 // Only the program's returned value and console.log output are captured into the envelope.
 // Full output is spilled to CODEMODE_OUT_DIR (default: .agent/out/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
-import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inspect } from 'node:util';
+import { runMcpServer } from './mcp-server.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
-import { createRegistry, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
+import { createRegistry } from './tools.mjs';
+import {
+  boundOutput,
+  createSpillHelper,
+  DEFAULT_MAX_CHARS,
+  executeProgram,
+  parseMaxChars,
+  safeJsonStringify,
+} from './executor.mjs';
 
-export const DEFAULT_MAX_CHARS = 32000;
+export { boundOutput, createSpillHelper, DEFAULT_MAX_CHARS, executeProgram, parseMaxChars, safeJsonStringify };
+
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
-
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected token 'export'|cannot use 'import\.meta' outside a module/i;
+export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -28,48 +35,9 @@ export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_STDIN_BYTES;
 }
 
-export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return DEFAULT_MAX_CHARS;
-  }
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_CHARS;
-}
-
-export function safeJsonStringify(value, space = 0) {
-  const ancestors = [];
-  return JSON.stringify(
-    value,
-    function (_key, v) {
-      if (typeof v === 'bigint') return `${v.toString()}n`;
-      if (typeof v !== 'object' || v === null) return v;
-      while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
-      if (ancestors.includes(v)) return '[Circular]';
-      ancestors.push(v);
-      return v;
-    },
-    space,
-  );
-}
-
-export function boundOutput(text, maxChars = parseMaxChars()) {
-  const limit = parseMaxChars(maxChars);
-  if (text.length <= limit) return { text, truncated: false };
-  const marker = '\n… code mode output truncated …\n';
-  if (limit <= marker.length) {
-    return { text: text.slice(0, limit), truncated: true };
-  }
-  const head = Math.ceil((limit - marker.length) / 2);
-  const tail = limit - marker.length - head;
-  return {
-    text: text.slice(0, head) + marker + (tail > 0 ? text.slice(-tail) : ''),
-    truncated: true,
-  };
-}
-
 export function parseCliArgs(argv, env = process.env) {
   const opts = {
-    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools'
+    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp'
     programPath: null,
     code: null,
     argsJson: undefined,
@@ -79,7 +47,10 @@ export function parseCliArgs(argv, env = process.env) {
     plugins: env.CODEMODE_PLUGINS
       ? env.CODEMODE_PLUGINS.split(',').map((s) => s.trim()).filter(Boolean)
       : ['gh', 'engram'],
+    pluginsExplicit: Boolean(env.CODEMODE_PLUGINS),
     listFilter: null,
+    allowTools: null,
+    timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
   };
 
   const positional = [];
@@ -112,10 +83,25 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--plugins') {
       if (i + 1 >= argv.length) throw new Error('--plugins requires a comma-separated list');
       opts.plugins = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+      opts.pluginsExplicit = true;
     } else if (arg.startsWith('--plugins=')) {
       opts.plugins = arg.slice('--plugins='.length).split(',').map((s) => s.trim()).filter(Boolean);
+      opts.pluginsExplicit = true;
     } else if (arg === '--no-default-plugins') {
       opts.plugins = [];
+      opts.pluginsExplicit = true;
+    } else if (arg === '--serve-mcp') {
+      opts.mode = 'serve-mcp';
+    } else if (arg === '--allow-tools') {
+      if (i + 1 >= argv.length) throw new Error('--allow-tools requires a comma-separated list');
+      opts.allowTools = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg.startsWith('--allow-tools=')) {
+      opts.allowTools = arg.slice('--allow-tools='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--timeout-ms') {
+      if (i + 1 >= argv.length) throw new Error('--timeout-ms requires a positive integer');
+      opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', argv[++i]);
+    } else if (arg.startsWith('--timeout-ms=')) {
+      opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', arg.slice('--timeout-ms='.length));
     } else if (arg === '--list-tools') {
       opts.mode = 'list-tools';
       if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
@@ -139,6 +125,14 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.mode === 'serve-mcp') {
+    if (positional.length > 0) {
+      throw new Error('--serve-mcp does not take a program argument');
+    }
+    if (!opts.pluginsExplicit) opts.plugins = [];
+    return opts;
+  }
+
   if (opts.mode === 'list-tools') {
     if (!opts.listFilter && positional.length > 0) opts.listFilter = positional[0];
     return opts;
@@ -158,6 +152,14 @@ export function parseCliArgs(argv, env = process.env) {
   return opts;
 }
 
+function parsePositiveIntFlag(flag, raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`${flag} requires a positive integer, got: ${raw}`);
+  }
+  return n;
+}
+
 async function readStdin(maxBytes = parseMaxStdinBytes()) {
   const chunks = [];
   let total = 0;
@@ -170,84 +172,6 @@ async function readStdin(maxBytes = parseMaxStdinBytes()) {
     chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8');
-}
-
-function formatLogPart(part) {
-  if (typeof part === 'string') return part;
-  try {
-    return safeJsonStringify(part) ?? String(part);
-  } catch {
-    return inspect(part, { depth: 4, breakLength: Infinity });
-  }
-}
-
-function normalizeError(err) {
-  if (err instanceof ToolCallError) {
-    return { kind: 'tool-call', toolName: err.toolName, message: err.message };
-  }
-  if (err instanceof Error) {
-    return { kind: 'exception', message: err.message };
-  }
-  return { kind: 'exception', message: formatLogPart(err) };
-}
-
-export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out')) {
-  const baseDir = resolve(outDir);
-  return Object.freeze({
-    dir: baseDir,
-    read(nameOrPath) {
-      let target;
-      if (!nameOrPath) {
-        let entries;
-        try {
-          entries = readdirSync(baseDir);
-        } catch (err) {
-          if (err?.code === 'ENOENT') {
-            throw new Error('no spill files found in output directory');
-          }
-          throw err;
-        }
-        const files = entries
-          .filter((f) => f.endsWith('.json'))
-          .map((f) => ({ path: resolve(baseDir, f), mtime: statSync(resolve(baseDir, f)).mtimeMs }))
-          .sort((a, b) => b.mtime - a.mtime);
-        if (files.length === 0) throw new Error('no spill files found in output directory');
-        for (const file of files) {
-          const parsed = JSON.parse(readFileSync(file.path, 'utf8'));
-          if (parsed && parsed.ok !== false) return parsed;
-        }
-        target = files[0].path;
-      } else {
-        target = resolve(baseDir, String(nameOrPath));
-        const rel = relative(baseDir, target);
-        if (rel === '' || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
-          throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
-        }
-      }
-      return JSON.parse(readFileSync(target, 'utf8'));
-    },
-  });
-}
-
-async function importModuleSource(code, { tools, args, spill }) {
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
-  const mod = await import(dataUrl);
-  const run = mod.run ?? mod.default;
-  if (typeof run !== 'function') {
-    throw new Error('program must export run({ tools, args }) or a default function');
-  }
-  return run({ tools, args, mapBounded, spill });
-}
-
-async function executeSourceCode(code, { tools, args, spill }) {
-  let fn;
-  try {
-    fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', code);
-  } catch (err) {
-    if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
-    return importModuleSource(code, { tools, args, spill });
-  }
-  return fn(tools, args, mapBounded, execTool, execJson, spill);
 }
 
 function isDirectCliRun() {
@@ -266,6 +190,7 @@ function usageText() {
     '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
     '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
     '  agent-maxicodemode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
+    '  agent-maxicodemode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--allow-tools <csv>] [--timeout-ms <n>]',
     '  agent-maxicodemode --version|-v',
     '  agent-maxicodemode --help|-h',
   ].join('\n');
@@ -273,6 +198,24 @@ function usageText() {
 
 function printUsage() {
   console.error(usageText());
+}
+
+export function buildRuntime(opts) {
+  const mcpServers = Object.create(null);
+  if (opts.mcpConfigPath) {
+    Object.assign(mcpServers, loadMcpConfig(opts.mcpConfigPath));
+  }
+  for (const spec of opts.mcpSpecs) {
+    const { alias, config } = parseMcpInlineSpec(spec);
+    mcpServers[alias] = config;
+  }
+  const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers) : null;
+  const registry = createRegistry({
+    plugins: opts.plugins,
+    manifestPath: opts.manifestPath || undefined,
+    mcpBridge: mcpBridge || undefined,
+  });
+  return { mcpBridge, registry };
 }
 
 async function main() {
@@ -303,26 +246,23 @@ async function main() {
   let mcpBridge = null;
   let registry;
   try {
-    const mcpServers = Object.create(null);
-    if (opts.mcpConfigPath) {
-      Object.assign(mcpServers, loadMcpConfig(opts.mcpConfigPath));
-    }
-    for (const spec of opts.mcpSpecs) {
-      const { alias, config } = parseMcpInlineSpec(spec);
-      mcpServers[alias] = config;
-    }
-    if (Object.keys(mcpServers).length > 0) {
-      mcpBridge = createMcpBridge(mcpServers);
-    }
-    registry = createRegistry({
-      plugins: opts.plugins,
-      manifestPath: opts.manifestPath || undefined,
-      mcpBridge: mcpBridge || undefined,
-    });
+    ({ mcpBridge, registry } = buildRuntime(opts));
   } catch (e) {
     await mcpBridge?.closeAll();
     console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(2);
+  }
+
+  if (opts.mode === 'serve-mcp') {
+    await runMcpServer({
+      version: VERSION,
+      registry,
+      mcpBridge,
+      outDir: resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out'),
+      allowTools: opts.allowTools,
+      timeoutMs: opts.timeoutMs,
+    });
+    return;
   }
 
   if (opts.mode === 'list-tools') {
@@ -352,115 +292,60 @@ async function main() {
 
   const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
   const spillStem = opts.mode === 'file' ? basename(opts.programPath, '.mjs') : programLabel;
-
-  const logs = [];
-  const originalLog = console.log;
-  console.log = (...parts) => logs.push(parts.map(formatLogPart).join(' '));
-
-  const startedAt = new Date().toISOString();
-  let result;
-  let failed = false;
-  let errorPayload;
-
   const outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out');
-  const spill = createSpillHelper(outDir);
+  const maxChars = parseMaxChars();
 
-  try {
-    if (opts.mode === 'file') {
-      const url = `${pathToFileURL(resolve(opts.programPath)).href}?t=${Date.now()}`;
-      const mod = await import(url);
-      const run = mod.run ?? mod.default;
-      if (typeof run !== 'function') {
-        throw new Error('program must export run({ tools, args }) or a default function');
-      }
-      result = await run({ tools: registry, args, mapBounded, spill });
-    } else if (opts.mode === 'code') {
-      result = await executeSourceCode(opts.code, { tools: registry, args, spill });
-    } else {
-      const source = await readStdin();
-      if (source.trim().length === 0) {
-        throw new Error('stdin program is empty');
-      }
-      result = await executeSourceCode(source, { tools: registry, args, spill });
+  let source;
+  let sourceError;
+  if (opts.mode === 'code') {
+    source = opts.code;
+  } else if (opts.mode === 'stdin') {
+    try {
+      source = await readStdin();
+    } catch (e) {
+      sourceError = e instanceof Error ? e : new Error(String(e));
     }
-  } catch (e) {
-    failed = true;
-    errorPayload = normalizeError(e);
+  }
+
+  let outcome;
+  try {
+    outcome = await executeProgram({
+      mode: opts.mode === 'file' ? 'file' : 'code',
+      source,
+      programPath: opts.programPath,
+      args,
+      registry,
+      spill: createSpillHelper(outDir),
+      outDir,
+      label: programLabel,
+      spillStem,
+      version: VERSION,
+      maxChars,
+      emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
+      sourceError,
+    });
   } finally {
-    console.log = originalLog;
     await mcpBridge?.closeAll();
   }
 
-  const finishedAt = new Date().toISOString();
-  const stamp = startedAt.replace(/[:.]/g, '-');
-  const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
-
-  let outPath = null;
-  try {
-    mkdirSync(outDir, { recursive: true, mode: 0o700 });
-    outPath = resolve(outDir, `${spillStem}-${stamp}-${suffix}.json`);
-  } catch (e) {
-    console.error(`[codemode] spill-dir-failed: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  const serialize = (spillPath) => {
-    const envelope = {
-      ok: !failed,
-      version: VERSION,
-      program: programLabel,
-      startedAt,
-      finishedAt,
-      logs,
-      ...(failed ? { error: errorPayload } : { result: result ?? null }),
-      ...(spillPath ? { spill: { path: spillPath } } : {}),
-    };
-    try {
-      return safeJsonStringify(envelope, 2);
-    } catch (e) {
-      failed = true;
-      return safeJsonStringify(
-        {
-          ok: false,
-          version: VERSION,
-          program: programLabel,
-          startedAt,
-          finishedAt,
-          logs,
-          error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
-          ...(spillPath ? { spill: { path: spillPath } } : {}),
-        },
-        2,
-      );
-    }
-  };
-
-  const maxChars = parseMaxChars();
-  let text = serialize(null);
-  if (outPath && text.length > maxChars) {
-    text = serialize(outPath);
-  }
-
-  if (outPath) {
-    try {
-      writeFileSync(outPath, text, { mode: 0o600, flag: 'wx' });
-    } catch (e) {
-      console.error(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
-      outPath = null;
-      text = serialize(null);
-    }
-  }
-
-  const { text: shown, truncated } = boundOutput(text, maxChars);
-
+  const { text: shown, truncated } = boundOutput(outcome.text, maxChars);
   console.log(shown);
-  if (truncated) {
-    console.error(`[codemode] v${VERSION} output-limit: ${text.length} chars > ${maxChars}${outPath ? `; full output: ${outPath}` : ''}`);
+  const outPath = outcome.spillPath;
+  if (truncated || outcome.truncated) {
+    console.error(`[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${outPath ? `; full output: ${outPath}` : ''}`);
   } else {
-    console.error(`[codemode] v${VERSION} ${text.length} chars${outPath ? `; full output: ${outPath}` : ''}`);
+    console.error(`[codemode] v${VERSION} ${outcome.text.length} chars${outPath ? `; full output: ${outPath}` : ''}`);
   }
-  if (failed) process.exitCode = 1;
+  if (!outcome.ok) process.exitCode = 1;
+}
+
+function truncated(outcome, boundTruncated) {
+  return boundTruncated || outcome.truncated;
 }
 
 if (isDirectCliRun()) {
-  main();
+  main().catch((e) => {
+    console.error(`[codemode] fatal: ${e instanceof Error ? e.message : String(e)}`);
+    process.exitCode = 1;
+  });
 }
