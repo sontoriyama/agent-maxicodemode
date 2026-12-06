@@ -65,13 +65,24 @@ Limits worth knowing: 256 MB per VM, at most two live VMs per `pig` process
 
 ```bash
 pig -p 'Use the codemode tool ONCE: inside the script call tools.bash three times in
-parallel (Promise.allSettled) with "node --version", "git rev-parse --short HEAD" and
-"echo hello". Return only {nodeVersion, head, echo}. Do not use any other tool.'
+parallel (Promise.allSettled) with "node --version", "git --version" and "echo hello".
+Return only {nodeVersion, gitVersion, echo}. Do not use any other tool.'
 ```
 
-Observed on 2026-12-06: **one** `codemode` call, `Wall time 0.2 seconds`, and the model received
-only `{"nodeVersion":"v24.22.1","head":"4fe547f","echo":"hello"}`. Same three commands through
-this runner cost one `node` startup (~130 ms) plus a `cmd.exe` quoting hazard on Windows.
+Observed on 2026-12-06, pig 1.7.0: **one** `codemode` call, and the model received only
+`{"nodeVersion":"v24.22.1","gitVersion":"git version 2.51.0.windows.2","echo":"hello"}`. Same
+three commands through this runner cost one `node` startup (~130 ms) plus a `cmd.exe` quoting
+hazard on Windows.
+
+Two traps the recipe deliberately avoids, both found the hard way:
+
+- **Use version commands, not repository ones.** `git rev-parse --short HEAD` outside a git
+  repository returns `fatal: Needed a single revision`, which lands in your summary as a value
+  (`head: "fatal: ..."`) instead of failing the script — `tools.bash` resolves for non-zero exit
+  codes too. Inside a repository, prefer `git -C <path> rev-parse` so the answer does not depend
+  on the session's working directory.
+- **Record only output you produced.** A doctored "observed" line, even for a cosmetic edit, is
+  the one thing this page cannot afford.
 
 ## Where the runner still wins
 
@@ -115,6 +126,6 @@ declares `gh` and `engram` as codemode **namespaces**, so a script calls `tools.
 instead of `tools.bash({ command: "gh pr view ... --json ..." })`. That is the only piece of this
 runner PiG lacks, and it is a `durable.Extension` with a `ToolNamespace`, not a Node program.
 
-Everything else here — the stdio MCP bridge, parallel fan-out (`Promise.allSettled`), the output bounding, the spill — PiG
-already does in-process. Duplicating it as a Node sidecar would add a process, a config file and
-a quoting layer to buy nothing.
+Everything else here — the stdio MCP bridge, parallel fan-out (`Promise.allSettled`), the output
+bounding, the spill — PiG already does in-process. Duplicating it as a Node sidecar would add a
+process, a config file and a quoting layer to buy nothing.
