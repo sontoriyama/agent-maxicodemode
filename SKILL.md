@@ -3,9 +3,18 @@ name: mcp-code-mode
 description: Batch 4+ homogeneous read-only MCP or CLI queries into one tool call via inline/stdin/file JS execution with lazy stdio MCP bridge, progressive tool discovery, bounded output, and disk spill.
 ---
 
-# Agent MaxiCodeMode
+# mcp-code-mode
 
 Use local Code Mode when a task needs **>= 4 read-only MCP or CLI calls** (or multi-step chaining/filtering/pagination) and you want a compact summary without flooding the context window.
+
+## Install
+
+```bash
+npm install -g @sontoriyama/mcp-code-mode   # binary: mcp-code-mode
+npx @sontoriyama/mcp-code-mode --version    # on demand, no install
+```
+
+From a clone, replace `mcp-code-mode` with `node src/run.mjs`. Node `>= 20`, zero dependencies.
 
 ## When to use
 
@@ -22,21 +31,38 @@ Use local Code Mode when a task needs **>= 4 read-only MCP or CLI calls** (or mu
 
 ```bash
 # 1. Progressive discovery (compacted MCP + CLI schemas)
-node src/run.mjs --no-default-plugins --mcp-config .mcp.json --list-tools [filter]
+mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools [filter]
 
 # 2. Inline MCP batching (no temp file)
-node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
+mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
   return await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.server.tool({ id }, { signal }));
 ' '{"ids":[1,2,3,4]}'
 
 # 3. Follow-up filter on the latest spilled output in .agent/out/
-node src/run.mjs -e 'return spill.read().result.slice(0, 10);'
+mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
+
+## Hosts with MCP support
+
+Instead of the CLI, register the runner as one stdio MCP server; it exposes `run_code` (batch anything in one turn), `read_spill` (paginated follow-up) and, only when the catalog overflows, `list_tools`:
+
+```json
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "npx",
+      "args": ["-y", "@sontoriyama/mcp-code-mode", "--serve-mcp"]
+    }
+  }
+}
+```
+
+Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, and use `--allow-tools` when you want an enforceable allowlist.
 
 ## Rules
 
 1. Prefer `-e` / `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
-4. `run.mjs` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.
+4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.
 5. Ensure `.agent/out/` is in `.gitignore`.

@@ -86,7 +86,8 @@ Two traps the recipe deliberately avoids, both found the hard way:
 
 ## Where the runner still wins
 
-Be specific, keep it short. Inside PiG, reach for `src/run.mjs` only when one of these applies:
+Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `node src/run.mjs` from a
+clone) only when one of these applies:
 
 1. **The program needs Node APIs.** `fs`, `net`, `crypto`, `timers`, `process`, a local socket, a
    library from `node_modules`. `codemode` forbids all of it.
@@ -115,7 +116,7 @@ cp -r skills/pig ~/.agents/skills/mcp-code-mode-pig
 # or: ~/.pig/agent/skills/mcp-code-mode-pig/SKILL.md
 ```
 
-It says: use native `codemode`; fall back to `node <path>/src/run.mjs` only for the five cases
+It says: use native `codemode`; fall back to `mcp-code-mode` only for the five cases
 above. Check it loads with `pig --skill mcp-code-mode-pig -p 'say ok'`, or just look at the
 skill list in a session.
 

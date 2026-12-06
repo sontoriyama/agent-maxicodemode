@@ -3,7 +3,7 @@
 [![CI](https://github.com/sontoriyama/agent-maxicodemode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/agent-maxicodemode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~28 kB packed](https://img.shields.io/badge/packed-~28_kB-informational)
+![Size: ~42 kB packed](https://img.shields.io/badge/packed-~42_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
@@ -21,8 +21,7 @@ Pure Node.js (`>= 20`) ESM, `~42 kB` packed (`~139 kB` unpacked), zero dependenc
 
 ```bash
 # 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
-# (from a clone; once 0.4.0 is on npm, replace this with: mcp-code-mode --no-default-plugins ...)
-node src/run.mjs --no-default-plugins --mcp-config .mcp.json -e '
+mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
   );
@@ -82,7 +81,7 @@ Reproducible local benchmark against the pure-Node mock MCP server (`Node v24.22
 Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Run on demand (once published to npm)
+# Run on demand
 npx @sontoriyama/mcp-code-mode --version
 
 # Or install globally
@@ -94,12 +93,16 @@ cd agent-maxicodemode
 npm test
 ```
 
-If `npx` returns a 404, that version is not on the registry yet; use the source route.
+The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected
+by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that
+single install with `--min-release-age=0`.
 
-## Quick Start (from source)
+## Quick Start
 
 *Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*  
-*(The mock MCP fixture ships only in the repo, not in the npm tarball.)*
+*These examples use the mock MCP fixture, which ships only in the repo, so they run from a clone
+(`node src/run.mjs`). With the global install, use the `mcp-code-mode` binary instead and point
+`--mcp-config` at your own servers.*
 
 ```bash
 # 1. Discover tools from the bundled mock MCP server (or pass --mcp-config .mcp.json)
@@ -134,7 +137,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. The server is **dual-era**: modern `2026-
   "mcpServers": {
     "codemode": {
       "command": "npx",
-      "args": ["-y", "mcp-code-mode", "--serve-mcp"]
+      "args": ["-y", "@sontoriyama/mcp-code-mode", "--serve-mcp"]
     }
   }
 }
@@ -148,7 +151,7 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
     "codemode": {
       "command": "npx",
       "args": [
-        "-y", "mcp-code-mode", "--serve-mcp",
+        "-y", "@sontoriyama/mcp-code-mode", "--serve-mcp",
         "--mcp-config", "C:\\Users\\you\\.codemode\\upstreams.json"
       ]
     }
@@ -205,3 +208,4 @@ PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process
 ## License
 
 MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.
+ps://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.
