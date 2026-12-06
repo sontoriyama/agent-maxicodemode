@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { boundOutput, DEFAULT_MAX_CHARS, parseMaxChars, safeJsonStringify } from '../src/run.mjs';
-import { execTool, ToolCallError, tools } from '../src/tools.mjs';
+import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify } from '../src/run.mjs';
+import { createManifestTools, createRegistry, execTool, mapBounded, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -184,4 +184,159 @@ test('runner exits with code 2 on invalid jsonArgs and works via symlinked bin w
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function runWithStdin(args, stdinText, env = {}) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      env: { ...process.env, ...env },
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('close', (code) => resolvePromise({ code, stdout, stderr }));
+    child.stdin.end(stdinText);
+  });
+}
+
+test('mapBounded preserves order and caps in-flight concurrency', async () => {
+  let active = 0;
+  let peak = 0;
+  const out = await mapBounded([1, 2, 3, 4, 5, 6], 2, async (n) => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((r) => setTimeout(r, 15));
+    active--;
+    return n * 10;
+  });
+  assert.deepEqual(out, [10, 20, 30, 40, 50, 60]);
+  assert.ok(peak <= 2, `expected peak concurrency <= 2, got ${peak}`);
+});
+
+test('runner executes inline --code / -e without temp files and spills output', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-inline-'));
+  const outDir = join(dir, 'out');
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'console.log("inline"); return await mapBounded(args.nums, 2, async (x) => x * 3);', '{"nums":[2,4,6]}'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.program, 'inline');
+    assert.deepEqual(parsed.logs, ['inline']);
+    assert.deepEqual(parsed.result, [6, 12, 18]);
+
+    const match = stderr.match(/full output: (.+)$/m);
+    assert.ok(match, 'stderr should report spill path for inline execution');
+    const spilled = JSON.parse(readFileSync(match[1].trim(), 'utf8'));
+    assert.deepEqual(spilled.result, [6, 12, 18]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runner executes stdin (-) for both snippet and ESM export forms and rejects empty stdin', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-stdin-'));
+  const outDir = join(dir, 'out');
+  try {
+    const snippet = await runWithStdin(['-', '{"n":7}'], 'return { triple: args.n * 3 };', { CODEMODE_OUT_DIR: outDir });
+    assert.equal(snippet.code, 0);
+    const p1 = JSON.parse(snippet.stdout);
+    assert.equal(p1.program, 'stdin');
+    assert.equal(p1.result.triple, 21);
+
+    const esm = await runWithStdin(
+      ['--stdin', '{"n":9}'],
+      'export async function run({ args }) { return { quad: args.n * 4 }; }',
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(esm.code, 0);
+    assert.equal(JSON.parse(esm.stdout).result.quad, 36);
+
+    const empty = await runWithStdin(['-'], '   \n', { CODEMODE_OUT_DIR: outDir });
+    assert.equal(empty.code, 1);
+    assert.equal(JSON.parse(empty.stdout).ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('declarative CLI manifest validates params, blocks flag injection & prototype segments, and executes custom tools', async () => {
+  assert.throws(
+    () => createManifestTools({ tools: { '__proto__.pwn': { cmd: 'echo', args: [] } } }),
+    /invalid manifest tool name/,
+  );
+  assert.throws(
+    () => createManifestTools({ tools: { 'constructor.pwn': { cmd: 'echo', args: [] } } }),
+    /reserved segment/,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-manifest-'));
+  const outDir = join(dir, 'out');
+  const manifestPath = join(dir, 'codemode.tools.json');
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      tools: {
+        'demo.echoJson': {
+          description: 'Echo a validated token as JSON via node',
+          cmd: process.execPath,
+          args: ['-e', 'console.log(JSON.stringify({ tag: process.argv[1], count: Number(process.argv[2]) }))', '{{tag}}', '{{count}}'],
+          params: {
+            tag: { type: 'safeToken', required: true },
+            count: { type: 'int', default: 3 },
+          },
+          parse: 'json',
+        },
+      },
+    }),
+  );
+
+  try {
+    // Progressive discovery via --list-tools with --no-default-plugins
+    const listed = await execFileAsync(
+      process.execPath,
+      [RUNNER, '--no-default-plugins', '--manifest', manifestPath, '--list-tools', 'demo'],
+    );
+    const catalog = JSON.parse(listed.stdout).tools;
+    assert.equal(catalog.length, 1);
+    assert.equal(catalog[0].name, 'demo.echoJson');
+
+    // Execute custom manifest tool inline with no built-in plugins loaded
+    const ran = await execFileAsync(
+      process.execPath,
+      [
+        RUNNER,
+        '--no-default-plugins',
+        '--manifest', manifestPath,
+        '-e', 'return { hasGh: Boolean(tools.gh), out: await tools.demo.echoJson({ tag: "alpha" }) };',
+      ],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    );
+    const parsed = JSON.parse(ran.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.result.hasGh, false);
+    assert.deepEqual(parsed.result.out, { tag: 'alpha', count: 3 });
+
+    // Flag injection and missing required params are rejected with ToolCallError
+    const reg = createRegistry({ plugins: [], manifestPath });
+    await assert.rejects(() => reg.demo.echoJson({ tag: '--evil' }), ToolCallError);
+    await assert.rejects(() => reg.demo.echoJson({}), ToolCallError);
+    await assert.rejects(() => reg.call('nonexistent.tool'), ToolCallError);
+    assert.equal(reg.describe('echo').length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseCliArgs handles plugin selection and manifest flags cleanly', () => {
+  const parsed = parseCliArgs(['--plugins', 'gh', '--manifest', 'tools.json', '-e', 'return 1', '{"a":1}'], {});
+  assert.equal(parsed.mode, 'code');
+  assert.deepEqual(parsed.plugins, ['gh']);
+  assert.equal(parsed.manifestPath, 'tools.json');
+  assert.equal(parsed.argsJson, '{"a":1}');
 });

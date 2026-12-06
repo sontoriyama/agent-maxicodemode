@@ -1,0 +1,99 @@
+// Core runtime primitives for local code-mode programs.
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const SAFE_TOKEN_RE = /^(?!-)[A-Za-z0-9_.-]+$/;
+
+export class ToolCallError extends Error {
+  constructor(toolName, message) {
+    super(message);
+    this.name = 'ToolCallError';
+    this.toolName = toolName;
+  }
+}
+
+export function assertPositiveInt(toolName, field, value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new ToolCallError(toolName, `${field} must be a positive integer`);
+  }
+  return n;
+}
+
+export function assertRepo(toolName, repo) {
+  if (typeof repo !== 'string' || !REPO_RE.test(repo) || repo.startsWith('-')) {
+    throw new ToolCallError(toolName, 'repo must be a valid owner/name string');
+  }
+  return repo;
+}
+
+export function assertFields(toolName, fields) {
+  if (
+    !Array.isArray(fields)
+    || fields.length === 0
+    || !fields.every((f) => typeof f === 'string' && SAFE_TOKEN_RE.test(f))
+  ) {
+    throw new ToolCallError(toolName, 'fields must be a non-empty array of field names');
+  }
+  return fields;
+}
+
+function extractErrorDetail(err, cmd) {
+  const candidates = [err?.stderr, err?.stdout, err?.message];
+  let detail = '';
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      detail = c.trim().split(/\r?\n/).pop() || '';
+      if (detail) break;
+    }
+  }
+  const meta = [];
+  if (err?.killed && err?.signal) meta.push(`killed:${err.signal}`);
+  if (err?.code !== undefined && err?.code !== null) meta.push(`code:${err.code}`);
+  const suffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
+  return (detail || `${cmd} failed`) + suffix;
+}
+
+export async function execTool(toolName, cmd, args, { timeout = 180000 } = {}) {
+  try {
+    const { stdout } = await execFileAsync(cmd, args, {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      timeout,
+      windowsHide: true,
+    });
+    return stdout;
+  } catch (e) {
+    throw new ToolCallError(toolName, extractErrorDetail(e, cmd));
+  }
+}
+
+export async function execJson(toolName, cmd, args, opts) {
+  const out = await execTool(toolName, cmd, args, opts);
+  try {
+    return JSON.parse(out);
+  } catch {
+    throw new ToolCallError(toolName, `invalid JSON from ${cmd}`);
+  }
+}
+
+export async function mapBounded(items, concurrency, fn) {
+  if (!Array.isArray(items)) {
+    throw new TypeError('mapBounded: items must be an array');
+  }
+  const limit = Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 4;
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}

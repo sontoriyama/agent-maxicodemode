@@ -1,8 +1,8 @@
 # agent-maxicodemode
 
-**Local Code Mode for any shell-capable AI coding agent** — zero dependencies, zero MCP server, ~200 lines of Node.js (>= 20).
+**Local Code Mode for any shell-capable AI coding agent** — zero dependencies, zero MCP server, pure Node.js (`>= 20`).
 
-Batch multiple read-only CLI queries (`gh`, custom CLIs, or optional `engram`) into **one tool call**, filter and aggregate the payloads in JavaScript, and return a bounded summary to the model while spilling the full JSON to disk.
+Run inline JS (`-e` / `stdin`) or reusable `.mjs` programs to batch multiple read-only CLI queries into **one tool call**, discover CLI tools progressively via `--list-tools` / declarative manifests, and return a bounded JSON summary while spilling the full payload to disk.
 
 ## Why this exists
 
@@ -13,26 +13,30 @@ Industry work from **Anthropic** (*Code Execution with MCP / Programmatic Tool C
 
 Most coding harnesses still do not ship a native Code Mode engine, or require cloud sandboxes/MCP proxies. **`agent-maxicodemode` brings the same pattern to any agent that can run `node`** (Claude Code, Command Code, Codex, Antigravity, Cursor, Aider, etc.):
 
-| Metric (5 GitHub PRs + 1 issue) | Direct tool calls | `agent-maxicodemode` |
-| :--- | :---: | :---: |
-| Tool calls / turns | 6–12 | **1** |
-| Raw JSON in context | tens of KB | **~1.7 KB** (aggregated summary) |
-| Wall time | sequential round-trips | **~2.3 s** (bounded concurrency) |
-| Overflow protection | none (blows up context) | **head+tail truncation + full JSON spill** |
+| Metric (5 GitHub PRs + 1 issue) | Direct tool calls | Raw `node -e` | `agent-maxicodemode` |
+| :--- | :---: | :---: | :---: |
+| Tool calls / turns | 6–12 | 1 | **1** (`-e` or `stdin`, no temp file) |
+| Raw JSON in context | tens of KB | unbounded | **~1.7 KB** (aggregated + bounded) |
+| Overflow protection | none | none (blows up context) | **head+tail truncation + full `0600` spill** |
+| Tool discovery & CLI safety | ad-hoc | manual quoting | **`--list-tools` + declarative manifest + anti-flag-injection** |
 
 ### Key properties
 
 - **Zero dependencies:** pure Node.js ESM (`>= 20`), runs anywhere `node` is installed.
+- **No temp files required:** run one-shot scripts inline (`--code` / `-e`) or over `stdin` (`-` / `--stdin`), or keep reusable `.mjs` programs on disk. Built-in `mapBounded(items, concurrency, fn)` is injected automatically.
+- **Declarative CLI manifests + progressive discovery:** plug in **any** CLI (`git`, `kubectl`, `aws`, `docker`, internal CLIs) via a JSON manifest (`--manifest`) with typed parameter validation (`int`, `repo`, `safeToken`, `enum`, non-flag `string`) and inspect available tools on demand with `--list-tools [filter]` or `tools.describe()`.
+- **Decoupled optional plugins:** built-in `gh` and `engram` helpers live in `src/plugins/` and can be selected (`--plugins gh`) or disabled (`--no-default-plugins`) for a pure manifest setup.
 - **Bounded stdout + lossless disk spill:** full valid JSON is always written to `.agent/out/` (`0o600` permissions, unique PID+hex filename). If stdout exceeds `CODEMODE_MAX_OUTPUT_CHARS` (default `32000`), stdout is truncated head+tail as plain text so one huge response never kills your session.
-- **Read-only by convention (not a sandbox):** programs run with normal host Node.js privileges. Built-in bindings (`tools.gh.*`, optional `tools.engram.search`) are strictly read-only with flag-injection validation; keep writes and external side effects outside programs in explicit, visible tool calls.
+- **Read-only by convention (not a sandbox):** programs run with normal host Node.js privileges (`execTool` and `execJson` are also available in inline scope). Argument and manifest validation prevent accidental flag injection, not hostile code; keep writes and external side effects outside programs in explicit, visible tool calls.
+- **Inline / `stdin` ESM note:** ESM `export` snippets passed via `-e` or `stdin` run through `data:` URLs and therefore do not support relative `./` imports (use file mode `<program.mjs>` when you need local imports).
 
-> **Important:** Add `.agent/out/` to your project's `.gitignore` so spilled PR/issue/memory payloads are never committed.
+> **Important:** Add `.agent/out/` to your project's `.gitignore` so spilled payloads are never committed.
 
 ## When to use (and when NOT to)
 
 | Workload | Use `agent-maxicodemode`? |
 | :--- | :--- |
-| >= 4 homogeneous CLI/API read queries (`gh`, etc.) | **Yes** — cuts turns, latency, and context bloat |
+| >= 4 homogeneous CLI/API read queries (`gh`, `git`, `kubectl`, etc.) | **Yes** — cuts turns, latency, and context bloat |
 | 1–2 simple queries | **No** — direct tool call is simpler |
 | Local file reads / searches / edits | **No** — use your harness's native parallel/batched file tools |
 | Writes / destructive / external side effects | **No** — keep them in explicit, reviewable tool calls |
@@ -42,41 +46,66 @@ Most coding harnesses still do not ship a native Code Mode engine, or require cl
 Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Run tests (works on Linux, macOS, and Windows cmd.exe/PowerShell)
+# Run tests (Linux, macOS, Windows cmd.exe/PowerShell)
 npm test
 
-# Run via node or the installed bin (`agent-maxicodemode`)
+# 1. Progressive tool discovery (compact catalog, ~100 tokens)
+node src/run.mjs --list-tools
+node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
+
+# 2. Inline execution (zero temp files on disk)
+node src/run.mjs -e "return await mapBounded(args.nums, 4, async (n) => n * 2)" '{"nums":[1,2,3,4]}'
+
+# 3. Stdin execution (ideal for heredocs / multi-line snippets)
+node src/run.mjs - '{"targets":[{"repo":"owner/repo","number":123}]}' <<'EOF'
+return await mapBounded(args.targets, 4, async (t) => {
+  const p = await tools.gh.prStatus(t);
+  return { number: p.number, state: p.state, review: p.reviewDecision };
+});
+EOF
+
+# 4. Reusable file mode
 node src/run.mjs examples/pr-status.program.mjs '{"targets":[{"repo":"owner/repo","number":123}]}'
 ```
 
 On Windows `cmd.exe`, use double quotes with escaped inner quotes:
 
 ```cmd
-node src/run.mjs examples/pr-status.program.mjs "{\"targets\":[{\"repo\":\"owner/repo\",\"number\":123}]}"
+node src/run.mjs -e "return args.n * 2" "{\"n\":21}"
 ```
 
-### Environment variables
+## Declarative CLI Manifests
 
-- `CODEMODE_MAX_OUTPUT_CHARS`: positive integer max characters printed to stdout before head+tail truncation (default: `32000`; invalid/empty values fall back to `32000`).
-- `CODEMODE_OUT_DIR`: directory for full JSON spill files (default: `.agent/out`).
+Define any read-only CLI in a JSON file (see [`examples/codemode.tools.json`](./examples/codemode.tools.json)) and pass `--manifest <file>` (or set `CODEMODE_MANIFEST`):
 
-## Programmatic API & Custom Bindings
-
-- `agent-maxicodemode` (`src/tools.mjs`) exports `tools`, `gh`, `engram`, `ToolCallError`, `execTool`, and `execJson`.
-- `tools.engram.search` is an optional binding for the third-party [Engram](https://github.com/Gentleman-Programming/engram) memory CLI; it is only invoked if your program calls it.
-
-Export `async function run({ tools, args })` (or a default function):
-
-```js
-export async function run({ tools, args }) {
-  const prs = await Promise.all(
-    args.targets.map((t) => tools.gh.prStatus(t)),
-  );
-  return prs.map((p) => ({ number: p.number, state: p.state, review: p.reviewDecision }));
+```json
+{
+  "tools": {
+    "git.status": {
+      "description": "Short git status for a repository directory",
+      "cmd": "git",
+      "args": ["-C", "{{dir}}", "status", "--short"],
+      "params": { "dir": { "type": "string", "default": "." } },
+      "parse": "text"
+    }
+  }
 }
 ```
 
-## Agent integration
+Every `{{param}}` is substituted into a single `execFile` argument (never shell-interpolated) and rejects leading `-` by default to prevent flag injection. Call it in code as `await tools.git.status({ dir: '.' })` or `await tools.call('git.status', { dir: '.' })`.
+
+### CLI Flags & Environment Variables
+
+- `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson` in scope).
+- `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin`.
+- `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
+- `--plugins <csv>` / `CODEMODE_PLUGINS`: select built-in plugins (default: `gh,engram`).
+- `--no-default-plugins`: disable built-in plugins (pure manifest / custom mode).
+- `--list-tools [filter]`: print compact JSON catalog of registered tools and exit.
+- `CODEMODE_MAX_OUTPUT_CHARS`: max stdout chars before head+tail truncation (default: `32000`).
+- `CODEMODE_OUT_DIR`: directory for full JSON spill files (default: `.agent/out`).
+
+## Agent Integration
 
 Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (or copy its rules into your `AGENTS.md`).
 
@@ -85,7 +114,7 @@ Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (or copy its ru
 Inspired by code-mode designs across the agentic ecosystem:
 - **dsh (`deepseek-harness`)**: single execution transport (`run_code`) + typed tool SDK + fresh worker isolation.
 - **`qwen-code`**: bounded head+tail output with disk spill.
-- **Anthropic & Cloudflare Code Mode**: keeping intermediate tool payloads out of the model context window.
+- **Anthropic & Cloudflare Code Mode**: keeping intermediate tool payloads and large tool catalogs out of the model context window.
 
 ## License
 

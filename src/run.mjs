@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Local code-mode runner: one fresh Node process per program.
+// Local code-mode runner: one fresh Node process per program or inline snippet.
+// Supports file mode (<program.mjs>), inline mode (--code / -e), and stdin (- / --stdin).
 // Only the program's returned value and console.log output are captured into the envelope.
 // Full output is spilled to CODEMODE_OUT_DIR (default: .agent/out/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
@@ -8,9 +9,12 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
-import { ToolCallError, tools } from './tools.mjs';
+import { createRegistry, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 export const DEFAULT_MAX_CHARS = 32000;
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const ESM_EXPORT_RE = /^\s*export\s+(?:default|async\s+function\s+run|function\s+run|const\s+run)/m;
 
 export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -51,6 +55,83 @@ export function boundOutput(text, maxChars = parseMaxChars()) {
   };
 }
 
+export function parseCliArgs(argv, env = process.env) {
+  const opts = {
+    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools'
+    programPath: null,
+    code: null,
+    argsJson: undefined,
+    manifestPath: env.CODEMODE_MANIFEST || null,
+    plugins: env.CODEMODE_PLUGINS
+      ? env.CODEMODE_PLUGINS.split(',').map((s) => s.trim()).filter(Boolean)
+      : ['gh', 'engram'],
+    listFilter: null,
+  };
+
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--code' || arg === '-e') {
+      if (i + 1 >= argv.length) throw new Error(`${arg} requires a code string`);
+      opts.mode = 'code';
+      opts.code = argv[++i];
+    } else if (arg.startsWith('--code=')) {
+      opts.mode = 'code';
+      opts.code = arg.slice('--code='.length);
+    } else if (arg === '--stdin' || (arg === '-' && opts.mode === null && positional.length === 0)) {
+      opts.mode = 'stdin';
+    } else if (arg === '--manifest') {
+      if (i + 1 >= argv.length) throw new Error('--manifest requires a file path');
+      opts.manifestPath = argv[++i];
+    } else if (arg.startsWith('--manifest=')) {
+      opts.manifestPath = arg.slice('--manifest='.length);
+    } else if (arg === '--plugins') {
+      if (i + 1 >= argv.length) throw new Error('--plugins requires a comma-separated list');
+      opts.plugins = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg.startsWith('--plugins=')) {
+      opts.plugins = arg.slice('--plugins='.length).split(',').map((s) => s.trim()).filter(Boolean);
+    } else if (arg === '--no-default-plugins') {
+      opts.plugins = [];
+    } else if (arg === '--list-tools') {
+      opts.mode = 'list-tools';
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
+        opts.listFilter = argv[++i];
+      }
+    } else if (arg.startsWith('--list-tools=')) {
+      opts.mode = 'list-tools';
+      opts.listFilter = arg.slice('--list-tools='.length) || null;
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (opts.mode === 'list-tools') {
+    if (!opts.listFilter && positional.length > 0) opts.listFilter = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'code' || opts.mode === 'stdin') {
+    if (positional.length > 0) opts.argsJson = positional[0];
+    return opts;
+  }
+
+  if (positional.length > 0) {
+    opts.mode = 'file';
+    opts.programPath = positional[0];
+    opts.argsJson = positional[1];
+  }
+
+  return opts;
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 function formatLogPart(part) {
   if (typeof part === 'string') return part;
   try {
@@ -70,6 +151,20 @@ function normalizeError(err) {
   return { kind: 'exception', message: formatLogPart(err) };
 }
 
+async function executeSourceCode(code, { tools, args }) {
+  if (ESM_EXPORT_RE.test(code)) {
+    const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+    const mod = await import(dataUrl);
+    const run = mod.run ?? mod.default;
+    if (typeof run !== 'function') {
+      throw new Error('program must export run({ tools, args }) or a default function');
+    }
+    return run({ tools, args, mapBounded });
+  }
+  const fn = new AsyncFunction('tools', 'args', 'mapBounded', 'execTool', 'execJson', code);
+  return fn(tools, args, mapBounded, execTool, execJson);
+}
+
 function isDirectCliRun() {
   if (!process.argv[1]) return false;
   try {
@@ -79,23 +174,60 @@ function isDirectCliRun() {
   }
 }
 
+function printUsage() {
+  console.error([
+    'usage:',
+    '  agent-maxicodemode <program.mjs> [jsonArgs] [--manifest <file>] [--plugins <csv>|--no-default-plugins]',
+    '  agent-maxicodemode --code|-e <jsBody> [jsonArgs] [--manifest <file>]',
+    '  agent-maxicodemode -|--stdin [jsonArgs] [--manifest <file>]',
+    '  agent-maxicodemode --list-tools [filter] [--manifest <file>]',
+  ].join('\n'));
+}
+
 async function main() {
-  const [, , programPath, argsJson] = process.argv;
-  if (!programPath) {
-    console.error('usage: agent-maxicodemode <program.mjs> [jsonArgs]');
+  let opts;
+  try {
+    opts = parseCliArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+    printUsage();
     process.exit(2);
   }
 
+  if (!opts.mode) {
+    printUsage();
+    process.exit(2);
+  }
+
+  let registry;
+  try {
+    registry = createRegistry({
+      plugins: opts.plugins,
+      manifestPath: opts.manifestPath || undefined,
+    });
+  } catch (e) {
+    console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(2);
+  }
+
+  if (opts.mode === 'list-tools') {
+    console.log(safeJsonStringify({ tools: registry.describe(opts.listFilter) }, 2));
+    return;
+  }
+
   let args = {};
-  if (argsJson !== undefined) {
+  if (opts.argsJson !== undefined) {
     try {
-      const parsed = JSON.parse(argsJson);
+      const parsed = JSON.parse(opts.argsJson);
       args = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
     } catch {
       console.error('[codemode] invalid jsonArgs');
       process.exit(2);
     }
   }
+
+  const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
+  const spillStem = opts.mode === 'file' ? basename(opts.programPath, '.mjs') : programLabel;
 
   const logs = [];
   const originalLog = console.log;
@@ -107,13 +239,23 @@ async function main() {
   let errorPayload;
 
   try {
-    const url = `${pathToFileURL(resolve(programPath)).href}?t=${Date.now()}`;
-    const mod = await import(url);
-    const run = mod.run ?? mod.default;
-    if (typeof run !== 'function') {
-      throw new Error('program must export run({ tools, args }) or a default function');
+    if (opts.mode === 'file') {
+      const url = `${pathToFileURL(resolve(opts.programPath)).href}?t=${Date.now()}`;
+      const mod = await import(url);
+      const run = mod.run ?? mod.default;
+      if (typeof run !== 'function') {
+        throw new Error('program must export run({ tools, args }) or a default function');
+      }
+      result = await run({ tools: registry, args, mapBounded });
+    } else if (opts.mode === 'code') {
+      result = await executeSourceCode(opts.code, { tools: registry, args });
+    } else {
+      const source = await readStdin();
+      if (source.trim().length === 0) {
+        throw new Error('stdin program is empty');
+      }
+      result = await executeSourceCode(source, { tools: registry, args });
     }
-    result = await run({ tools, args });
   } catch (e) {
     failed = true;
     errorPayload = normalizeError(e);
@@ -123,7 +265,7 @@ async function main() {
 
   const envelope = {
     ok: !failed,
-    program: basename(programPath),
+    program: programLabel,
     startedAt,
     finishedAt: new Date().toISOString(),
     logs,
@@ -138,7 +280,7 @@ async function main() {
     text = safeJsonStringify(
       {
         ok: false,
-        program: basename(programPath),
+        program: programLabel,
         startedAt,
         finishedAt: new Date().toISOString(),
         logs,
@@ -157,7 +299,7 @@ async function main() {
     mkdirSync(outDir, { recursive: true, mode: 0o700 });
     const stamp = startedAt.replace(/[:.]/g, '-');
     const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
-    const candidatePath = resolve(outDir, `${basename(programPath, '.mjs')}-${stamp}-${suffix}.json`);
+    const candidatePath = resolve(outDir, `${spillStem}-${stamp}-${suffix}.json`);
     writeFileSync(candidatePath, text, { mode: 0o600, flag: 'wx' });
     outPath = candidatePath;
   } catch (e) {

@@ -1,7 +1,7 @@
 {
   "name": "agent-maxicodemode",
-  "version": "0.1.0",
-  "description": "Zero-dependency local code-mode runner for AI coding agents: batch read-only CLI queries into one tool call with bounded output and disk spill.",
+  "version": "0.2.0",
+  "description": "Zero-dependency local code-mode runner for AI coding agents: inline/stdin/file execution, declarative CLI manifests, progressive tool discovery, bounded output, and disk spill.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -19,7 +19,10 @@
   },
   "exports": {
     ".": "./src/tools.mjs",
-    "./run": "./src/run.mjs"
+    "./run": "./src/run.mjs",
+    "./manifest": "./src/manifest.mjs",
+    "./plugins/gh": "./src/plugins/gh.mjs",
+    "./plugins/engram": "./src/plugins/engram.mjs"
   },
   "scripts": {
     "test": "node --test"
