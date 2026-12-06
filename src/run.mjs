@@ -6,7 +6,7 @@
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { basename, relative, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
@@ -192,7 +192,16 @@ export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR 
     read(nameOrPath) {
       let target;
       if (!nameOrPath) {
-        const files = readdirSync(baseDir)
+        let entries;
+        try {
+          entries = readdirSync(baseDir);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            throw new Error('no spill files found in output directory');
+          }
+          throw err;
+        }
+        const files = entries
           .filter((f) => f.endsWith('.json'))
           .map((f) => ({ path: resolve(baseDir, f), mtime: statSync(resolve(baseDir, f)).mtimeMs }))
           .sort((a, b) => b.mtime - a.mtime);
@@ -201,7 +210,7 @@ export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR 
       } else {
         target = resolve(baseDir, String(nameOrPath));
         const rel = relative(baseDir, target);
-        if (rel.startsWith('..') || rel.includes('..\\') || rel.includes('../')) {
+        if (rel === '' || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) {
           throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
         }
       }

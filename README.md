@@ -79,4 +79,4 @@ Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory (Claude Code, C
 
 ## License
 
-MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [VozFlow](https://vozflow.com), fast voice dictation.
+MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.

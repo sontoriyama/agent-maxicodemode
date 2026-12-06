@@ -491,6 +491,23 @@ test('spill.read() filters previous spilled JSON in -e and blocks path traversal
     ).catch((e) => e);
     assert.equal(escaped.code, 1);
     assert.match(JSON.parse(escaped.stdout).error.message, /must stay inside/);
+
+    const selfDir = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read(".");'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+    ).catch((e) => e);
+    assert.equal(selfDir.code, 1);
+    assert.match(JSON.parse(selfDir.stdout).error.message, /must stay inside/);
+
+    const missingOut = join(dir, 'does-not-exist');
+    const missing = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read();'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: missingOut } },
+    ).catch((e) => e);
+    assert.equal(missing.code, 1);
+    assert.match(JSON.parse(missing.stdout).error.message, /no spill files found/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
