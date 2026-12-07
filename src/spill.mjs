@@ -102,10 +102,19 @@ export function assertOwnedPrivateDir(dirPath) {
 }
 
 function ensureOwnedPrivateDir(dirPath) {
+  let exists = false;
   try {
-    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    lstatSync(dirPath);
+    exists = true;
   } catch (err) {
-    if (err?.code !== 'EEXIST') throw err;
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    try {
+      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+    }
   }
   assertOwnedPrivateDir(dirPath);
 }
