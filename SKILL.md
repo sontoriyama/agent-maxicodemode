@@ -21,7 +21,7 @@ From a clone, replace `mcp-code-mode` with `node src/run.mjs`. Node `>= 20`, zer
 - **Use `mcp-code-mode`** for:
   - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
   - >= 4 homogeneous CLI read queries (`--manifest` or built-in `gh`/`engram` plugins).
-  - Filtering a previous large spill from `.agent/out/` via `spill.read()` without re-running tools.
+  - Filtering a previous large spill (or `--always-spill` run) via `spill.read()` without re-running tools.
 - **Do NOT use it** for:
   - Single 1-step queries (direct tool call has lower overhead).
   - Local file reads, searches, or edits when your harness already provides fast native parallel file tools.
@@ -41,7 +41,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 # 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0)
 mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
 
-# 4. Follow-up filter on the latest spilled output in .agent/out/
+# 4. Follow-up filter on the latest spilled output without re-running tools
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
@@ -53,8 +53,8 @@ Instead of the CLI, register the runner as one stdio MCP server; it exposes `run
 {
   "mcpServers": {
     "codemode": {
-      "command": "npx",
-      "args": ["-y", "@sontoriyama/mcp-code-mode", "--serve-mcp"]
+      "command": "mcp-code-mode",
+      "args": ["--serve-mcp", "--mcp-config", "/absolute/path/to/upstreams.json"]
     }
   }
 }
@@ -68,4 +68,4 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.
-5. Ensure `.agent/out/` is in `.gitignore`.
+5. By default spills are stored outside your repo in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` only when truncated (or with `--always-spill`).

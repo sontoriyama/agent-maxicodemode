@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-07
+
+### Added
+
+- **Tool-bloat benchmark (`bench/benchmark.mjs`, `npm run bench`):** Added a wire-level JSON-RPC `tools/list` scenario measuring a 120-tool upstream MCP catalog (`120 tools · ~6,816 schema tok`) collapsed by `--serve-mcp` into `3 tools · ~1,887 schema tok` (`-72%` tool-schema tokens on every turn), plus `--markdown` output mode for reproducible README tables.
+- **Self-contained `--serve-mcp` demo (`examples/serve-mcp-demo.mjs`, `npm run demo`):** Runs in < 1 s with zero external dependencies, demonstrating 80-tool catalog collapse into `run_code` + `read_spill` + `list_tools`, parallel 10x ~4 KB batching with `mapBounded` (`-98.5%` payload tokens), and lossless disk spill + `read_spill` pagination.
+- **1-Minute Host Recipes (`docs/recipes.md` & `examples/upstreams.example.json`):** Copy-paste configurations for Cursor, Claude Desktop, Claude Code, Windsurf, and Codex CLI, with cross-platform Windows/POSIX notes and `--allow-tools` hardening tips.
+
+### Changed
+
+- **README Hero & Onboarding:** Promoted reproducible measured benchmark numbers (tool-schema bloat + payload/turn savings + honest 1-step baseline) and 1-minute MCP host setup to the top of `README.md`, refocused public narrative on the universal zero-dep MCP Code Mode bridge use case, and updated the example envelope version to `0.7.0`.
+- **Skill docs synced with v0.6.0 spill behavior:** Removed stale `.agent/out/` references in `SKILL.md` and `skills/commandcode/SKILL.md` and updated the MCP server snippet to prefer global `mcp-code-mode`.
+
 ## [0.6.0] - 2026-12-07
 
 ### Breaking Changes

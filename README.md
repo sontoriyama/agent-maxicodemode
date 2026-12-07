@@ -3,24 +3,30 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~46 kB packed](https://img.shields.io/badge/packed-~46_kB-informational)
+![Size: ~53 kB packed](https://img.shields.io/badge/packed-~53_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
-Pure Node.js (`>= 20`) ESM, `~48 kB` packed (`~158 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+**Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
+Collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`), or batch N MCP/CLI calls into 1 shell turn with bounded stdout and lossless disk spill. Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, no daemon, no cloud sandbox.
 
-> **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode**, MCP hosts that want to collapse multiple upstream MCP servers into 2–3 tools via `--serve-mcp`, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
+> **Who this is for:** MCP hosts suffering from tool bloat (Cursor, Claude Desktop, Claude Code, Windsurf, Codex), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode (e.g. PiG), use its built-in tool instead.
 
-### Before vs. After (fetch 10 GitHub issues, return only open ones)
+## Measured Savings (`npm run bench`)
 
-| | Direct MCP tool calls | `mcp-code-mode` |
-| :--- | :--- | :--- |
-| **LLM turns** | 10 sequential turns + approval prompts | **1 turn** |
-| **Context window** | 10 raw JSON payloads dumped into context | **Filtered JSON only** (oversized payloads spill to disk, `0600`) |
-| **Execution** | Serial round-trips | **Bounded concurrency** (`mapBounded`) |
+Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-07`; includes the honest 1-step case where direct calling wins):
+
+| Scenario | Direct MCP | `mcp-code-mode` | Winner |
+| :--- | :---: | :---: | :--- |
+| **1. 120-tool MCP catalog (prompt bloat)** | 120 tools · ~6,816 schema tok | **3 tools · ~1,887 schema tok** | **`mcp-code-mode`** (**-72%** tool-schema tok every turn) |
+| **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 100 ms · ~10,321 tok | **1 turn · 241 ms · ~102 tok** | **`mcp-code-mode`** (**-99.0%** payload tok, **10x** fewer turns) |
+| **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 381 ms · ~20 tok | **1 turn · 274 ms · ~49 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
+| **4. 10x small MCP fetch + aggregate** | 10 turns · 103 ms · ~56 tok | **1 turn · 227 ms · ~54 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
+| **5. Single 1-step MCP call** | **1 turn · 95 ms · ~6 tok** | 1 turn · 212 ms · ~54 tok | **Direct call** (lower overhead) |
+
+*Wall-clock times measure local Node + IPC only (including upstream server spawn; CLI cold start without an upstream is ~140 ms). Token counts are estimated as `chars / 4` (scenario 1 measures wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). Because `run_code` embeds up to ~6 KB of catalog preview (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools**; on smaller single servers, the win comes from batching multi-step calls and filtering payloads. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
 
 ```bash
-# 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
+# 1 turn, zero temp files — lazy-spawns only the touched MCP server from .mcp.json
 mcp-code-mode --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
@@ -29,36 +35,61 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
 ```
 
-### Explicit Limitations & Security Model
-
-- **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation prevents accidental flag injection and context blowups, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
-- **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
-- **Requires agent instructions:** An agent will not invoke this CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
-
----
-
 ## Install
 
 Requires Node.js >= 20. Zero npm dependencies.
 
 ```bash
-# Install globally (recommended — avoids cold-start latency in MCP hosts)
+# Install globally (recommended — ~140 ms cold start inside MCP hosts)
 npm install -g @sontoriyama/mcp-code-mode
 
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
 
-# Or clone and run directly from source
+# Or clone and run the self-contained 80-tool collapse demo (< 1s)
 git clone https://github.com/sontoriyama/mcp-code-mode.git
 cd mcp-code-mode
-npm test
+npm run demo
 ```
 
-The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected
-by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that
-single install with `--min-release-age=0`.
+The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that single install with `--min-release-age=0`.
 
-## Quick Start
+## 1-Minute Setup for MCP Hosts (`--serve-mcp`)
+
+Move your upstream stdio MCP servers into one file (see [`examples/upstreams.example.json`](./examples/upstreams.example.json)), then register `mcp-code-mode --serve-mcp` once in your host:
+
+**Cursor (`.cursor/mcp.json`) / Claude Desktop (`claude_desktop_config.json`):**
+
+```json
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "mcp-code-mode",
+      "args": ["--serve-mcp", "--mcp-config", "/absolute/path/to/upstreams.json"]
+    }
+  }
+}
+```
+
+**Claude Code:**
+
+```bash
+claude mcp add codemode -- mcp-code-mode --serve-mcp --mcp-config /absolute/path/to/upstreams.json
+```
+
+See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, zero-install `npx` variants, Windows path tips, and `--allow-tools` hardening.
+
+> **Do not declare the same upstream twice** (once at the host level and once inside `upstreams.json`): you will duplicate its tools, prompt tokens, and spawned processes.
+
+### Explicit Limitations & Security Model
+
+- **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
+- **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
+- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+
+---
+
+## CLI Quick Start
 
 *Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
 
@@ -80,17 +111,17 @@ mcp-code-mode -e '
 mcp-code-mode --mcp-config .mcp.json --list-tools
 ```
 
-> **Note on spill directory:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. By default (`CODEMODE_OUT_DIR` unset), spills are stored in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
+> **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
 **Output envelope:** every run writes a JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` (or `--always-spill` is passed), the full JSON is spilled to disk (`0600`) and named on `stderr`; truncated envelopes also include `spill.path` so the next turn can filter the full file without parsing `stderr`.
 
 ```json
 {
   "ok": true,
-  "version": "0.5.0",
+  "version": "0.7.0",
   "program": "inline",
-  "startedAt": "2026-12-07T00:50:07.409Z",
-  "finishedAt": "2026-12-07T00:50:07.410Z",
+  "startedAt": "2026-12-07T21:00:00.000Z",
+  "finishedAt": "2026-12-07T21:00:00.002Z",
   "logs": [],
   "result": [
     { "id": 2, "tag": "b" },
@@ -100,20 +131,23 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```
 
 <details>
-<summary>From a source clone (bundled mock MCP fixture &amp; CLI manifest)</summary>
+<summary>From a source clone (self-contained demo, bundled mock MCP fixture &amp; CLI manifest)</summary>
 
 ```bash
-# 1. Discover tools from the bundled mock MCP server
+# 1. Run the 80-tool --serve-mcp collapse + batch + read_spill demo
+npm run demo
+
+# 2. Discover tools from the bundled mock MCP server
 node src/run.mjs --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
 
-# 2. Batch 4 MCP calls in 1 turn
+# 3. Batch 4 MCP calls in 1 turn
 node src/run.mjs --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
   return await mapBounded([1, 2, 3, 4], 4, (id, _i, signal) =>
     tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })
   );
 '
 
-# 3. Declarative CLI manifest discovery
+# 4. Declarative CLI manifest discovery
 node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 ```
 
@@ -125,83 +159,39 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 
 | Environment | Recommended? | Why |
 | :--- | :---: | :--- |
-| **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
-| **MCP hosts with tool bloat** (e.g. Claude Desktop, Cursor, Windsurf, custom MCP clients) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to save prompt context. |
+| **MCP hosts with tool bloat** (Cursor, Claude Desktop, Claude Code, Windsurf, Codex) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to cut prompt context on every turn. |
+| **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
+| **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
+| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI queries. |
 | **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
-| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI (`gh`, `engram`) queries. |
-| **Non-agentic automation** (CI, cron, local scripts) | **Yes** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 
 ---
 
 ## Why this exists
 
-Direct tool-by-tool calling breaks down on multi-step read workflows in two ways:
+Direct tool-by-tool calling breaks down on multi-step MCP workflows in three ways:
 
-1. **The N+1 round-trip tax:** Chaining 6–20 MCP or CLI calls burns turns, latency, and repeated approval prompts.
-2. **Context rot from large intermediate payloads:** Dumping 10 raw 2–10 KB JSON objects into the context window inflates token costs and degrades reasoning. (On tiny payloads, batching saves turns and approvals rather than tokens—see the benchmark below.)
+1. **Tool-schema bloat on every turn:** Connecting 3–5 MCP servers easily injects 60–120 tool schemas (~3,500–8,000+ tokens) into every single prompt, even when the agent only needs 2 tools.
+2. **The N+1 round-trip tax:** Chaining 6–20 MCP or CLI calls burns turns, latency, and repeated approval prompts.
+3. **Context rot from large intermediate payloads:** Dumping 10 raw 4 KB JSON objects into the context window inflates token costs and degrades reasoning.
 
 **What the runner provides:**
 
+- **Dual-era stdio MCP server (`--serve-mcp`):** Exposes `run_code` and `read_spill` (plus `list_tools` only when the upstream catalog exceeds the ~6 KB embedded budget). Supports modern stateless `2026-07-28` (`_meta` + `server/discover`) and legacy `initialize` (`2025-11-25`) clients over NDJSON JSON-RPC 2.0.
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
-- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to `CODEMODE_OUT_DIR` (default: per-CWD isolated temp dir). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
-- **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
+- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter or page the spilled file without re-running tools.
+- **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the optional built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
 
-## Honest Benchmark (`node bench/benchmark.mjs`)
+## MCP Server Mode (`--serve-mcp`) Details
 
-Reproducible local benchmark against the pure-Node mock MCP server (`Node v24.22.1`, `win32/x64`, `2026-12-06`). It includes a tiny-payload case (token parity), a synthetic ~4 KB payload case (where the context win actually comes from), and a 1-step case where direct calling wins. Timings vary ±10–20% per run; run it yourself:
-
-| Scenario | Direct tool calls | `mcp-code-mode` | Winner |
-| :--- | :---: | :---: | :--- |
-| 1. 10x small MCP fetch + aggregate | 10 turns \| ~55 ms \| ~56 stdout tok | **1 turn** \| ~117 ms \| ~54 stdout tok | **`mcp-code-mode`** (10x fewer turns; tiny payloads) |
-| 2. 10x ~4 KB synthetic MCP payloads + filter | 10 turns \| ~48 ms \| ~10,321 stdout tok | **1 turn** \| ~113 ms \| **~102 stdout tok** | **`mcp-code-mode`** (~101x fewer payload tok; scenario-specific) |
-| 3. 6x concurrent slow MCP ops (40 ms) | 6 turns \| ~325 ms \| ~20 stdout tok | **1 turn** \| **~177 ms** \| ~49 stdout tok | **`mcp-code-mode`** (parallel + 6x fewer turns) |
-| 4. Single 1-step MCP call | **1 turn \| ~50 ms \| ~6 stdout tok** | 1 turn \| ~109 ms \| ~54 stdout tok | **Direct call** (lower overhead) |
-
-*Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures returned payload bytes (`chars / 4`, including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn also adds 2–10 s and prompt/history overhead.*
-
-## MCP Server Mode (`--serve-mcp`)
-
-`--serve-mcp` turns the runner into a local stdio MCP server that exposes **two or three** tools instead of one per upstream:
-
-- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson` and `spill.read()`, plus `listTools()` and `callTool()` injected into the program scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
+- **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `spill.read()`, `listTools()`, and `callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
 - **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }`. Last resort: prefer returning summaries from `run_code`.
 - **`list_tools`** — only exposed when the upstream catalog does not fit in the ~6 KB embedded budget.
 
-Wire format: JSON-RPC 2.0 over NDJSON. The server is **dual-era**: modern `2026-07-28` requests carry `_meta` (`io.modelcontextprotocol/protocolVersion`, `.../clientCapabilities`, optional `.../clientInfo`) and are served statelessly; legacy clients use `initialize`, and the handshake echoes the requested version (or `2025-11-25`). `server/discover` returns supported versions, capabilities, server info and short instructions. Unsupported versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
+Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
 
-```json
-{
-  "mcpServers": {
-    "codemode": {
-      "command": "mcp-code-mode",
-      "args": ["--serve-mcp"]
-    }
-  }
-}
-```
-
-To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mcp` or a config file):
-
-```json
-{
-  "mcpServers": {
-    "codemode": {
-      "command": "mcp-code-mode",
-      "args": [
-        "--serve-mcp",
-        "--mcp-config", "/path/to/upstreams.json"
-      ]
-    }
-  }
-}
-```
-
-*Prefer a global `mcp-code-mode` install in MCP host configs; `npx -y @sontoriyama/mcp-code-mode --serve-mcp` also works on demand but adds cold-start latency and can be blocked by npm `min-release-age` policies.*
-
-**Do not declare the same upstream twice** (once at the host level and once inside the wrapper): you duplicate the tools, the context cost and the spawned processes. Built-in `gh`/`engram` plugins are opt-in across all modes; enable them explicitly with `--plugins` or `CODEMODE_PLUGINS`.
-
-**`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.gh.*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process`. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
+**`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.github.get_*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process`. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
 
 > **Threat model:** this is not a sandbox. `--serve-mcp` *is* the opt-in. Anything the host can invoke runs with your user privileges, and untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`. Stdout/console/`process.exit` interception covers JavaScript writes only — not `fs.writeSync(1)` nor child processes with inherited stdio.
 
@@ -216,7 +206,7 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS`.
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
-- `--serve-mcp`: run as a dual-era stdio MCP server (see [MCP Server Mode](#mcp-server-mode---serve-mcp)); never reads a program from stdin.
+- `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
@@ -227,7 +217,7 @@ Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. E
 ## FAQ
 
 **Why not just run `node -e`?**  
-For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio MCP servers configured in `.mcp.json`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, or cap stdout while spilling the full JSON for a follow-up `spill.read()` pass.
+For plain CLI commands, `node -e` is fine. What `node -e` cannot do out of the box is talk JSON-RPC 2.0 to stdio MCP servers configured in `.mcp.json`, collapse 100+ upstream tools into `run_code` + `read_spill`, lazy-spawn and tear down process trees cleanly (including Windows `.cmd` shims), wire `AbortSignal` to `notifications/cancelled`, or cap stdout while spilling the full JSON for a follow-up `spill.read()` pass.
 
 **Why not write a normal checked-in script?**  
 If you run the same workflow every week, a checked-in script is better. `mcp-code-mode` is for ad-hoc, one-shot batching during an agent session where you do not want to create throwaway `.mjs` files or re-implement MCP client boilerplate on every task.
@@ -238,10 +228,9 @@ Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory or copy its rul
 
 ## Credits
 
-- **Engram** — persistent memory system for AI coding agents ([Gentleman-Programming/engram](https://github.com/Gentleman-Programming/engram)). It is also a reference integration for this tool: many homogeneous read-only CLI queries collapse into one turn. The optional `engram` plugin wraps its read-only CLI; this credit is a thank-you to the Gentleman Programming ecosystem, not a dependency or an official endorsement.
-- **gentle-ai** — agent configuration harness and ODD workflow ([Gentleman-Programming/gentle-ai](https://github.com/Gentleman-Programming/gentle-ai)), which shaped the local agent workflow this tool was extracted from. Thanks to Alan Buscaglia and the Gentleman Programming community.
 - **Code Mode lineage** — inspired by Cloudflare's Code Mode, Anthropic's Code Execution with MCP, the `run_code` design in dsh (deepseek-harness), and qwen-code's `exec`/CodeModeOnly. This is an independent implementation: it reuses their ideas, not their code.
+- **Engram & gentle-ai** — optional `engram` CLI plugin ([Gentleman-Programming/engram](https://github.com/Gentleman-Programming/engram)) and workflow inspiration from [gentle-ai](https://github.com/Gentleman-Programming/gentle-ai). Thanks to Alan Buscaglia and the Gentleman Programming community.
 
 ## License
 
-MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — also building [Vozflow](https://vozflow.dev), fast voice dictation.
+MIT © 2026 [sontoriyama](https://github.com/sontoriyama) — built while optimizing agent context for [VozFlow](https://vozflow.dev).

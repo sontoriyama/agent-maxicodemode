@@ -1,7 +1,7 @@
 {
   "name": "@sontoriyama/mcp-code-mode",
-  "version": "0.6.0",
-  "description": "Zero-dependency local Code Mode runner for MCP servers and CLIs: inline/stdin/file execution, lazy stdio MCP bridge, progressive tool discovery, bounded output, and disk spill.",
+  "version": "0.7.0",
+  "description": "Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens: batch N stdio MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -42,6 +42,8 @@
   },
   "scripts": {
     "test": "node --test test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs",
+    "bench": "node bench/benchmark.mjs",
+    "demo": "node examples/serve-mcp-demo.mjs",
     "prepublishOnly": "npm test"
   },
   "publishConfig": {
