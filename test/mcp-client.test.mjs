@@ -205,7 +205,7 @@ rl.on('line', (line) => {
   );
 
   const bridge = createMcpBridge({
-    flaky: { command: process.execPath, args: [script, marker], timeout: 150 },
+    flaky: { command: process.execPath, args: [script, marker], timeout: 800 },
   });
   try {
     await assert.rejects(() => bridge.namespace.flaky.ping_tool({}), ToolCallError);

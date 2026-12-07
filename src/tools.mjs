@@ -44,14 +44,16 @@ function deepFreeze(obj) {
   return Object.freeze(obj);
 }
 
-export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manifest, mcpBridge } = {}) {
+export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge } = {}) {
   const registry = Object.create(null);
   const flat = new Map();
   const catalog = [];
 
+  const seen = new Set();
   for (const name of plugins) {
     const key = String(name).trim();
-    if (!key || key === 'none') continue;
+    if (!key || key === 'none' || seen.has(key)) continue;
+    seen.add(key);
     const plugin = BUILTIN_PLUGINS[key];
     if (!plugin) {
       throw new Error(`unknown plugin: ${key} (available: ${Object.keys(BUILTIN_PLUGINS).join(', ')})`);
@@ -113,7 +115,7 @@ export function createRegistry({ plugins = ['gh', 'engram'], manifestPath, manif
   return deepFreeze(registry);
 }
 
-export const tools = createRegistry();
+export const tools = createRegistry({ plugins: ['gh', 'engram'] });
 
 export {
   assertFields,

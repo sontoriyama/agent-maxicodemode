@@ -35,7 +35,18 @@ export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_STDIN_BYTES;
 }
 
+export function parsePluginList(raw) {
+  if (raw === undefined || raw === null) return [];
+  return [...new Set(
+    String(raw)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )];
+}
+
 export function parseCliArgs(argv, env = process.env) {
+  const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const opts = {
     mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp'
     programPath: null,
@@ -44,10 +55,7 @@ export function parseCliArgs(argv, env = process.env) {
     manifestPath: env.CODEMODE_MANIFEST || null,
     mcpConfigPath: env.CODEMODE_MCP_CONFIG || null,
     mcpSpecs: [],
-    plugins: env.CODEMODE_PLUGINS
-      ? env.CODEMODE_PLUGINS.split(',').map((s) => s.trim()).filter(Boolean)
-      : ['gh', 'engram'],
-    pluginsExplicit: Boolean(env.CODEMODE_PLUGINS),
+    plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
     listFilter: null,
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
@@ -81,15 +89,15 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--mcp=')) {
       opts.mcpSpecs.push(arg.slice('--mcp='.length));
     } else if (arg === '--plugins') {
-      if (i + 1 >= argv.length) throw new Error('--plugins requires a comma-separated list');
-      opts.plugins = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-      opts.pluginsExplicit = true;
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error('--plugins requires a comma-separated list');
+      }
+      opts.plugins = parsePluginList(argv[++i]);
     } else if (arg.startsWith('--plugins=')) {
-      opts.plugins = arg.slice('--plugins='.length).split(',').map((s) => s.trim()).filter(Boolean);
-      opts.pluginsExplicit = true;
+      opts.plugins = parsePluginList(arg.slice('--plugins='.length));
     } else if (arg === '--no-default-plugins') {
+      // Deprecated no-op alias (default since 0.5.0); still overrides CODEMODE_PLUGINS.
       opts.plugins = [];
-      opts.pluginsExplicit = true;
     } else if (arg === '--serve-mcp') {
       opts.mode = 'serve-mcp';
     } else if (arg === '--allow-tools') {
@@ -129,7 +137,6 @@ export function parseCliArgs(argv, env = process.env) {
     if (positional.length > 0) {
       throw new Error('--serve-mcp does not take a program argument');
     }
-    if (!opts.pluginsExplicit) opts.plugins = [];
     return opts;
   }
 
@@ -186,13 +193,15 @@ function isDirectCliRun() {
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>|--no-default-plugins]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--allow-tools <csv>] [--timeout-ms <n>]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>]',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
+    '',
+    'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
   ].join('\n');
 }
 

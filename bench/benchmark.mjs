@@ -48,7 +48,7 @@ async function main() {
     await bridge1.closeAll();
 
     const cm1 = await runRunner([
-      '--no-default-plugins', '--mcp-config', mcpConfigPath,
+      '--mcp-config', mcpConfigPath,
       '-e', 'const rows = await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })); return { total: rows.length, bCount: rows.filter((r) => r.tag === "b").length };',
       JSON.stringify({ ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }),
     ], outDir);
@@ -69,7 +69,7 @@ async function main() {
     await bridgeLarge.closeAll();
 
     const cmLarge = await runRunner([
-      '--no-default-plugins', '--mcp-config', mcpConfigPath,
+      '--mcp-config', mcpConfigPath,
       '-e', 'const rows = await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a", padBytes: 4096 }, { signal })); return rows.filter((r) => r.tag === "b").map(({ echoed, tag }) => ({ id: echoed, tag }));',
       JSON.stringify({ ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] }),
     ], outDir);
@@ -86,7 +86,7 @@ async function main() {
     await bridge2.closeAll();
 
     const cm2 = await runRunner([
-      '--no-default-plugins', '--mcp-config', mcpConfigPath,
+      '--mcp-config', mcpConfigPath,
       '-e', 'const rows = await mapBounded(args.n, 6, (ms, _i, signal) => tools.mcp.mock.slow_op({ ms }, { signal })); return { done: rows.length };',
       JSON.stringify({ n: [40, 40, 40, 40, 40, 40] }),
     ], outDir);
@@ -100,7 +100,7 @@ async function main() {
     await bridge3.closeAll();
 
     const cm3 = await runRunner([
-      '--no-default-plugins', '--mcp-config', mcpConfigPath,
+      '--mcp-config', mcpConfigPath,
       '-e', 'return await tools.mcp.mock.echo_item({ id: 1, tag: "a" });',
     ], outDir);
 

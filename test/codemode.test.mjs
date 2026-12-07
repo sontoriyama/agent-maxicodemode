@@ -339,25 +339,28 @@ test('declarative CLI manifest validates params, blocks flag injection & prototy
   );
 
   try {
-    // Progressive discovery via --list-tools with --no-default-plugins
+    const cleanEnv = { ...process.env, CODEMODE_OUT_DIR: outDir };
+    delete cleanEnv.CODEMODE_PLUGINS;
+
+    // Progressive discovery via --list-tools (built-in plugins are opt-in since 0.5.0)
     const listed = await execFileAsync(
       process.execPath,
-      [RUNNER, '--no-default-plugins', '--manifest', manifestPath, '--list-tools', 'demo'],
+      [RUNNER, '--manifest', manifestPath, '--list-tools', 'demo'],
+      { env: cleanEnv },
     );
     const catalog = JSON.parse(listed.stdout).tools;
     assert.equal(catalog.length, 1);
     assert.equal(catalog[0].name, 'demo.echoJson');
 
-    // Execute custom manifest tool inline with no built-in plugins loaded
+    // Execute custom manifest tool inline with no built-in plugins loaded by default
     const ran = await execFileAsync(
       process.execPath,
       [
         RUNNER,
-        '--no-default-plugins',
         '--manifest', manifestPath,
         '-e', 'return { hasGh: Boolean(tools.gh), out: await tools.demo.echoJson({ tag: "alpha" }) };',
       ],
-      { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
+      { env: cleanEnv },
     );
     const parsed = JSON.parse(ran.stdout);
     assert.equal(parsed.ok, true);
@@ -375,12 +378,69 @@ test('declarative CLI manifest validates params, blocks flag injection & prototy
   }
 });
 
-test('parseCliArgs handles plugin selection and manifest flags cleanly', () => {
+test('parseCliArgs handles opt-in plugin defaults, env precedence, deduplication, and compat flags cleanly', () => {
+  // Default is [] across all modes when neither CLI flags nor CODEMODE_PLUGINS are set
+  assert.deepEqual(parseCliArgs(['-e', 'return 1'], {}).plugins, []);
+  assert.deepEqual(parseCliArgs(['-'], {}).plugins, []);
+  assert.deepEqual(parseCliArgs(['prog.mjs'], {}).plugins, []);
+  assert.deepEqual(parseCliArgs(['--list-tools'], {}).plugins, []);
+  assert.deepEqual(parseCliArgs(['--serve-mcp'], {}).plugins, []);
+
+  // Explicit --plugins + manifest + argsJson
   const parsed = parseCliArgs(['--plugins', 'gh', '--manifest', 'tools.json', '-e', 'return 1', '{"a":1}'], {});
   assert.equal(parsed.mode, 'code');
   assert.deepEqual(parsed.plugins, ['gh']);
   assert.equal(parsed.manifestPath, 'tools.json');
   assert.equal(parsed.argsJson, '{"a":1}');
+
+  // CODEMODE_PLUGINS normalization: whitespace, empty, commas, duplicates
+  assert.deepEqual(parseCliArgs(['--list-tools'], { CODEMODE_PLUGINS: 'gh,engram' }).plugins, ['gh', 'engram']);
+  assert.deepEqual(parseCliArgs(['--list-tools'], { CODEMODE_PLUGINS: '' }).plugins, []);
+  assert.deepEqual(parseCliArgs(['--list-tools'], { CODEMODE_PLUGINS: '   ' }).plugins, []);
+  assert.deepEqual(parseCliArgs(['--list-tools'], { CODEMODE_PLUGINS: ',,' }).plugins, []);
+  assert.deepEqual(parseCliArgs(['--list-tools'], { CODEMODE_PLUGINS: ' gh , engram , gh ' }).plugins, ['gh', 'engram']);
+
+  // CLI flag overrides CODEMODE_PLUGINS (including explicit empty string and deprecated --no-default-plugins)
+  const envWithPlugins = { CODEMODE_PLUGINS: 'gh,engram' };
+  assert.deepEqual(parseCliArgs(['--plugins', '', '--list-tools'], envWithPlugins).plugins, []);
+  assert.deepEqual(parseCliArgs(['--plugins=', '--list-tools'], envWithPlugins).plugins, []);
+  assert.deepEqual(parseCliArgs(['--plugins', 'engram', '--list-tools'], envWithPlugins).plugins, ['engram']);
+  assert.deepEqual(parseCliArgs(['--no-default-plugins', '--list-tools'], envWithPlugins).plugins, []);
+
+  // Malformed --plugins without a value (end of argv or followed by another flag)
+  assert.throws(() => parseCliArgs(['--plugins'], {}), /--plugins requires/);
+  assert.throws(() => parseCliArgs(['--plugins', '--list-tools'], {}), /--plugins requires/);
+});
+
+test('CLI defaults to zero built-in plugins and honors CODEMODE_PLUGINS / --plugins / --no-default-plugins', async () => {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.CODEMODE_PLUGINS;
+
+  const defaultList = await execFileAsync(process.execPath, [RUNNER, '--list-tools'], { env: cleanEnv });
+  assert.deepEqual(JSON.parse(defaultList.stdout).tools, []);
+
+  const envList = await execFileAsync(process.execPath, [RUNNER, '--list-tools'], {
+    env: { ...cleanEnv, CODEMODE_PLUGINS: ' gh , gh ' },
+  });
+  const envNames = JSON.parse(envList.stdout).tools.map((t) => t.name);
+  assert.ok(envNames.length > 0 && envNames.every((n) => n.startsWith('gh.')));
+  assert.equal(new Set(envNames).size, envNames.length);
+
+  const overrideEmpty = await execFileAsync(process.execPath, [RUNNER, '--plugins=', '--list-tools'], {
+    env: { ...cleanEnv, CODEMODE_PLUGINS: 'gh,engram' },
+  });
+  assert.deepEqual(JSON.parse(overrideEmpty.stdout).tools, []);
+
+  const compatOverride = await execFileAsync(process.execPath, [RUNNER, '--no-default-plugins', '--list-tools'], {
+    env: { ...cleanEnv, CODEMODE_PLUGINS: 'gh,engram' },
+  });
+  assert.deepEqual(JSON.parse(compatOverride.stdout).tools, []);
+  assert.equal(compatOverride.stderr.trim(), '');
+
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--plugins'], { env: cleanEnv }),
+    (err) => err.code === 2,
+  );
 });
 
 test('clampConcurrency bounds invalid, negative, and infinite values to 1..MAX_CONCURRENCY', () => {
@@ -409,7 +469,16 @@ test('mapBounded aborts in-flight execTool child processes on first failure', as
   assert.equal(aborted, true);
 });
 
-test('registry uses null-prototype frozen namespaces and rejects mutations', () => {
+test('registry uses null-prototype frozen namespaces, defaults to empty plugins, and deduplicates', () => {
+  const emptyReg = createRegistry();
+  assert.deepEqual(emptyReg.describe(), []);
+  assert.equal(emptyReg.gh, undefined);
+  assert.equal(emptyReg.engram, undefined);
+
+  const dupReg = createRegistry({ plugins: ['gh', 'gh'] });
+  const dupNames = dupReg.describe().map((t) => t.name);
+  assert.equal(new Set(dupNames).size, dupNames.length);
+
   const reg = createRegistry({ plugins: ['gh'] });
   assert.equal(Object.getPrototypeOf(reg), null);
   assert.equal(Object.isFrozen(reg), true);

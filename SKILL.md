@@ -31,14 +31,17 @@ From a clone, replace `mcp-code-mode` with `node src/run.mjs`. Node `>= 20`, zer
 
 ```bash
 # 1. Progressive discovery (compacted MCP + CLI schemas)
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools [filter]
+mcp-code-mode --mcp-config .mcp.json --list-tools [filter]
 
 # 2. Inline MCP batching (no temp file)
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
+mcp-code-mode --mcp-config .mcp.json -e '
   return await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.server.tool({ id }, { signal }));
 ' '{"ids":[1,2,3,4]}'
 
-# 3. Follow-up filter on the latest spilled output in .agent/out/
+# 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0)
+mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
+
+# 4. Follow-up filter on the latest spilled output in .agent/out/
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 

@@ -5,6 +5,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-07
+
+### Breaking Changes
+
+- **Built-in CLI plugins (`gh`, `engram`) are now opt-in across all modes (default `[]`).**
+  Previously, CLI modes loaded `gh` and `engram` by default unless `--no-default-plugins` was passed,
+  while `--serve-mcp` defaulted to `[]`. Every mode now uses the same deterministic precedence:
+  explicit CLI flag (`--plugins` / `--no-default-plugins`) > `CODEMODE_PLUGINS` > `[]`.
+  - **Migration:** pass `--plugins gh,engram` or export `CODEMODE_PLUGINS=gh,engram` wherever you
+    rely on `tools.gh.*` or `tools.engram.*`.
+  - `--no-default-plugins` is kept in `0.5.0` as a deprecated silent alias for `--plugins=`
+    (still overrides `CODEMODE_PLUGINS`) and will be removed in a future release.
+
+### Changed
+
+- `parsePluginList` now trims, filters empty segments, and deduplicates plugin names in both
+  `--plugins` and `CODEMODE_PLUGINS` (prevents `""`, `",,"`, or Windows `cmd.exe` trailing spaces
+  from failing plugin resolution).
+- Passing `--plugins=` (or `--plugins ""` on POSIX) explicitly overrides an inherited `CODEMODE_PLUGINS` value;
+  passing `--plugins` without a value (at EOF or followed by another `--flag`) now exits with code `2`.
+- `createRegistry()` now also defaults to `plugins = []` and deduplicates repeated plugin names so the catalog never emits duplicate entries (the convenience `tools` export retains `gh` and `engram`).
+- Added `.gitattributes` enforcing `eol=lf` on `*.mjs` so packages built or checked out on Windows
+  never emit CRLF shebangs (`#!/usr/bin/env node\r`) that break Linux/macOS.
+- Hardened `.github/workflows/publish.yml` for npm Trusted Publishing (OIDC + `--provenance`):
+  removed the legacy `registry-url` `.npmrc` token stub and ensured `npm >= 11.5.1` before publishing.
+
 ## [0.4.1] - 2026-12-06
 
 ### Fixed

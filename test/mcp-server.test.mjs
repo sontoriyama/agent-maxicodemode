@@ -300,18 +300,25 @@ test('a run_code timeout aborts in-flight upstream calls', async () => {
     CODEMODE_OUT_DIR: join(dir, 'out'),
   });
   try {
+    // Warm up the upstream child so the 600ms run_code timeout hits slow_op (5000ms), not cold Node spawn.
+    await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 0 });' },
+    }).promise;
+
     const ran = await srv.call('tools/call', {
       _meta: meta(),
       name: 'run_code',
       arguments: {
         code: 'return await mapBounded([1, 2], 2, (_id, _i, signal) => tools.mcp.mock.slow_op({ ms: 5000 }, { signal }));',
-        timeoutMs: 150,
+        timeoutMs: 600,
       },
     }).promise;
     assert.equal(ran.result.isError, true);
     const envelope = JSON.parse(ran.result.content[0].text);
     assert.equal(envelope.ok, false);
-    assert.match(envelope.error.message, /timed out after 150ms/);
+    assert.match(envelope.error.message, /timed out after 600ms/);
 
     const cancelled = await waitFor(
       () => existsSync(cancelLog)

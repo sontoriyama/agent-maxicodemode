@@ -3,11 +3,11 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~44 kB packed](https://img.shields.io/badge/packed-~44_kB-informational)
+![Size: ~46 kB packed](https://img.shields.io/badge/packed-~46_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
-Pure Node.js (`>= 20`) ESM, `~44 kB` packed (`~147 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+Pure Node.js (`>= 20`) ESM, `~46 kB` packed (`~151 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
 
 > **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode**, MCP hosts that want to collapse multiple upstream MCP servers into 2–3 tools via `--serve-mcp`, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
 
@@ -21,7 +21,7 @@ Pure Node.js (`>= 20`) ESM, `~44 kB` packed (`~147 kB` unpacked), zero dependenc
 
 ```bash
 # 1 turn, zero temp files for the program — lazy-spawns only the touched MCP server from .mcp.json
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
+mcp-code-mode --mcp-config .mcp.json -e '
   const issues = await mapBounded(args.ids, 4, (id, _i, signal) =>
     tools.mcp.github.get_issue({ id }, { signal })
   );
@@ -64,7 +64,7 @@ single install with `--min-release-age=0`.
 
 ```bash
 # 1. Batch async work with mapBounded (writes full JSON spill to .agent/out/)
-mcp-code-mode --no-default-plugins -e '
+mcp-code-mode -e '
   return await mapBounded([1, 2, 3, 4], 4, async (id) => ({
     id,
     tag: id % 2 === 0 ? "b" : "a",
@@ -72,20 +72,22 @@ mcp-code-mode --no-default-plugins -e '
 '
 
 # 2. Filter the spilled JSON from step 1 in a follow-up turn without re-running tools
-mcp-code-mode --no-default-plugins -e '
+mcp-code-mode -e '
   return spill.read().result.filter((x) => x.tag === "b");
 '
 
 # 3. Discover tools from your own stdio MCP servers
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools
+mcp-code-mode --mcp-config .mcp.json --list-tools
 ```
+
+> **Note on `.agent/out/`:** Every run writes its unbounded spill file to `CODEMODE_OUT_DIR` (default `.agent/out/` in your current working directory). Add `.agent/out/` to `.gitignore` so spilled payloads do not pollute `git status`.
 
 **Output envelope:** every run writes a JSON envelope to `stdout` (and names the spill file on `stderr`). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS`, the envelope is truncated head+tail and includes `spill.path` so the next turn can filter the full file without parsing `stderr`.
 
 ```json
 {
   "ok": true,
-  "version": "0.4.1",
+  "version": "0.5.0",
   "program": "inline",
   "startedAt": "2026-12-07T00:50:07.409Z",
   "finishedAt": "2026-12-07T00:50:07.410Z",
@@ -102,17 +104,17 @@ mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools
 
 ```bash
 # 1. Discover tools from the bundled mock MCP server
-node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
+node src/run.mjs --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
 
 # 2. Batch 4 MCP calls in 1 turn
-node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
+node src/run.mjs --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
   return await mapBounded([1, 2, 3, 4], 4, (id, _i, signal) =>
     tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })
   );
 '
 
 # 3. Declarative CLI manifest discovery
-node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
+node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 ```
 
 </details>
@@ -143,9 +145,7 @@ Direct tool-by-tool calling breaks down on multi-step read workflows in two ways
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
 - **Bounded stdout + lossless spill + `spill.read()`:** Full valid JSON is always written to `.agent/out/` (`0o600`, `wx`). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
-- **Declarative CLI manifests & optional plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or use the optional `gh` / `engram` plugins (`--plugins` / `--no-default-plugins`).
-
-> **Important:** Keep `.agent/out/` in your project's `.gitignore` so spilled payloads are never committed accidentally.
+- **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
 
 ## Honest Benchmark (`node bench/benchmark.mjs`)
 
@@ -199,7 +199,7 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
 
 *Prefer a global `mcp-code-mode` install in MCP host configs; `npx -y @sontoriyama/mcp-code-mode --serve-mcp` also works on demand but adds cold-start latency and can be blocked by npm `min-release-age` policies.*
 
-**Do not declare the same upstream twice** (once at the host level and once inside the wrapper): you duplicate the tools, the context cost and the spawned processes. In server mode the `gh`/`engram` plugins are disabled by default; enable them explicitly with `--plugins`.
+**Do not declare the same upstream twice** (once at the host level and once inside the wrapper): you duplicate the tools, the context cost and the spawned processes. Built-in `gh`/`engram` plugins are opt-in across all modes; enable them explicitly with `--plugins` or `CODEMODE_PLUGINS`.
 
 **`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.gh.*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process`. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
 
@@ -213,9 +213,9 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
 - `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config.
 - `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
-- `--plugins <csv>` / `CODEMODE_PLUGINS` / `--no-default-plugins`: select or disable built-in plugins (`gh,engram`).
+- `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated silent alias for `--plugins=`.
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
-- `--serve-mcp`: run as a dual-era stdio MCP server (see [MCP Server Mode](#mcp-server-mode---serve-mcp)). Implies `--no-default-plugins` unless `--plugins` is passed explicitly; never reads a program from stdin.
+- `--serve-mcp`: run as a dual-era stdio MCP server (see [MCP Server Mode](#mcp-server-mode---serve-mcp)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.

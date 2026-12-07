@@ -8,7 +8,7 @@ description: Use when a task needs 4+ homogeneous read-only MCP or CLI queries (
 This harness has a shell tool but **no native Code Mode**, so this CLI is the default path for batched
 external reads. It is **not** the tool for local files: reading, searching and editing stay on the native tools.
 
-Installed globally: `mcp-code-mode` (0.4.0, Node >= 20, zero dependencies). On demand:
+Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand:
 `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.
 If a new release is blocked by the npm `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one
 install with `--min-release-age=0`.
@@ -23,10 +23,10 @@ call the tool directly: the program does not pay for itself.
 
 ```bash
 # 1. Progressive discovery (compacted MCP + CLI schemas)
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools [filter]
+mcp-code-mode --mcp-config .mcp.json --list-tools [filter]
 
 # 2. Inline batch (no temp file)
-mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
+mcp-code-mode --mcp-config .mcp.json -e '
   return await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.server.tool({ id }, { signal }));
 ' '{"ids":[1,2,3,4]}'
 
