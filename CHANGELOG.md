@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-07
+
+### Fixed
+
+- **Missing `resolve` import in `src/run.mjs`:** Imported `resolve` from `node:path` so the `catch` fallback in `isDirectCliRun()` no longer throws a `ReferenceError` when `realpathSync()` fails, and added a unit regression test covering that path.
+- **Spawn failure cleanup guard:** Added `!child.pid` checks in `bench/benchmark.mjs` (`stopChild`) and `examples/serve-mcp-demo.mjs` (`close`) so failed spawns (`ENOENT`/`EACCES`) cannot leave `child.once('close')` pending.
+
+### Security & Governance
+
+- Added [`SECURITY.md`](./SECURITY.md) with Private Vulnerability Reporting instructions, response timeline, and an explicit threat model summary (non-sandbox execution, prompt injection surface, and `--allow-tools` scope).
+
+### Changed
+
+- **CI coverage:** Added `npm run demo` to the cross-platform GitHub Actions test matrix (`ubuntu`, `macos`, `windows` × Node `20`, `22`, `24`).
+- **Docs hygiene:** Updated `AGENTS.md` invariant 5 to reflect the `<tmpdir>` spill directory introduced in `0.6.0`, clarified `--always-spill` introduction in the `0.6.0` changelog note, trimmed internal harness references from the `README.md` hero, and documented the direct `node` fallback in `docs/recipes.md` for Windows paths containing spaces.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added
@@ -22,7 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking Changes
 
-- **Spill-only-on-truncation across CLI and MCP:** `executeProgram()` now writes a spill file to disk only when output exceeds `CODEMODE_MAX_OUTPUT_CHARS` (`truncated === true`) or when `--always-spill` (`alwaysSpill: true`) is passed. Normal small outputs no longer create files on disk or emit `; full output: ...` on stderr.
+- **Spill-only-on-truncation across CLI and MCP:** `executeProgram()` now writes a spill file to disk only when output exceeds `CODEMODE_MAX_OUTPUT_CHARS` (`truncated === true`) or when the new `--always-spill` flag (`alwaysSpill: true`, added in `0.6.0`) is passed. Normal small outputs no longer create files on disk or emit `; full output: ...` on stderr.
   - **Migration:** pass `--always-spill` if a follow-up `spill.read()` script expects small outputs to be persisted.
 - **Default `CODEMODE_OUT_DIR` moved out of CWD:** when `CODEMODE_OUT_DIR` is unset or empty, spills now go to `<realpath(os.tmpdir())>/mcp-code-mode[-<uid>]/<sha256(canonicalCwd).slice(0,12)>` instead of `.agent/out/` in the current working directory. Running `mcp-code-mode` inside a Git repository no longer dirties `git status`.
 

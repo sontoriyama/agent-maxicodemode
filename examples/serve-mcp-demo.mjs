@@ -136,7 +136,7 @@ function startJsonRpc(command, args, env = {}) {
 
   async function close(graceMs = 2000) {
     rl.close();
-    if (closed || child.exitCode !== null || child.signalCode !== null) return;
+    if (closed || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
     const exited = new Promise((resolveExit) => child.once('close', resolveExit));
     try {
       child.stdin.end();

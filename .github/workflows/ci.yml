@@ -22,6 +22,8 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Run test suite
         run: npm test
+      - name: Run serve-mcp demo
+        run: npm run demo
       - name: Verify package tarball
         run: npm pack --dry-run
 

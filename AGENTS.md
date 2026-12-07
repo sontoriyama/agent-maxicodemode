@@ -10,7 +10,7 @@ This file guides coding agents contributing to **this repository**. For using `m
    - Keep `package.json`'s `"test"` script listing test files explicitly (`node --test test/codemode.test.mjs test/mcp-client.test.mjs`) — Windows + Node 20 does not expand `test/*.test.mjs` globs, and bare `node --test` hangs on `test/fixtures/mock-mcp-server.mjs`.
 3. **Cancellation & cleanup:** Always propagate `{ signal }` (`AbortSignal`) through `mapBounded`, `execTool`, manifest tools, plugins, and `McpStdioClient` (`notifications/cancelled` + POSIX process-group / Windows `taskkill /T /F` teardown).
 4. **Honest security model:** This is an output-bounding orchestration runner, **not** a sandbox. Never claim sandbox isolation or add `node:vm` pseudo-sandboxes.
-5. **Spill safety:** Keep spilled files in `CODEMODE_OUT_DIR` (`.agent/out/`, `0o600`, `wx`), enforce path-containment (`isAbsolute(rel)` + `..` checks) in `spill.read()`, and keep `.agent/out/` in `.gitignore`.
+5. **Spill safety:** Keep spilled files in `CODEMODE_OUT_DIR` (default `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`, `0o700` dir, `0o600` files, `wx`), enforce path-containment (`isAbsolute(rel)` + `..` checks + `realpathSync.native`) in `spill.read()` / `read_spill`, and never dirty the user's CWD by default.
 6. **Docs must match the runtime.** When a CLI flag, env var, limit or API changes, update `README.md`, `SKILL.md` and `docs/pig.md` in the same change. `docs/pig.md` compares this runner against PiG's native `codemode`, so it also needs a pass whenever PiG's codemode API changes (verified against `pig` 1.7.0; check `pig docs path` → `codemode.md`).
 
 ## Required Verification Before Committing

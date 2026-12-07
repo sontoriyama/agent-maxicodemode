@@ -7,7 +7,7 @@
 // (default: <tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
 import { readFileSync, realpathSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runMcpServer } from './mcp-server.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
@@ -188,12 +188,12 @@ async function readStdin(maxBytes = parseMaxStdinBytes()) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function isDirectCliRun() {
-  if (!process.argv[1]) return false;
+export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  if (!argv1) return false;
   try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+    return realpathSync(argv1) === realpathSync(fileURLToPath(moduleUrl));
   } catch {
-    return pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+    return pathToFileURL(resolve(argv1)).href === moduleUrl;
   }
 }
 

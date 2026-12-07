@@ -71,7 +71,7 @@ Move the stdio MCP servers you want to batch into a dedicated file (for example 
 
 ### Windows GUI host note (`.cmd` shims)
 
-On Windows, `npm install -g @sontoriyama/mcp-code-mode` installs a `mcp-code-mode.cmd` shim. Some GUI hosts (such as Claude Desktop or Electron/Rust builds spawning with `shell: false`) may fail with `ENOENT` or `EINVAL` on `"command": "mcp-code-mode"`. If that happens, wrap it with `cmd /c` (and use forward slashes or escaped backslashes in paths):
+On Windows, `npm install -g @sontoriyama/mcp-code-mode` installs a `mcp-code-mode.cmd` shim. Some GUI hosts (such as Claude Desktop or Electron/Rust builds spawning with `shell: false`) may fail with `ENOENT` or `EINVAL` on `"command": "mcp-code-mode"`. If that happens, wrap it with `cmd /c` (use forward slashes and avoid spaces in paths, as `cmd.exe` quoting breaks on paths containing spaces):
 
 ```json
 {
@@ -82,6 +82,23 @@ On Windows, `npm install -g @sontoriyama/mcp-code-mode` installs a `mcp-code-mod
         "/c", "mcp-code-mode",
         "--serve-mcp",
         "--mcp-config", "C:/Users/you/.config/mcp-code-mode/upstreams.json"
+      ]
+    }
+  }
+}
+```
+
+If your Windows path contains spaces (for example `C:/Users/First Last/...`), bypass `cmd.exe` completely by invoking `node` directly against the global entrypoint (`npm root -g` prints your global `node_modules` folder):
+
+```json
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "node",
+      "args": [
+        "C:/Users/First Last/AppData/Roaming/npm/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs",
+        "--serve-mcp",
+        "--mcp-config", "C:/Users/First Last/.config/mcp-code-mode/upstreams.json"
       ]
     }
   }

@@ -9,7 +9,7 @@
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
 Collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`), or batch N MCP/CLI calls into 1 shell turn with bounded stdout and lossless disk spill. Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, no daemon, no cloud sandbox.
 
-> **Who this is for:** MCP hosts suffering from tool bloat (Cursor, Claude Desktop, Claude Code, Windsurf, Codex), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode (e.g. PiG), use its built-in tool instead.
+> **Who this is for:** MCP hosts suffering from tool bloat (Cursor, Claude Desktop, Claude Code, Windsurf, Codex), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
 
 ## Measured Savings (`npm run bench`)
 

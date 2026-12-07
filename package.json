@@ -1,6 +1,6 @@
 {
   "name": "@sontoriyama/mcp-code-mode",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens: batch N stdio MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "type": "module",
   "license": "MIT",
@@ -27,6 +27,7 @@
     "SKILL.md",
     "README.md",
     "CHANGELOG.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "bin": {

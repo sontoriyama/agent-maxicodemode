@@ -4,9 +4,9 @@ import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
+import { boundOutput, DEFAULT_MAX_CHARS, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { ensureOutDir, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
@@ -932,4 +932,15 @@ test('operational spill I/O failure degrades cleanly while preserving stdout', a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('isDirectCliRun handles direct match and catch fallback without ReferenceError', () => {
+  const runnerUrl = pathToFileURL(RUNNER).href;
+  assert.equal(isDirectCliRun('', runnerUrl), false);
+  assert.equal(isDirectCliRun(RUNNER, runnerUrl), true);
+
+  // Non-existent path forces realpathSync() to throw and exercises the resolve() fallback.
+  const ghostPath = join(tmpdir(), 'maxicodemode-nonexistent-entry-071.mjs');
+  assert.equal(isDirectCliRun(ghostPath, runnerUrl), false);
+  assert.equal(isDirectCliRun(ghostPath, pathToFileURL(resolve(ghostPath)).href), true);
 });

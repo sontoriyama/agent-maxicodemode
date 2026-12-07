@@ -38,7 +38,7 @@ function cleanBenchEnv(outDir, extra = {}) {
 
 async function stopChild(child, rl, graceMs = 2000) {
   rl?.close();
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise((resolveExit) => child.once('close', resolveExit));
   try {
     child.stdin?.end();
