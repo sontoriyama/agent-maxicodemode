@@ -37,13 +37,95 @@ mcp-code-mode --no-default-plugins --mcp-config .mcp.json -e '
 
 ---
 
+## Install
+
+Requires Node.js >= 20. Zero npm dependencies.
+
+```bash
+# Install globally (recommended — avoids cold-start latency in MCP hosts)
+npm install -g @sontoriyama/mcp-code-mode
+
+# Or run on demand
+npx @sontoriyama/mcp-code-mode --version
+
+# Or clone and run directly from source
+git clone https://github.com/sontoriyama/mcp-code-mode.git
+cd mcp-code-mode
+npm test
+```
+
+The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected
+by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that
+single install with `--min-release-age=0`.
+
+## Quick Start
+
+*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
+
+```bash
+# 1. Batch async work with mapBounded (writes full JSON spill to .agent/out/)
+mcp-code-mode --no-default-plugins -e '
+  return await mapBounded([1, 2, 3, 4], 4, async (id) => ({
+    id,
+    tag: id % 2 === 0 ? "b" : "a",
+  }));
+'
+
+# 2. Filter the spilled JSON from step 1 in a follow-up turn without re-running tools
+mcp-code-mode --no-default-plugins -e '
+  return spill.read().result.filter((x) => x.tag === "b");
+'
+
+# 3. Discover tools from your own stdio MCP servers
+mcp-code-mode --no-default-plugins --mcp-config .mcp.json --list-tools
+```
+
+**Output envelope:** every run writes a JSON envelope to `stdout` (and names the spill file on `stderr`). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS`, the envelope is truncated head+tail and includes `spill.path` so the next turn can filter the full file without parsing `stderr`.
+
+```json
+{
+  "ok": true,
+  "version": "0.4.1",
+  "program": "inline",
+  "startedAt": "2026-12-07T00:50:07.409Z",
+  "finishedAt": "2026-12-07T00:50:07.410Z",
+  "logs": [],
+  "result": [
+    { "id": 2, "tag": "b" },
+    { "id": 4, "tag": "b" }
+  ]
+}
+```
+
+<details>
+<summary>From a source clone (bundled mock MCP fixture &amp; CLI manifest)</summary>
+
+```bash
+# 1. Discover tools from the bundled mock MCP server
+node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
+
+# 2. Batch 4 MCP calls in 1 turn
+node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
+  return await mapBounded([1, 2, 3, 4], 4, (id, _i, signal) =>
+    tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })
+  );
+'
+
+# 3. Declarative CLI manifest discovery
+node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
+```
+
+</details>
+
+---
+
 ## Harness Fit
 
 | Environment | Recommended? | Why |
 | :--- | :---: | :--- |
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **MCP hosts with tool bloat** (e.g. Claude Desktop, Cursor, Windsurf, custom MCP clients) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to save prompt context. |
-| **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases where this runner still helps. |
+| **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
 | **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI (`gh`, `engram`) queries. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 
@@ -78,52 +160,6 @@ Reproducible local benchmark against the pure-Node mock MCP server (`Node v24.22
 
 *Note: wall-clock times measure local Node process + IPC only, and `stdout tok` measures returned payload bytes (`chars / 4`, including the runner's ~50-token JSON envelope). In real agent sessions, each extra LLM turn also adds 2–10 s and prompt/history overhead.*
 
-## Install
-
-Requires Node.js >= 20. Zero npm dependencies.
-
-```bash
-# Run on demand
-npx @sontoriyama/mcp-code-mode --version
-
-# Or install globally
-npm install -g @sontoriyama/mcp-code-mode
-
-# Or clone and run directly from source
-git clone https://github.com/sontoriyama/mcp-code-mode.git
-cd mcp-code-mode
-npm test
-```
-
-The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected
-by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that
-single install with `--min-release-age=0`.
-
-## Quick Start
-
-*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*  
-*These examples use the mock MCP fixture, which ships only in the repo, so they run from a clone
-(`node src/run.mjs`). With the global install, use the `mcp-code-mode` binary instead and point
-`--mcp-config` at your own servers.*
-
-```bash
-# 1. Discover tools from the bundled mock MCP server (or pass --mcp-config .mcp.json)
-node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' --list-tools
-
-# 2. Batch 4 MCP calls in 1 turn (writes full JSON spill to .agent/out/)
-node src/run.mjs --no-default-plugins --mcp 'mock=node test/fixtures/mock-mcp-server.mjs' -e '
-  return await mapBounded([1, 2, 3, 4], 4, (id, _i, signal) =>
-    tools.mcp.mock.echo_item({ id, tag: id % 2 === 0 ? "b" : "a" }, { signal })
-  );
-'
-
-# 3. Filter the spilled JSON from step 2 without re-running tools
-node src/run.mjs -e 'return spill.read().result.filter((x) => x.tag === "b");'
-
-# 4. Declarative CLI manifest discovery
-node src/run.mjs --no-default-plugins --manifest examples/codemode.tools.json --list-tools
-```
-
 ## MCP Server Mode (`--serve-mcp`)
 
 `--serve-mcp` turns the runner into a local stdio MCP server that exposes **two or three** tools instead of one per upstream:
@@ -138,8 +174,8 @@ Wire format: JSON-RPC 2.0 over NDJSON. The server is **dual-era**: modern `2026-
 {
   "mcpServers": {
     "codemode": {
-      "command": "npx",
-      "args": ["-y", "@sontoriyama/mcp-code-mode", "--serve-mcp"]
+      "command": "mcp-code-mode",
+      "args": ["--serve-mcp"]
     }
   }
 }
@@ -151,19 +187,21 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
 {
   "mcpServers": {
     "codemode": {
-      "command": "npx",
+      "command": "mcp-code-mode",
       "args": [
-        "-y", "@sontoriyama/mcp-code-mode", "--serve-mcp",
-        "--mcp-config", "C:\\Users\\you\\.codemode\\upstreams.json"
+        "--serve-mcp",
+        "--mcp-config", "/path/to/upstreams.json"
       ]
     }
   }
 }
 ```
 
+*Prefer a global `mcp-code-mode` install in MCP host configs; `npx -y @sontoriyama/mcp-code-mode --serve-mcp` also works on demand but adds cold-start latency and can be blocked by npm `min-release-age` policies.*
+
 **Do not declare the same upstream twice** (once at the host level and once inside the wrapper): you duplicate the tools, the context cost and the spawned processes. In server mode the `gh`/`engram` plugins are disabled by default; enable them explicitly with `--plugins`.
 
-**`--allow-tools` is the only enforceable control:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.gh.*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — filtering alone would be cosmetic. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
+**`--allow-tools` is the tool-registry guardrail:** a CSV of exact names or `prefix*` patterns (e.g. `mcp.gh.*`). It filters `tools/list`, `listTools()` and the embedded catalog **and** rejects denied calls made through `tools.*`, `callTool()` or `tools.call()` — preventing accidental LLM calls to unapproved tools, though it is **not** a sandbox against hostile code importing `node:fs` or `node:child_process`. Cancellation is per `run_code` (`notifications/cancelled` aborts only that call); shared upstream clients are never killed for cancelling one execution, and a client that keeps ignoring cancellation and timing out is recycled with an explicit error so no zombies remain. Hard timeout defaults to `120 s` (`--timeout-ms`, or per-call `timeoutMs`).
 
 > **Threat model:** this is not a sandbox. `--serve-mcp` *is* the opt-in. Anything the host can invoke runs with your user privileges, and untrusted content read by a program (a file, an issue body, a web page) is a prompt-injection path into `run_code`. Stdout/console/`process.exit` interception covers JavaScript writes only — not `fs.writeSync(1)` nor child processes with inherited stdio.
 
@@ -196,10 +234,6 @@ If you run the same workflow every week, a checked-in script is better. `mcp-cod
 ## Agent Integration
 
 Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory or copy its rules into your `AGENTS.md`.
-
-### PiG (`pig`)
-
-PiG ships code mode natively (`codemode`: JavaScript in QuickJS/WASM, in-process, no Node), so this runner is **not** the right tool there. [`docs/pig.md`](./docs/pig.md) has the API mapping, the one settings line that enables the native tool, a one-turn verification recipe, and the five cases where the runner still wins. A ready-to-install PiG skill lives in [`skills/pig`](./skills/pig/SKILL.md).
 
 ## Credits
 
