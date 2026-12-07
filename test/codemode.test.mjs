@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
-import { readSpillPage } from '../src/executor.mjs';
+import { ensureOutDir, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -129,7 +129,7 @@ test('runner executes program, captures BigInt/circular logs, and spills full ou
   try {
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      [RUNNER, prog, '{"n":21}'],
+      [RUNNER, prog, '{"n":21}', '--always-spill'],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     );
     const parsed = JSON.parse(stdout);
@@ -263,7 +263,7 @@ test('runner executes inline --code / -e without temp files and spills output', 
   try {
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
-      [RUNNER, '-e', 'console.log("inline"); return await mapBounded(args.nums, 2, async (x) => x * 3);', '{"nums":[2,4,6]}'],
+      [RUNNER, '-e', 'console.log("inline"); return await mapBounded(args.nums, 2, async (x) => x * 3);', '{"nums":[2,4,6]}', '--always-spill'],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     );
     const parsed = JSON.parse(stdout);
@@ -435,7 +435,7 @@ test('CLI defaults to zero built-in plugins and honors CODEMODE_PLUGINS / --plug
     env: { ...cleanEnv, CODEMODE_PLUGINS: 'gh,engram' },
   });
   assert.deepEqual(JSON.parse(compatOverride.stdout).tools, []);
-  assert.equal(compatOverride.stderr.trim(), '');
+  assert.match(compatOverride.stderr, /--no-default-plugins is deprecated/);
 
   await assert.rejects(
     () => execFileAsync(process.execPath, [RUNNER, '--plugins'], { env: cleanEnv }),
@@ -584,13 +584,13 @@ test('spill.read() filters previous spilled JSON in -e and blocks path traversal
   try {
     await execFileAsync(
       process.execPath,
-      [RUNNER, '-e', 'return { items: [1, 2, 3, 4, 5] };'],
+      [RUNNER, '-e', 'return { items: [1, 2, 3, 4, 5] };', '--always-spill'],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     );
 
     const filtered = await execFileAsync(
       process.execPath,
-      [RUNNER, '-e', 'const prev = spill.read(); return prev.result.items.filter((x) => x > 3);'],
+      [RUNNER, '-e', 'const prev = spill.read(); return prev.result.items.filter((x) => x > 3);', '--always-spill'],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     );
     assert.deepEqual(JSON.parse(filtered.stdout).result, [4, 5]);
@@ -598,7 +598,7 @@ test('spill.read() filters previous spilled JSON in -e and blocks path traversal
     // A failed follow-up turn spills ok:false; next spill.read() must still return last ok:true spill.
     await execFileAsync(
       process.execPath,
-      [RUNNER, '-e', 'throw new Error("typo-retry");'],
+      [RUNNER, '-e', 'throw new Error("typo-retry");', '--always-spill'],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir } },
     ).catch((e) => e);
     const afterFailedTurn = await execFileAsync(
@@ -674,9 +674,8 @@ test('envelope keeps version always and adds spill.path only when stdout was tru
     assert.equal(smallEnvelope.version, VERSION);
     assert.equal('spill' in smallEnvelope, false, 'non-truncated envelopes stay compact');
     assert.ok(small.stderr.includes(`v${VERSION}`));
-    const smallPath = small.stderr.match(/full output: (.+)$/m)[1].trim();
-    assert.ok(existsSync(smallPath));
-    assert.deepEqual(JSON.parse(readFileSync(smallPath, 'utf8')).result, { nested: { ok: true } });
+    assert.equal(small.stderr.includes('full output:'), false, 'small output does not spill by default');
+    assert.equal(existsSync(outDir), false, 'outDir is not created when output is not spilled');
 
     const big = await execFileAsync(
       process.execPath,
@@ -712,6 +711,224 @@ test('module syntax is detected from the parser, not from export-like strings in
       { env },
     );
     assert.equal(JSON.parse(module.stdout).result.mode, 'module');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('no-spill by default keeps CWD clean and does not create temp spill dir', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'maxicodemode-nospill-cwd-'));
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.CODEMODE_OUT_DIR;
+  const expectedOut = resolveOutDirConfig(cleanEnv, workDir).outDir;
+  rmSync(expectedOut, { recursive: true, force: true });
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return 1 + 1;'],
+      { cwd: workDir, env: cleanEnv },
+    );
+    assert.equal(JSON.parse(stdout).result, 2);
+    assert.equal(existsSync(join(workDir, '.agent')), false);
+    assert.equal(existsSync(expectedOut), false);
+    assert.equal(stderr.includes('full output:'), false);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(expectedOut, { recursive: true, force: true });
+  }
+});
+
+test('CODEMODE_OUT_DIR orthogonality and empty CODEMODE_OUT_DIR fallback', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'maxicodemode-ortho-'));
+  const explicitOut = join(workDir, 'explicit-out');
+  const fallbackOut = resolveOutDirConfig({}, workDir).outDir;
+  rmSync(fallbackOut, { recursive: true, force: true });
+  try {
+    // Explicit CODEMODE_OUT_DIR does not force spill on small output.
+    const smallExplicit = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return 42;'],
+      { cwd: workDir, env: { ...process.env, CODEMODE_OUT_DIR: explicitOut } },
+    );
+    assert.equal(JSON.parse(smallExplicit.stdout).result, 42);
+    assert.equal(existsSync(explicitOut), false);
+
+    // Empty CODEMODE_OUT_DIR falls back to managed tmpdir, never writing to CWD.
+    const emptyEnv = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { big: "Z".repeat(400) };'],
+      { cwd: workDir, env: { ...process.env, CODEMODE_OUT_DIR: '', CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+    );
+    const match = emptyEnv.stderr.match(/full output: (.+)$/m);
+    assert.ok(match);
+    const spillPath = match[1].trim();
+    assert.ok(spillPath.startsWith(fallbackOut));
+    assert.equal(existsSync(join(workDir, '.agent')), false);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(fallbackOut).mode & 0o777, 0o700);
+      assert.equal(statSync(spillPath).mode & 0o777, 0o600);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(fallbackOut, { recursive: true, force: true });
+  }
+});
+
+test('spill.read() in clean env fails cleanly without creating spill dir', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'maxicodemode-clean-read-'));
+  const cleanOut = join(workDir, 'never-created');
+  try {
+    const res = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read();'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: cleanOut } },
+    ).catch((e) => e);
+    assert.equal(res.code, 1);
+    assert.match(JSON.parse(res.stdout).error.message, /no spill files found/);
+    assert.equal(existsSync(cleanOut), false);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('default temp spill isolates concurrent projects by canonical CWD', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'maxicodemode-cross-cwd-'));
+  const dirA = join(base, 'repo-a');
+  const dirB = join(base, 'repo-b');
+  mkdirSync(dirA);
+  mkdirSync(dirB);
+  const cleanEnv = { ...process.env, CODEMODE_MAX_OUTPUT_CHARS: '120' };
+  delete cleanEnv.CODEMODE_OUT_DIR;
+  const outA = resolveOutDirConfig(cleanEnv, dirA).outDir;
+  const outB = resolveOutDirConfig(cleanEnv, dirB).outDir;
+  try {
+    await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { repo: "A", pad: "A".repeat(400) };'],
+      { cwd: dirA, env: cleanEnv },
+    );
+    await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { repo: "B", pad: "B".repeat(400) };'],
+      { cwd: dirB, env: cleanEnv },
+    );
+    const readEnv = { ...cleanEnv };
+    delete readEnv.CODEMODE_MAX_OUTPUT_CHARS;
+    const readA = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read().result.repo;'],
+      { cwd: dirA, env: readEnv },
+    );
+    assert.equal(JSON.parse(readA.stdout).result, 'A');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+    rmSync(outA, { recursive: true, force: true });
+    rmSync(outB, { recursive: true, force: true });
+  }
+});
+
+test('POSIX managed temp dir rejects symlinks and tightens 0o755 to 0o700', { skip: process.platform === 'win32' }, () => {
+  const base = mkdtempSync(join(tmpdir(), 'maxicodemode-posix-sec-'));
+  try {
+    const realTarget = join(base, 'target');
+    mkdirSync(realTarget);
+    const rootLink = join(base, 'root-link');
+    symlinkSync(realTarget, rootLink);
+
+    assert.throws(
+      () => ensureOutDir({ outDir: join(rootLink, 'cwdhash'), rootDir: rootLink, isManagedTemp: true }),
+      SpillSecurityError,
+    );
+
+    const rootFile = join(base, 'root-file');
+    writeFileSync(rootFile, 'not-a-dir');
+    assert.throws(
+      () => ensureOutDir({ outDir: join(rootFile, 'cwdhash'), rootDir: rootFile, isManagedTemp: true }),
+      SpillSecurityError,
+    );
+
+    const danglingRoot = join(base, 'root-dangling');
+    symlinkSync(join(base, 'does-not-exist'), danglingRoot);
+    assert.throws(
+      () => ensureOutDir({ outDir: join(danglingRoot, 'cwdhash'), rootDir: danglingRoot, isManagedTemp: true }),
+      SpillSecurityError,
+    );
+
+    const ownedRoot = join(base, 'owned-root');
+    const ownedLeaf = join(ownedRoot, 'cwdhash');
+    mkdirSync(ownedLeaf, { recursive: true, mode: 0o755 });
+    chmodSync(ownedRoot, 0o755);
+    chmodSync(ownedLeaf, 0o755);
+
+    ensureOutDir({ outDir: ownedLeaf, rootDir: ownedRoot, isManagedTemp: true });
+    assert.equal(statSync(ownedRoot).mode & 0o777, 0o700);
+    assert.equal(statSync(ownedLeaf).mode & 0o777, 0o700);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('CLI spill.read() works through symlinked CODEMODE_OUT_DIR prefix and blocks escape', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-cli-sym-'));
+  const realOut = join(dir, 'real-out');
+  const linkOut = join(dir, 'link-out');
+  mkdirSync(realOut);
+  try {
+    try {
+      symlinkSync(realOut, linkOut, 'dir');
+    } catch (e) {
+      if (e.code === 'EPERM') {
+        t.skip('symlinks unavailable: EPERM');
+        return;
+      }
+      throw e;
+    }
+
+    await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { ok: "sym" };', '--always-spill'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: linkOut } },
+    );
+
+    const readBack = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read().result;'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: linkOut } },
+    );
+    assert.deepEqual(JSON.parse(readBack.stdout).result, { ok: 'sym' });
+
+    const escaped = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return spill.read("../escape.json");'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: linkOut } },
+    ).catch((e) => e);
+    assert.equal(escaped.code, 1);
+    assert.match(JSON.parse(escaped.stdout).error.message, /must stay inside/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('operational spill I/O failure degrades cleanly while preserving stdout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-iofail-'));
+  const fileNotDir = join(dir, 'occupied-file');
+  writeFileSync(fileNotDir, 'blocker');
+  try {
+    const trunc = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { big: "Q".repeat(400) };'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: fileNotDir, CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+    );
+    assert.ok(trunc.stdout.includes('code mode output truncated'));
+    assert.match(trunc.stderr, /spill-failed:/);
+
+    const forced = await execFileAsync(
+      process.execPath,
+      [RUNNER, '-e', 'return { ok: true };', '--always-spill'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: fileNotDir } },
+    );
+    assert.deepEqual(JSON.parse(forced.stdout).result, { ok: true });
+    assert.match(forced.stderr, /spill-failed:/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -2,12 +2,21 @@
 // timeout/abort so the CLI front-end (run.mjs) and the MCP front-end
 // (mcp-server.mjs) run exactly the same program semantics.
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
+import {
+  ensureOutDir,
+  normalizeOutConfig,
+  resolveOutDirConfig,
+  resolveSpillTarget,
+  SpillSecurityError,
+} from './spill.mjs';
 import { execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
+
+export { ensureOutDir, resolveOutDirConfig, SpillSecurityError };
 
 export const DEFAULT_MAX_CHARS = 32000;
 
@@ -72,104 +81,12 @@ export function normalizeError(err) {
   return { kind: 'exception', message: formatLogPart(err) };
 }
 
-function isInsideDir(baseReal, candidateReal) {
-  const rel = relative(baseReal, candidateReal);
-  return rel !== ''
-    && rel !== '.'
-    && rel !== '..'
-    && !rel.startsWith(`..${sep}`)
-    && !isAbsolute(rel);
-}
-
-function isFailedSpillHeader(filePath) {
-  let fd;
-  try {
-    fd = openSync(filePath, 'r');
-    if (!fstatSync(fd).isFile()) return true;
-    const buf = Buffer.allocUnsafe(1024);
-    const bytes = readSync(fd, buf, 0, buf.length, 0);
-    const head = buf.subarray(0, bytes).toString('utf8');
-    return /"ok"\s*:\s*false\b/.test(head);
-  } catch {
-    return true;
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch {}
-    }
-  }
-}
-
-function resolveSpillTarget(baseDir, nameOrPath) {
-  let baseReal;
-  try {
-    baseReal = realpathSync(baseDir);
-  } catch (err) {
-    if ((err?.code === 'ENOENT' || err?.code === 'ENOTDIR') && !nameOrPath) {
-      throw new Error('no spill files found in output directory');
-    }
-    throw err;
-  }
-
-  if (!nameOrPath) {
-    let entries;
-    try {
-      entries = readdirSync(baseReal);
-    } catch (err) {
-      if (err?.code === 'ENOENT') {
-        throw new Error('no spill files found in output directory');
-      }
-      throw err;
-    }
-    const files = [];
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue;
-      try {
-        const real = realpathSync(resolve(baseReal, entry));
-        if (!isInsideDir(baseReal, real)) continue;
-        const st = lstatSync(real);
-        if (!st.isFile()) continue;
-        files.push({ path: real, mtime: st.mtimeMs });
-      } catch {
-        continue;
-      }
-    }
-    files.sort((a, b) => b.mtime - a.mtime);
-    if (files.length === 0) throw new Error('no spill files found in output directory');
-    for (const file of files) {
-      if (!isFailedSpillHeader(file.path)) return file.path;
-    }
-    return files[0].path;
-  }
-
-  // Reject lexical escapes (`..`, bare `.`) before touching the filesystem so
-  // the error message stays stable, then resolve symlinks and re-check.
-  //
-  // Both the configured base and its realpath are accepted lexically, because a
-  // spill path written into an envelope keeps the base as configured while
-  // `realpathSync` can rewrite it (macOS: `os.tmpdir()` lives under `/var`, a
-  // symlink to `/private/var`). The symlink-traversal guard below still checks
-  // the resolved target against the single real base, so this loosens nothing.
-  const baseLexical = resolve(baseDir);
-  const lexical = resolve(baseLexical, String(nameOrPath));
-  if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
-    throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
-  }
-  const real = realpathSync(lexical);
-  if (!isInsideDir(baseReal, real)) {
-    throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
-  }
-  if (!lstatSync(real).isFile()) {
-    throw new Error('spill.read target must be a regular file');
-  }
-  return real;
-}
-
-export function createSpillHelper(outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out')) {
-  const baseDir = resolve(outDir);
+export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
+  const config = normalizeOutConfig(outDirOrConfig);
   return Object.freeze({
-    dir: baseDir,
+    dir: config.outDir,
     read(nameOrPath) {
-      return JSON.parse(readFileSync(resolveSpillTarget(baseDir, nameOrPath), 'utf8'));
+      return JSON.parse(readFileSync(resolveSpillTarget(config, nameOrPath), 'utf8'));
     },
   });
 }
@@ -178,8 +95,8 @@ const SPILL_READ_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_SPILL_PAGE_CHARS = 20000;
 const MAX_SPILL_PAGE_CHARS = 1000000;
 
-export function readSpillPage(outDir, { name, path, offset = 0, maxChars = DEFAULT_SPILL_PAGE_CHARS } = {}) {
-  const target = resolveSpillTarget(resolve(outDir), name ?? path);
+export function readSpillPage(outDirOrConfig, { name, path, offset = 0, maxChars = DEFAULT_SPILL_PAGE_CHARS } = {}) {
+  const target = resolveSpillTarget(outDirOrConfig, name ?? path);
   const requested = Number(offset);
   const start = Number.isInteger(requested) && requested > 0 ? requested : 0;
   const limit = Number.isInteger(maxChars) && maxChars > 0
@@ -281,7 +198,8 @@ export async function executeProgram({
   args = {},
   registry,
   spill,
-  outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out'),
+  outDir = resolveOutDirConfig(),
+  alwaysSpill = false,
   label = 'inline',
   spillStem = label,
   version,
@@ -387,14 +305,7 @@ export async function executeProgram({
   const finishedAt = new Date().toISOString();
   const stamp = startedAt.replace(/[:.]/g, '-');
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
-
-  let outPath = null;
-  try {
-    mkdirSync(outDir, { recursive: true, mode: 0o700 });
-    outPath = resolve(outDir, `${spillStem}-${stamp}-${suffix}.json`);
-  } catch (e) {
-    log(`[codemode] spill-dir-failed: ${e instanceof Error ? e.message : String(e)}`);
-  }
+  const outConfig = normalizeOutConfig(outDir);
 
   const serialize = (spillPath) => {
     const envelope = {
@@ -426,14 +337,22 @@ export async function executeProgram({
   };
 
   let serialized = serialize(null);
-  if (outPath && serialized.text.length > maxChars) {
-    serialized = serialize(outPath);
-  }
+  const truncated = serialized.text.length > maxChars;
+  const shouldSpill = truncated || Boolean(alwaysSpill);
 
-  if (outPath) {
+  let outPath = null;
+  let spillError = null;
+  if (shouldSpill) {
     try {
+      const realOutDir = ensureOutDir(outConfig);
+      outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
+      if (truncated) {
+        serialized = serialize(outPath);
+      }
       writeFileSync(outPath, serialized.text, { mode: 0o600, flag: 'wx' });
     } catch (e) {
+      if (e instanceof SpillSecurityError) throw e;
+      spillError = e?.code || (e instanceof Error ? e.message : String(e));
       log(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
       outPath = null;
       serialized = serialize(null);
@@ -446,7 +365,8 @@ export async function executeProgram({
     text: serialized.text,
     logs,
     spillPath: outPath,
-    truncated: Boolean(outPath) && serialized.text.length > maxChars,
+    spillError,
+    truncated,
     maxChars,
     startedAt,
     finishedAt,

@@ -115,6 +115,7 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
   return deepFreeze(registry);
 }
 
+/** @deprecated Use `createRegistry()` instead; scheduled for removal in v1.0.0. */
 export const tools = createRegistry({ plugins: ['gh', 'engram'] });
 
 export {

@@ -4,7 +4,7 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
-import { boundOutput, createSpillHelper, executeProgram, parseMaxChars, readSpillPage, safeJsonStringify } from './executor.mjs';
+import { boundOutput, createSpillHelper, executeProgram, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { ToolCallError } from './tools.mjs';
 
@@ -134,7 +134,8 @@ export async function runMcpServer({
   version,
   registry,
   mcpBridge = null,
-  outDir = '.agent/out',
+  outDir = resolveOutDirConfig(),
+  alwaysSpill = false,
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
 }) {
@@ -196,10 +197,13 @@ export async function runMcpServer({
   });
   const toolError = (id, message) => toolText(id, message, true);
 
-  // executeProgram always keeps the full envelope on disk, but its `text` can be
-  // far larger than maxChars. Never hand that verbatim to the host: return a
-  // small, valid-JSON envelope that points at the spill file instead.
+  // executeProgram spills oversized envelopes to disk; never hand an oversized
+  // text verbatim to the host: return a small, valid-JSON envelope that points
+  // at the spill file instead.
   function boundRunText(outcome) {
+    if (!outcome.spillPath && outcome.spillError) {
+      stderrWrite(`[codemode] spill-failed: ${outcome.spillError}\n`);
+    }
     if (outcome.text.length <= outcome.maxChars) return outcome.text;
     if (!outcome.spillPath) return boundOutput(outcome.text, outcome.maxChars).text;
 
@@ -444,6 +448,7 @@ export async function runMcpServer({
             registry: scopeTools,
             spill,
             outDir,
+            alwaysSpill,
             label: 'run_code',
             spillStem: 'run_code',
             version,

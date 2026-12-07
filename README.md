@@ -7,7 +7,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Batch N stdio MCP or CLI tool calls into 1 shell turn, with bounded stdout and lossless disk spill.**  
-Pure Node.js (`>= 20`) ESM, `~46 kB` packed (`~151 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
+Pure Node.js (`>= 20`) ESM, `~48 kB` packed (`~158 kB` unpacked), zero dependencies, no daemon, no cloud sandbox.
 
 > **Who this is for:** coding harnesses that have a shell tool but **no native Code Mode**, MCP hosts that want to collapse multiple upstream MCP servers into 2–3 tools via `--serve-mcp`, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
 
@@ -16,7 +16,7 @@ Pure Node.js (`>= 20`) ESM, `~46 kB` packed (`~151 kB` unpacked), zero dependenc
 | | Direct MCP tool calls | `mcp-code-mode` |
 | :--- | :--- | :--- |
 | **LLM turns** | 10 sequential turns + approval prompts | **1 turn** |
-| **Context window** | 10 raw JSON payloads dumped into context | **Filtered JSON only** (full payload spilled to `.agent/out/`, `0600`) |
+| **Context window** | 10 raw JSON payloads dumped into context | **Filtered JSON only** (oversized payloads spill to disk, `0600`) |
 | **Execution** | Serial round-trips | **Bounded concurrency** (`mapBounded`) |
 
 ```bash
@@ -63,8 +63,8 @@ single install with `--min-release-age=0`.
 *Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
 
 ```bash
-# 1. Batch async work with mapBounded (writes full JSON spill to .agent/out/)
-mcp-code-mode -e '
+# 1. Batch async work with mapBounded (use --always-spill to persist small outputs for spill.read())
+mcp-code-mode --always-spill -e '
   return await mapBounded([1, 2, 3, 4], 4, async (id) => ({
     id,
     tag: id % 2 === 0 ? "b" : "a",
@@ -80,9 +80,9 @@ mcp-code-mode -e '
 mcp-code-mode --mcp-config .mcp.json --list-tools
 ```
 
-> **Note on `.agent/out/`:** Every run writes its unbounded spill file to `CODEMODE_OUT_DIR` (default `.agent/out/` in your current working directory). Add `.agent/out/` to `.gitignore` so spilled payloads do not pollute `git status`.
+> **Note on spill directory:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. By default (`CODEMODE_OUT_DIR` unset), spills are stored in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
-**Output envelope:** every run writes a JSON envelope to `stdout` (and names the spill file on `stderr`). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS`, the envelope is truncated head+tail and includes `spill.path` so the next turn can filter the full file without parsing `stderr`.
+**Output envelope:** every run writes a JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` (or `--always-spill` is passed), the full JSON is spilled to disk (`0600`) and named on `stderr`; truncated envelopes also include `spill.path` so the next turn can filter the full file without parsing `stderr`.
 
 ```json
 {
@@ -144,7 +144,7 @@ Direct tool-by-tool calling breaks down on multi-step read workflows in two ways
 
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
-- **Bounded stdout + lossless spill + `spill.read()`:** Full valid JSON is always written to `.agent/out/` (`0o600`, `wx`). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
+- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to `CODEMODE_OUT_DIR` (default: per-CWD isolated temp dir). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter the spilled file in JS via `spill.read()` without re-running tools.
 - **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
 
 ## Honest Benchmark (`node bench/benchmark.mjs`)
@@ -213,15 +213,16 @@ To batch upstream MCP servers, declare them **inside** the wrapper (inline `--mc
 - `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config.
 - `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
-- `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated silent alias for `--plugins=`.
+- `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
+- `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS`.
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [MCP Server Mode](#mcp-server-mode---serve-mcp)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
-- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`.agent/out`), `CODEMODE_MCP_VERBOSE` (`1`).
+- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_MCP_VERBOSE` (`1`).
 
-Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries `spill.path`, so the next turn can filter the full file without parsing stderr. The spill file always holds the unbounded envelope, and stderr names it on every run. Exit codes: `0` program ran (`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing runs, no spill).
+Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries `spill.path`, so the next turn can filter the full file without parsing stderr. Small outputs do not touch disk unless `--always-spill` is passed. Exit codes: `0` program ran (`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing runs, no spill).
 
 ## FAQ
 

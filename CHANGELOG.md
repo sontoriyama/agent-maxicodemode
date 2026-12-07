@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-07
+
+### Breaking Changes
+
+- **Spill-only-on-truncation across CLI and MCP:** `executeProgram()` now writes a spill file to disk only when output exceeds `CODEMODE_MAX_OUTPUT_CHARS` (`truncated === true`) or when `--always-spill` (`alwaysSpill: true`) is passed. Normal small outputs no longer create files on disk or emit `; full output: ...` on stderr.
+  - **Migration:** pass `--always-spill` if a follow-up `spill.read()` script expects small outputs to be persisted.
+- **Default `CODEMODE_OUT_DIR` moved out of CWD:** when `CODEMODE_OUT_DIR` is unset or empty, spills now go to `<realpath(os.tmpdir())>/mcp-code-mode[-<uid>]/<sha256(canonicalCwd).slice(0,12)>` instead of `.agent/out/` in the current working directory. Running `mcp-code-mode` inside a Git repository no longer dirties `git status`.
+
+### Security
+
+- Managed temp spill directories (`<tmpdir>/mcp-code-mode-<uid>/<cwdHash>`) are created with `0o700`, verified via `lstatSync` (rejecting symlinks and foreign UIDs on POSIX), and isolated per canonical CWD to prevent `/tmp` squatting, symlink traversal, and cross-project spill leakage.
+- `resolveSpillTarget` canonicalizes both `outDir` and target with `realpathSync.native` (handling macOS `/var -> /private/var` and Windows 8.3 short paths) and fails cleanly without creating `outDir` when no spill exists.
+- Operational spill write failures (`EROFS`, `ENOSPC`, `EACCES`) on truncated runs degrade gracefully (preserving the truncated output and reporting `spill-failed` in stderr) instead of discarding program results.
+- GitHub Actions workflows (`ci.yml`, `publish.yml`) updated to Node 24-compatible `actions/checkout` (`v7.0.1`) and `actions/setup-node` (`v7.2.0`) pinned by 40-char commit SHA.
+
+### Changed
+
+- `--no-default-plugins` now emits a single deprecation warning to stderr pointing to `--plugins=` (scheduled for removal in `1.0.0`).
+- Added `@deprecated` JSDoc notice to `export const tools` in `src/tools.mjs` (scheduled for removal in `1.0.0`).
+
 ## [0.5.0] - 2026-12-07
 
 ### Breaking Changes

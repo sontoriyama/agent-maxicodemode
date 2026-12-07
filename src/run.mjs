@@ -3,10 +3,11 @@
 // Supports file mode (<program.mjs>), inline mode (--code / -e), stdin (- / --stdin),
 // progressive discovery (--list-tools) and MCP server mode (--serve-mcp).
 // Only the program's returned value and console.log output are captured into the envelope.
-// Full output is spilled to CODEMODE_OUT_DIR (default: .agent/out/).
+// Output is spilled to CODEMODE_OUT_DIR when truncated or with --always-spill
+// (default: <tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
 import { readFileSync, realpathSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runMcpServer } from './mcp-server.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
@@ -17,6 +18,7 @@ import {
   DEFAULT_MAX_CHARS,
   executeProgram,
   parseMaxChars,
+  resolveOutDirConfig,
   safeJsonStringify,
 } from './executor.mjs';
 
@@ -56,6 +58,8 @@ export function parseCliArgs(argv, env = process.env) {
     mcpConfigPath: env.CODEMODE_MCP_CONFIG || null,
     mcpSpecs: [],
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
+    deprecatedNoDefaultPlugins: false,
+    alwaysSpill: false,
     listFilter: null,
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
@@ -98,6 +102,9 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--no-default-plugins') {
       // Deprecated no-op alias (default since 0.5.0); still overrides CODEMODE_PLUGINS.
       opts.plugins = [];
+      opts.deprecatedNoDefaultPlugins = true;
+    } else if (arg === '--always-spill') {
+      opts.alwaysSpill = true;
     } else if (arg === '--serve-mcp') {
       opts.mode = 'serve-mcp';
     } else if (arg === '--allow-tools') {
@@ -193,11 +200,11 @@ function isDirectCliRun() {
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill]',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
@@ -252,6 +259,10 @@ async function main() {
     process.exit(2);
   }
 
+  if (opts.deprecatedNoDefaultPlugins) {
+    console.error('[codemode] warning: --no-default-plugins is deprecated and will be removed in v1.0.0; use --plugins= instead.');
+  }
+
   let mcpBridge = null;
   let registry;
   try {
@@ -267,7 +278,8 @@ async function main() {
       version: VERSION,
       registry,
       mcpBridge,
-      outDir: resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out'),
+      outDir: resolveOutDirConfig(),
+      alwaysSpill: opts.alwaysSpill,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
     });
@@ -301,7 +313,7 @@ async function main() {
 
   const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
   const spillStem = opts.mode === 'file' ? basename(opts.programPath, '.mjs') : programLabel;
-  const outDir = resolve(process.env.CODEMODE_OUT_DIR ?? '.agent/out');
+  const outConfig = resolveOutDirConfig();
   const maxChars = parseMaxChars();
 
   let source;
@@ -324,8 +336,9 @@ async function main() {
       programPath: opts.programPath,
       args,
       registry,
-      spill: createSpillHelper(outDir),
-      outDir,
+      spill: createSpillHelper(outConfig),
+      outDir: outConfig,
+      alwaysSpill: opts.alwaysSpill,
       label: programLabel,
       spillStem,
       version: VERSION,
@@ -340,10 +353,15 @@ async function main() {
   const { text: shown, truncated } = boundOutput(outcome.text, maxChars);
   console.log(shown);
   const outPath = outcome.spillPath;
+  const spillNote = outPath
+    ? `; full output: ${outPath}`
+    : outcome.spillError
+      ? `; spill-failed: ${outcome.spillError}`
+      : '';
   if (truncated || outcome.truncated) {
-    console.error(`[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${outPath ? `; full output: ${outPath}` : ''}`);
+    console.error(`[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}`);
   } else {
-    console.error(`[codemode] v${VERSION} ${outcome.text.length} chars${outPath ? `; full output: ${outPath}` : ''}`);
+    console.error(`[codemode] v${VERSION} ${outcome.text.length} chars${spillNote}`);
   }
   if (!outcome.ok) process.exitCode = 1;
 }
