@@ -135,6 +135,11 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
 
     const noMeta = await srv.call('tools/list', {}).promise;
     assert.equal(noMeta.error.code, -32602);
+    assert.match(noMeta.error.message, /params\._meta/);
+
+    const partialMeta = await srv.call('tools/list', { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } }).promise;
+    assert.equal(partialMeta.error.code, -32602);
+    assert.match(partialMeta.error.message, /params\._meta requires/);
 
     const badVersion = await srv.call('tools/list', { _meta: meta('1999-01-01') }).promise;
     assert.equal(badVersion.error.code, -32022);

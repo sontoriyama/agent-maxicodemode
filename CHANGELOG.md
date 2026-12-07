@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-08
+
+### Added
+
+- **One-command skill onboarding (`--print-skill [default|pig]`):** Prints the packaged `SKILL.md` (or `skills/pig/SKILL.md`) verbatim to `stdout` and exits `0`, removing the need to clone the repository or hunt inside `node_modules` after a global install. Rejects unknown targets or extra positional arguments with `exit 2`.
+
+### Improved
+
+- **Clearer `--serve-mcp` handshake errors:** Updated `-32602` validation errors in `src/mcp-server.mjs` to reference `params._meta` explicitly (instead of bare `_meta`), making manual JSON-RPC debugging unambiguous without relaxing MCP `2026-07-28` spec checks.
+- **README positioning & consistency:** Highlighted the CLI + cross-platform Windows/POSIX stdio bridge differentiators in the hero, documented `--print-skill` under *Agent Integration*, and synced the packed-size badge (`~55 kB`) and example envelope version (`0.7.2`).
+
 ## [0.7.1] - 2026-12-07
 
 ### Fixed

@@ -253,7 +253,7 @@ export async function runMcpServer({
     if (hasMeta) {
       const meta = parseModernMeta(params);
       if (!meta) {
-        fail(id, -32602, 'Invalid params: _meta requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities');
+        fail(id, -32602, 'Invalid params: params._meta requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities');
         return true;
       }
       if (meta.protocolVersion !== MODERN_VERSION) {
@@ -266,7 +266,7 @@ export async function runMcpServer({
       return false;
     }
     if (legacyInitialized) return false;
-    fail(id, -32602, 'Invalid params: missing _meta (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities) or a prior initialize handshake');
+    fail(id, -32602, 'Invalid params: missing params._meta (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities) or a prior initialize handshake');
     return true;
   }
 

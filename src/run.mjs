@@ -29,6 +29,11 @@ export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
+const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
+  default: new URL('../SKILL.md', import.meta.url),
+  pig: new URL('../skills/pig/SKILL.md', import.meta.url),
+}));
+
 export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
     return DEFAULT_MAX_STDIN_BYTES;
@@ -50,7 +55,7 @@ export function parsePluginList(raw) {
 export function parseCliArgs(argv, env = process.env) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const opts = {
-    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp'
+    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'version' | 'help'
     programPath: null,
     code: null,
     argsJson: undefined,
@@ -61,6 +66,7 @@ export function parseCliArgs(argv, env = process.env) {
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
     listFilter: null,
+    skillTarget: 'default',
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
   };
@@ -125,6 +131,12 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--list-tools=')) {
       opts.mode = 'list-tools';
       opts.listFilter = arg.slice('--list-tools='.length) || null;
+    } else if (arg === '--print-skill') {
+      opts.mode = 'print-skill';
+      opts.skillTarget = (i + 1 < argv.length && !argv[i + 1].startsWith('-')) ? argv[++i] : 'default';
+    } else if (arg.startsWith('--print-skill=')) {
+      opts.mode = 'print-skill';
+      opts.skillTarget = arg.slice('--print-skill='.length);
     } else if (arg === '--version' || arg === '-v') {
       opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
@@ -137,6 +149,16 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode === 'version' || opts.mode === 'help') {
+    return opts;
+  }
+
+  if (opts.mode === 'print-skill') {
+    if (positional.length > 0) {
+      throw new Error('--print-skill takes at most one target (default or pig)');
+    }
+    if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
+      throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+    }
     return opts;
   }
 
@@ -205,6 +227,7 @@ function usageText() {
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill]',
+    '  mcp-code-mode --print-skill [default|pig]',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
@@ -251,6 +274,11 @@ async function main() {
 
   if (opts.mode === 'help') {
     console.log(usageText());
+    return;
+  }
+
+  if (opts.mode === 'print-skill') {
+    process.stdout.write(readFileSync(SKILL_FILES[opts.skillTarget], 'utf8'));
     return;
   }
 

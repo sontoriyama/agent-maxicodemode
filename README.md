@@ -3,11 +3,11 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~53 kB packed](https://img.shields.io/badge/packed-~53_kB-informational)
+![Size: ~55 kB packed](https://img.shields.io/badge/packed-~55_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
-Collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`), or batch N MCP/CLI calls into 1 shell turn with bounded stdout and lossless disk spill. Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, no daemon, no cloud sandbox.
+Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`). Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
 > **Who this is for:** MCP hosts suffering from tool bloat (Cursor, Claude Desktop, Claude Code, Windsurf, Codex), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
 
@@ -85,7 +85,7 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
-- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --print-skill` to emit it directly) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
 
 ---
 
@@ -118,7 +118,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.7.0",
+  "version": "0.7.2",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -209,6 +209,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
+- `--print-skill [default|pig]`: print the packaged `SKILL.md` (or the PiG variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_MCP_VERBOSE` (`1`).
 
@@ -224,7 +225,16 @@ If you run the same workflow every week, a checked-in script is better. `mcp-cod
 
 ## Agent Integration
 
-Drop [`SKILL.md`](./SKILL.md) into your agent's skills directory or copy its rules into your `AGENTS.md`.
+Emit the packaged [`SKILL.md`](./SKILL.md) directly after installing (no repo clone needed) and save it into your agent's skills directory, or copy its rules into `AGENTS.md`:
+
+```bash
+mkdir -p ~/.claude/skills/mcp-code-mode
+mcp-code-mode --print-skill > ~/.claude/skills/mcp-code-mode/SKILL.md
+
+# Or for PiG (delegates to native codemode first):
+mkdir -p ~/.pig/agent/skills/mcp-code-mode
+mcp-code-mode --print-skill pig > ~/.pig/agent/skills/mcp-code-mode/SKILL.md
+```
 
 ## Credits
 

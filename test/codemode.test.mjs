@@ -944,3 +944,55 @@ test('isDirectCliRun handles direct match and catch fallback without ReferenceEr
   assert.equal(isDirectCliRun(ghostPath, runnerUrl), false);
   assert.equal(isDirectCliRun(ghostPath, pathToFileURL(resolve(ghostPath)).href), true);
 });
+
+test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknown targets or extra args', async () => {
+  const defaultSkill = readFileSync(resolve('SKILL.md'), 'utf8');
+  const pigSkill = readFileSync(resolve('skills/pig/SKILL.md'), 'utf8');
+
+  const implicit = await execFileAsync(process.execPath, [RUNNER, '--print-skill']);
+  assert.equal(implicit.stdout, defaultSkill);
+  assert.equal(implicit.stderr, '');
+
+  const explicit = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'default']);
+  assert.equal(explicit.stdout, defaultSkill);
+
+  const pig = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'pig']);
+  assert.equal(pig.stdout, pigSkill);
+  assert.equal(pig.stderr, '');
+
+  const pigEq = await execFileAsync(process.execPath, [RUNNER, '--print-skill=pig']);
+  assert.equal(pigEq.stdout, pigSkill);
+
+  const repeatedReset = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'pig', '--print-skill']);
+  assert.equal(repeatedReset.stdout, defaultSkill);
+
+  const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
+  assert.match(help.stdout, /--print-skill/);
+
+  for (const badArgs of [
+    ['--print-skill', '../package.json'],
+    ['--print-skill', '__proto__'],
+    ['--print-skill', ''],
+    ['--print-skill='],
+  ]) {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, ...badArgs]),
+      (err) => {
+        assert.equal(err.code, 2);
+        assert.match(err.stderr, /unknown --print-skill target/);
+        assert.equal(err.stdout, '');
+        return true;
+      },
+    );
+  }
+
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--print-skill', 'default', 'extra']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /--print-skill takes at most one target/);
+      assert.equal(err.stdout, '');
+      return true;
+    },
+  );
+});
