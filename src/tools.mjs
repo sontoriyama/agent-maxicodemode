@@ -10,6 +10,7 @@ import {
   execTool,
   mapBounded,
   MAX_CONCURRENCY,
+  mergeSignals,
   REPO_RE,
   SAFE_TOKEN_RE,
   ToolCallError,
@@ -113,6 +114,75 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
   };
 
   return deepFreeze(registry);
+}
+
+export function makeAllowMatcher(allowTools) {
+  if (allowTools === null || allowTools === undefined) return () => true;
+  const entries = Array.isArray(allowTools) ? allowTools.map((e) => String(e).trim()).filter(Boolean) : [];
+  // An explicit but empty allow-list means "allow nothing", never "allow all".
+  // Only an absent flag (null/undefined) keeps the filter disabled.
+  if (entries.length === 0) return () => false;
+  const exact = new Set();
+  const prefixes = [];
+  for (const entry of entries) {
+    if (entry.endsWith('*')) prefixes.push(entry.slice(0, -1));
+    else exact.add(entry);
+  }
+  return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
+}
+
+export function createScopedTools(registry, { signal, isAllowed = () => true } = {}) {
+  const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+  const withSignal = (opts) => {
+    const mergedSignal = mergeSignals(signal, opts?.signal);
+    if (!mergedSignal) return opts;
+    return { ...(opts ?? {}), signal: mergedSignal };
+  };
+  const bind = (name, fn) => (input = {}, opts) => {
+    if (!isAllowed(name)) throw denied(name);
+    const nextOpts = withSignal(opts);
+    return nextOpts === undefined ? fn(input) : fn(input, nextOpts);
+  };
+  // Wrap over a fresh, extensible target: the real registry is frozen, and a
+  // Proxy over non-configurable properties must return the exact same value.
+  const walk = (source, prefix) => {
+    const target = Object.create(null);
+    return new Proxy(target, {
+      get(_target, prop) {
+        if (typeof prop !== 'string') return undefined;
+        if (prop === 'then' || prop === 'toJSON' || prop === '$$typeof') return undefined;
+        const value = source[prop];
+        const name = prefix ? `${prefix}.${prop}` : prop;
+        if (typeof value === 'function') {
+          if (prop === 'describe' && prefix === '') {
+            return (filter) => value(filter).filter((entry) => isAllowed(entry.name));
+          }
+          if (prop === 'call' && (prefix === '' || prefix.startsWith('mcp.'))) {
+            return (toolName, input, opts) => {
+              const raw = String(toolName);
+              const full = prefix ? `${prefix}.${raw}` : raw;
+              if (!isAllowed(full)) throw denied(full);
+              const nextOpts = withSignal(opts);
+              return nextOpts === undefined ? value(raw, input) : value(raw, input, nextOpts);
+            };
+          }
+          return bind(name, value);
+        }
+        if (value && typeof value === 'object') return walk(value, name);
+        return value;
+      },
+      has(_target, prop) {
+        return typeof prop === 'string' && source[prop] !== undefined;
+      },
+      ownKeys() {
+        return Reflect.ownKeys(source).filter((key) => typeof key === 'string');
+      },
+      getOwnPropertyDescriptor() {
+        return { enumerable: true, configurable: true };
+      },
+    });
+  };
+  return walk(registry, '');
 }
 
 /** @deprecated Use `createRegistry()` instead; scheduled for removal in v1.0.0. */

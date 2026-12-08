@@ -1813,3 +1813,107 @@ test('CLI --validate / --dry-run checks syntax without executing code or side ef
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI --allow-tools enforces allowlist across --list-tools, tools.*, tools.call, tools.mcp.*.call, tools.describe, listTools, and callTool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-cli-allow-'));
+  const mockPath = resolve('test/fixtures/mock-mcp-server.mjs');
+  const mockSpec = `mock="${process.execPath}" "${mockPath}"`;
+  const env = { ...process.env, CODEMODE_OUT_DIR: join(dir, 'out') };
+  const runCli = (cliArgs) => new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...cliArgs], { env, windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+
+  try {
+    // 1. --list-tools filters by --allow-tools and returns deterministic binary-sorted order
+    const listed = await runCli(['--mcp', mockSpec, '--plugins', 'gh', '--allow-tools', 'mcp.mock.echo_item,gh.prStatus', '--list-tools']);
+    assert.equal(listed.code, EXIT_CODES.OK);
+    const listedNames = JSON.parse(listed.stdout).tools.map((t) => t.name);
+    assert.deepEqual(listedNames, ['gh.prStatus', 'mcp.mock.echo_item']);
+
+    // 2. Allowed tool works via namespace, tools.call, tools.mcp.mock.call, and callTool; listTools and tools.describe are filtered
+    const allowed = await runCli([
+      '--mcp', mockSpec,
+      '--plugins', 'gh',
+      '--allow-tools', 'mcp.mock.echo_item,gh.prStatus',
+      '-e',
+      `
+        const a = await tools.mcp.mock.echo_item({ id: 1, tag: 'ns' });
+        const b = await tools.call('mcp.mock.echo_item', { id: 2, tag: 'root-call' });
+        const c = await tools.mcp.mock.call('echo_item', { id: 3, tag: 'alias-call' });
+        const d = await callTool('mcp.mock.echo_item', { id: 4, tag: 'scope-call' });
+        const discovered = (await listTools()).map((t) => t.name);
+        const described = tools.describe().map((t) => t.name);
+        return { a, b, c, d, discovered, described };
+      `,
+    ]);
+    assert.equal(allowed.code, EXIT_CODES.OK);
+    const allowedEnv = JSON.parse(allowed.stdout);
+    assert.equal(allowedEnv.ok, true);
+    assert.equal(allowedEnv.result.a.echoed, 1);
+    assert.equal(allowedEnv.result.b.echoed, 2);
+    assert.equal(allowedEnv.result.c.echoed, 3);
+    assert.equal(allowedEnv.result.d.echoed, 4);
+    assert.deepEqual(allowedEnv.result.discovered, ['gh.prStatus', 'mcp.mock.echo_item']);
+    assert.deepEqual(allowedEnv.result.described, ['gh.prStatus']);
+
+    // 3. Denied tool fails across namespace, tools.call, tools.mcp.mock.call, and callTool
+    for (const expr of [
+      'return await tools.mcp.mock.slow_op({ ms: 1 });',
+      'return await tools.call("mcp.mock.slow_op", { ms: 1 });',
+      'return await tools.mcp.mock.call("slow_op", { ms: 1 });',
+      'return await callTool("mcp.mock.slow_op", { ms: 1 });',
+    ]) {
+      const denied = await runCli(['--mcp', mockSpec, '--allow-tools', 'mcp.mock.echo_item', '-e', expr]);
+      assert.equal(denied.code, EXIT_CODES.PROGRAM_ERROR);
+      const envJson = JSON.parse(denied.stdout);
+      assert.equal(envJson.ok, false);
+      assert.equal(envJson.error.kind, 'tool-call');
+      assert.match(envJson.error.message, /not allowed by --allow-tools/);
+    }
+
+    // 4. Explicit empty --allow-tools "" denies everything in CLI mode
+    const emptyDeny = await runCli(['--mcp', mockSpec, '--allow-tools', '', '-e', 'return await tools.mcp.mock.echo_item({ id: 1 });']);
+    assert.equal(emptyDeny.code, EXIT_CODES.PROGRAM_ERROR);
+    const emptyJson = JSON.parse(emptyDeny.stdout);
+    assert.equal(emptyJson.ok, false);
+    assert.match(emptyJson.error.message, /not allowed by --allow-tools/);
+
+    // 5. CLI --timeout-ms propagates AbortSignal into callTool()
+    const timedCall = await runCli([
+      '--mcp', mockSpec,
+      '--timeout-ms', '200',
+      '-e', 'return await callTool("mcp.mock.slow_op", { ms: 5000 });',
+    ]);
+    assert.equal(timedCall.code, EXIT_CODES.TIMEOUT);
+    const timedJson = JSON.parse(timedCall.stdout);
+    assert.equal(timedJson.ok, false);
+    assert.equal(timedJson.timedOut, true);
+
+    // 6. CLI --list-tools honors CODEMODE_CATALOG_TIMEOUT_MS against a hanging upstream
+    const hungSpec = `hung="${process.execPath}" -e "setInterval(() => {}, 10000)"`;
+    const started = Date.now();
+    const hungListed = await new Promise((resolveRun) => {
+      const child = spawn(
+        process.execPath,
+        [RUNNER, '--mcp', hungSpec, '--list-tools'],
+        { env: { ...env, CODEMODE_CATALOG_TIMEOUT_MS: '300' }, windowsHide: true },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(hungListed.code, EXIT_CODES.OK);
+    assert.deepEqual(JSON.parse(hungListed.stdout).tools, []);
+    assert.ok(elapsed < 5000, `expected --list-tools to time out near 300ms, took ${elapsed}ms`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

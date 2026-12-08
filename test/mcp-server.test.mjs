@@ -7,6 +7,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 
+import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from '../src/mcp-server.mjs';
+
 const RUNNER = resolve('src/run.mjs');
 const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
 const MODERN_MOCK = resolve('test/fixtures/modern-only-mcp-server.mjs');
@@ -832,6 +834,47 @@ test('ensureCatalog returns deterministic binary-sorted order regardless of upst
     assert.deepEqual(namesAZ, expectedSorted);
   } finally {
     await Promise.allSettled([srvZetaFirst?.close(), srvAlphaFirst?.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseCatalogTimeoutMs validates positive integers and falls back to default', () => {
+  assert.equal(parseCatalogTimeoutMs(undefined), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs(''), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('   '), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('2500'), 2500);
+  assert.equal(parseCatalogTimeoutMs('0'), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('-10'), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('12.5'), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('abc'), DEFAULT_CATALOG_TIMEOUT_MS);
+  assert.equal(parseCatalogTimeoutMs('9999999'), DEFAULT_CATALOG_TIMEOUT_MS);
+});
+
+test('serve-mcp clarifies await listTools() and cuts off hanging upstreams via CODEMODE_CATALOG_TIMEOUT_MS', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-unavail-'));
+  const hungSpec = `hung="${process.execPath}" -e "setInterval(() => {}, 10000)"`;
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', hungSpec],
+    { CODEMODE_OUT_DIR: join(dir, 'out'), CODEMODE_CATALOG_TIMEOUT_MS: '300' },
+  );
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    const runCodeDesc = listed.result.tools[0].description;
+    assert.match(runCodeDesc, /await listTools\(/);
+
+    const started = Date.now();
+    const res = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'list_tools',
+      arguments: {},
+    }).promise;
+    const elapsed = Date.now() - started;
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.deepEqual(payload.tools, []);
+    assert.deepEqual(payload.unavailable, ['hung']);
+    assert.ok(elapsed < 4000, `expected catalog timeout near 300ms, took ${elapsed}ms`);
+  } finally {
+    await srv.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

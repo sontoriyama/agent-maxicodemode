@@ -839,7 +839,7 @@ export function createMcpBridge(servers = {}, opts) {
 
   const namespace = Object.freeze(serverProxies);
 
-  async function listAll(filter) {
+  async function listAll(filter, callOpts) {
     const needle = filter ? String(filter).toLowerCase() : null;
     const allAliases = Object.keys(configs);
     const matchingPrefix = needle
@@ -854,7 +854,7 @@ export function createMcpBridge(servers = {}, opts) {
     const aliasesToQuery = matchingPrefix.length > 0 ? matchingPrefix : allAliases;
 
     const settled = await Promise.allSettled(
-      aliasesToQuery.map((alias) => getClient(alias).listTools()),
+      aliasesToQuery.map((alias) => getClient(alias).listTools(callOpts)),
     );
     const results = [];
     for (let i = 0; i < settled.length; i++) {

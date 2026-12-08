@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-08
+
+Patch release closing `--allow-tools` enforcement across CLI and `--list-tools`, unifying `await listTools()` / `await callTool()` across CLI and `--serve-mcp`, and hardening cold-start MCP catalog discovery.
+
+### Fixed
+
+- **`--allow-tools` ignored in CLI mode and `--list-tools` (`src/run.mjs`, `src/tools.mjs`, `src/mcp-server.mjs`):** Moved `makeAllowMatcher` and `createScopedTools` to `src/tools.mjs` (re-exported from `src/mcp-server.mjs` for compatibility) and enforced `--allow-tools` consistently across CLI program runs (`-e`, `-`, `<program.mjs>`), `--list-tools`, and `--serve-mcp`. Also fixed `tools.describe()` to filter by `--allow-tools` and `tools.mcp.<alias>.call(tool, args)` to check the full `mcp.<alias>.<tool>` name instead of the unprefixed raw tool name.
+- **Cold-start empty catalog timeouts in `--serve-mcp` and CLI (`src/mcp-server.mjs`, `src/run.mjs`):** Raised the default upstream catalog discovery timeout from `5000 ms` to `15000 ms` (configurable via `CODEMODE_CATALOG_TIMEOUT_MS` across both `--serve-mcp` and CLI `--list-tools`/`listTools()`) so cold-starting `npx`/stdio upstreams do not silently time out into an empty catalog, and included sorted `unavailable` aliases in `list_tools` responses whenever an upstream fails discovery.
+- **Timeout vs. abort race in `executeProgram` (`src/executor.mjs`, `src/run.mjs`):** Propagated the CLI `--timeout-ms` `AbortSignal` into `tools.*`, `listTools()`, and `callTool()` (matching `--serve-mcp`), and ensured `ExecutionTimeoutError` takes precedence over a secondary `ToolCallError('aborted')` when a timeout aborts an in-flight tool call so `timedOut: true` and exit code `124` are preserved reliably.
+
+### Improved
+
+- **CLI / `--serve-mcp` scope & ordering parity (`src/run.mjs`, `src/mcp-client.mjs`):** Wired `await listTools(filter)` and `await callTool(name, input, opts)` into CLI execution scope (respecting `--allow-tools` and deterministic binary sort order), and accepted optional `callOpts` (`{ timeout, signal }`) in `mcpBridge.listAll(filter, callOpts)`.
+- **Explicit `await listTools()` ergonomics (`src/mcp-server.mjs`, `README.md`, `SKILL.md`, `skills/*/SKILL.md`):** Documented `await listTools(filter)` and `await callTool(name, args)` in MCP server instructions, `run_code` tool descriptions, `README.md`, and packaged skills so first-time callers do not forget `await`. Updated `--help` usage lines and exit-code summaries in packaged skills.
+
 ## [0.9.0] - 2026-12-08
 
 Hardening & additive minor release sealing the CLI output/exit contract, making `executeProgram` concurrency-safe as a library, unifying `spill.read()` with paginated `read_spill`, and adding `--validate` / `--dry-run` for CI.

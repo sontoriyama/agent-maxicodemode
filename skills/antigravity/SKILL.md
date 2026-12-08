@@ -56,9 +56,9 @@ mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me",
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
-Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`.  
+Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.  
 Envelope: `ok`, `version`, `result`; when stdout is truncated it also carries `spill.path`.  
-Exit codes: `0` ran (`ok: true`), `1` program threw (`ok: false`), `2` bad usage (nothing runs, no spill).
+Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
 
 ## Rules
 

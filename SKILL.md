@@ -46,7 +46,7 @@ mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me",
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
-Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`.
+Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.
 
 ## Hosts with MCP support
 

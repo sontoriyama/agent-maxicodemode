@@ -9,14 +9,16 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, runMcpServer } from './mcp-server.mjs';
+import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
+import { mergeSignals } from './core.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
-import { createRegistry } from './tools.mjs';
+import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
   boundOutput,
   createSpillHelper,
   DEFAULT_MAX_CHARS,
   executeProgram,
+  ExecutionTimeoutError,
   formatBoundedEnvelope,
   parseMaxChars,
   resolveOutDirConfig,
@@ -292,10 +294,10 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
+    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --version|-v',
@@ -457,11 +459,19 @@ async function main() {
     return;
   }
 
+  const compareBinary = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const isAllowed = makeAllowMatcher(opts.allowTools);
+
   if (opts.mode === 'list-tools') {
     try {
       const staticTools = registry.describe(opts.listFilter);
-      const mcpTools = mcpBridge ? await mcpBridge.listAll(opts.listFilter) : [];
-      console.log(safeJsonStringify({ tools: [...staticTools, ...mcpTools] }, 2));
+      const mcpTools = mcpBridge
+        ? await mcpBridge.listAll(opts.listFilter, { timeout: parseCatalogTimeoutMs() })
+        : [];
+      const visible = [...staticTools, ...mcpTools]
+        .filter((entry) => isAllowed(entry.name))
+        .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
+      console.log(safeJsonStringify({ tools: visible }, 2));
     } catch (e) {
       console.error(`[codemode] list-tools-failed: ${e instanceof Error ? e.message : String(e)}`);
       process.exitCode = EXIT_CODES.PROGRAM_ERROR;
@@ -525,15 +535,44 @@ async function main() {
     stderrWrite(`[codemode] ignored post-run process.exit(${rendered})\n`);
   };
 
+  const cliController = new AbortController();
+  const scopedRegistry = createScopedTools(registry, { signal: cliController.signal, isAllowed });
+  const cliListTools = async (filter) => {
+    const staticTools = registry.describe(filter);
+    const mcpTools = mcpBridge
+      ? await mcpBridge.listAll(filter, { timeout: parseCatalogTimeoutMs(), signal: cliController.signal })
+      : [];
+    return [...staticTools, ...mcpTools]
+      .filter((entry) => isAllowed(entry.name))
+      .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')))
+      .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+  };
+  const cliCallTool = async (name, input, callOpts) => {
+    const toolName = String(name);
+    if (!isAllowed(toolName)) {
+      throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
+    }
+    return registry.call(toolName, input ?? {}, {
+      ...(callOpts ?? {}),
+      signal: mergeSignals(cliController.signal, callOpts?.signal),
+    });
+  };
+
   let outcome;
+  let cliTimeoutTimer = null;
   try {
+    if (Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0) {
+      cliTimeoutTimer = setTimeout(() => {
+        cliController.abort(new ExecutionTimeoutError(opts.timeoutMs, programLabel));
+      }, opts.timeoutMs);
+    }
     try {
       outcome = await executeProgram({
         mode: opts.mode === 'file' ? 'file' : 'code',
         source,
         programPath: opts.programPath,
         args,
-        registry,
+        registry: scopedRegistry,
         spill: createSpillHelper(outConfig),
         outDir: outConfig,
         alwaysSpill: opts.alwaysSpill,
@@ -542,11 +581,15 @@ async function main() {
         version: VERSION,
         maxChars,
         timeoutMs: opts.timeoutMs,
+        signal: cliController.signal,
+        listTools: cliListTools,
+        callTool: cliCallTool,
         isolateProcess: true,
         emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
         sourceError,
       });
     } finally {
+      if (cliTimeoutTimer) clearTimeout(cliTimeoutTimer);
       await mcpBridge?.closeAll();
     }
 

@@ -647,7 +647,10 @@ export async function executeProgram({
     });
   } catch (e) {
     failed = true;
-    errorPayload = normalizeError(e);
+    const effectiveError = controller.signal.aborted && controller.signal.reason instanceof ExecutionTimeoutError
+      ? controller.signal.reason
+      : e;
+    errorPayload = normalizeError(effectiveError);
   } finally {
     ctx.finished = true;
     if (timer) clearTimeout(timer);

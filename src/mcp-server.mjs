@@ -6,24 +6,34 @@
 import { createInterface } from 'node:readline';
 import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
-import { ToolCallError } from './tools.mjs';
+import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+
+export { createScopedTools, makeAllowMatcher };
 
 const MODERN_VERSION = '2026-07-28';
 const LEGACY_VERSIONS = ['2025-11-25', '2024-11-05'];
 const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 export const DEFAULT_CATALOG_LIMIT_CHARS = 6000;
 export const MAX_CATALOG_LIMIT_CHARS = 1_000_000;
-const CATALOG_TIMEOUT_MS = 5000;
+export const DEFAULT_CATALOG_TIMEOUT_MS = 15000;
 const FAILURE_BACKOFF_MS = 10000;
 export const DEFAULT_RUN_TIMEOUT_MS = 120000;
 const MAX_RUN_TIMEOUT_MS = 600000;
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 
+export function parseCatalogTimeoutMs(raw = process.env.CODEMODE_CATALOG_TIMEOUT_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_CATALOG_TIMEOUT_MS;
+  }
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_RUN_TIMEOUT_MS ? n : DEFAULT_CATALOG_TIMEOUT_MS;
+}
+
 const SERVER_NAME = 'mcp-code-mode';
 const SERVER_INSTRUCTIONS = [
   'Code-mode runner: call run_code with { code, args? } to execute JavaScript in a local Node process',
   '(not a sandbox). Inside the program use tools.<ns>.<tool>(input, opts), args, mapBounded(items, n, fn),',
-  'execTool, execJson, listTools(filter) and callTool(name, args). Return a value and log with console.log;',
+  'execTool, execJson, await listTools(filter) and await callTool(name, args). Return a value and log with console.log;',
   'the envelope carries result, logs and, when too large, spill.path. Use read_spill only to page spilled text.',
 ].join(' ');
 
@@ -38,65 +48,6 @@ function clip(text, max) {
 
 function compareBinary(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-export function makeAllowMatcher(allowTools) {
-  if (allowTools === null || allowTools === undefined) return () => true;
-  const entries = Array.isArray(allowTools) ? allowTools.map((e) => String(e).trim()).filter(Boolean) : [];
-  // An explicit but empty allow-list means "allow nothing", never "allow all".
-  // Only an absent flag (null/undefined) keeps the filter disabled.
-  if (entries.length === 0) return () => false;
-  const exact = new Set();
-  const prefixes = [];
-  for (const entry of entries) {
-    if (entry.endsWith('*')) prefixes.push(entry.slice(0, -1));
-    else exact.add(entry);
-  }
-  return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
-}
-
-export function createScopedTools(registry, { signal, isAllowed = () => true } = {}) {
-  const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
-  const bind = (name, fn) => (input = {}, opts) => {
-    if (!isAllowed(name)) throw denied(name);
-    return fn(input, { ...(opts ?? {}), signal: mergeSignals(signal, opts?.signal) });
-  };
-  // Wrap over a fresh, extensible target: the real registry is frozen, and a
-  // Proxy over non-configurable properties must return the exact same value.
-  const walk = (source, prefix) => {
-    const target = Object.create(null);
-    return new Proxy(target, {
-      get(_target, prop) {
-        if (typeof prop !== 'string') return undefined;
-        if (prop === 'then' || prop === 'toJSON' || prop === '$$typeof') return undefined;
-        const value = source[prop];
-        const name = prefix ? `${prefix}.${prop}` : prop;
-        if (typeof value === 'function') {
-          if (prop === 'describe') return value;
-          if (prop === 'call') {
-            return (toolName, input, opts) => {
-              const tool = String(toolName);
-              if (!isAllowed(tool)) throw denied(tool);
-              return value(tool, input, { ...(opts ?? {}), signal: mergeSignals(signal, opts?.signal) });
-            };
-          }
-          return bind(name, value);
-        }
-        if (value && typeof value === 'object') return walk(value, name);
-        return value;
-      },
-      has(_target, prop) {
-        return typeof prop === 'string' && source[prop] !== undefined;
-      },
-      ownKeys() {
-        return Reflect.ownKeys(source).filter((key) => typeof key === 'string');
-      },
-      getOwnPropertyDescriptor() {
-        return { enumerable: true, configurable: true };
-      },
-    });
-  };
-  return walk(registry, '');
 }
 
 function schemaRunCode() {
@@ -283,13 +234,14 @@ export async function runMcpServer({
   async function refreshCatalog() {
     const aliases = mcpBridge ? mcpBridge.aliases : [];
     const now = Date.now();
+    const catalogTimeoutMs = parseCatalogTimeoutMs();
     const pending = [];
     for (const alias of aliases) {
       const failedAt = aliasFailures.get(alias);
       if (failedAt !== undefined && now - failedAt < FAILURE_BACKOFF_MS) continue;
       pending.push((async () => {
         try {
-          const tools = await mcpBridge.getClient(alias).listTools({ timeout: CATALOG_TIMEOUT_MS });
+          const tools = await mcpBridge.getClient(alias).listTools({ timeout: catalogTimeoutMs });
           aliasTools.set(alias, tools);
           aliasFailures.delete(alias);
         } catch {
@@ -339,7 +291,7 @@ export async function runMcpServer({
   async function wireTools() {
     const base = [
       'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
-      'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), listTools(filter), callTool(name, args, opts).',
+      'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), await listTools(filter), await callTool(name, args, opts).',
       'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
     ].join('\n');
 
@@ -352,7 +304,7 @@ export async function runMcpServer({
         {
           name: 'run_code',
           title: 'Run a code-mode program',
-          description: `${base}\nUpstream tools are not embedded (--catalog-limit 0); call list_tools or listTools() inside run_code to discover callable tools.`,
+          description: `${base}\nUpstream tools are not embedded (--catalog-limit 0); call list_tools or await listTools() inside run_code to discover callable tools.`,
           inputSchema: schemaRunCode(),
         },
         {
@@ -376,7 +328,8 @@ export async function runMcpServer({
     const header = '\nTool catalog (hint, not a limit — listTools()/callTool() work for anything reachable):\n';
     const partialHeader = '\nTool catalog (partial — call list_tools for the rest):\n';
     const unavailable = (mcpBridge ? mcpBridge.aliases : [])
-      .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias));
+      .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
+      .sort(compareBinary);
     const failureNote = unavailable.length > 0
       ? `\nUnavailable upstreams: ${unavailable.join(', ')} (retried with backoff).`
       : '';
@@ -533,7 +486,13 @@ export async function runMcpServer({
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))
         : entries;
-      return toolText(id, JSON.stringify({ tools: filtered }));
+      const unavailable = (mcpBridge ? mcpBridge.aliases : [])
+        .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
+        .sort(compareBinary);
+      return toolText(id, JSON.stringify({
+        tools: filtered,
+        ...(unavailable.length > 0 ? { unavailable } : {}),
+      }));
     }
     return fail(id, -32602, `Unknown tool: ${name}`);
   }
