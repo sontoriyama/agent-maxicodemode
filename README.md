@@ -171,7 +171,7 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 | **Claude Code (`>= v2.1.323`)** | **Catalog collapse (`--serve-mcp`)** | Native experimental Code Mode trims tool *output*, not the upstream tool *catalog*. Use native Code Mode for output trimming; use `mcp-code-mode --serve-mcp --catalog-limit 0` when collapsing large upstream MCP catalogs. |
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
-| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI queries. |
+| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial (3 wins)** | Keep local file reads/searches/edits on native tools; use `mcp-code-mode` for: (1) batching `>= 4` external CLI (`gh`, `engram`) or stdio MCP queries into 1 turn via `mapBounded`, (2) protecting context with bounded stdout + lossless `spill.read()`, and (3) collapsing heavy upstream stdio MCP catalogs into 3 static tools (`--serve-mcp --catalog-limit 0`). |
 | **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
 
 ---

@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-08
+
+Strictly additive docs patch release — details the three concrete Antigravity wins in `README.md` (`Harness Fit`).
+
+### Docs
+
+- **Antigravity fit details (`README.md`):** Expanded the Antigravity row in `Harness Fit` to specify the three concrete wins (batching `>= 4` external CLI/stdio MCP queries in 1 turn via `mapBounded`, bounded stdout + lossless `spill.read()`, and collapsing heavy upstream stdio MCP catalogs with `--serve-mcp --catalog-limit 0`) while keeping local file operations on native parallel tools.
+
 ## [0.8.1] - 2026-12-08
 
 Strictly additive patch release — expands `--print-skill` targets, adds the Antigravity skill + recipe, and documents stateless `2026-07-28` `_meta` requirements.
