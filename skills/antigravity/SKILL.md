@@ -46,13 +46,13 @@ mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
-Program scope: `tools`, `args`, `mapBounded`, `execTool`, `execJson`, `spill`.  
+Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`.  
 Envelope: `ok`, `version`, `result`; when stdout is truncated it also carries `spill.path`.  
 Exit codes: `0` ran (`ok: true`), `1` program threw (`ok: false`), `2` bad usage (nothing runs, no spill).
 
 ## Rules
 
-1. Prefer `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk.
+1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline — pipe multiline snippets via `stdin` (`@' ... '@ | mcp-code-mode -`).
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` into every tool call so a failure cancels in-flight work.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. Keep programs strictly read-only: writes and external side effects (comment, push, merge, delete) belong in explicit visible tool calls.

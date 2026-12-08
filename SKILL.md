@@ -45,6 +45,8 @@ mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
+Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`.
+
 ## Hosts with MCP support
 
 Instead of the CLI, register the runner as one stdio MCP server; it exposes `run_code` (batch anything in one turn), `read_spill` (paginated follow-up) and, only when the catalog overflows, `list_tools`:
@@ -64,7 +66,7 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 
 ## Rules
 
-1. Prefer `-e` / `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk.
+1. Prefer `-e` (single-line) or `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline — pipe multiline snippets via `stdin` (`-`) instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.

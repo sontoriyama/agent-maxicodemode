@@ -74,7 +74,23 @@ function extractErrorDetail(err, cmd) {
   return (detail || `${cmd} failed`) + suffix;
 }
 
-export async function execTool(toolName, cmd, args, { timeout = 180000, signal } = {}) {
+export async function execTool(toolName, cmd, args, opts) {
+  const safeToolName = typeof toolName === 'string' && toolName.trim() ? toolName : 'execTool';
+  if (
+    typeof toolName !== 'string'
+    || !toolName.trim()
+    || typeof cmd !== 'string'
+    || !cmd.trim()
+    || !Array.isArray(args)
+    || !args.every((a) => typeof a === 'string')
+    || (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts)))
+  ) {
+    throw new ToolCallError(
+      safeToolName,
+      'expected signature: execTool(toolName, cmd, args: string[], opts?) — e.g. execJson("gh.repo", "gh", ["api", "repos/owner/name"], { signal })',
+    );
+  }
+  const { timeout = 180000, signal } = opts ?? {};
   try {
     const { stdout } = await execFileAsync(cmd, args, {
       encoding: 'utf8',

@@ -11,7 +11,7 @@ Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossles
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
-> **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client.
+> **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, agents that already lazy-load MCP schemas (e.g. **Antigravity**) needing 1-turn batched external CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and CI/cron scripts that need a zero-dep stdio MCP batch client.
 >
 > **When NOT to use it:** If your harness already ships full native Code Mode with deferred MCP catalogs (`pi`, `pig`), use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
 >
@@ -99,7 +99,7 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 
 ## CLI Quick Start
 
-*Shell note: examples below use POSIX / PowerShell single quotes; on Windows `cmd.exe`, use double quotes or `--stdin`.*
+*Shell note: examples below use POSIX single quotes; on Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline — pipe multiline snippets via `stdin` (`-`, e.g. in PowerShell: `@' ... '@ | mcp-code-mode -`) or keep `-e` single-line.*
 
 ```bash
 # 1. Batch async work with mapBounded (use --always-spill to persist small outputs for spill.read())
@@ -171,7 +171,7 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 | **Claude Code (`>= v2.1.323`)** | **Catalog collapse (`--serve-mcp`)** | Native experimental Code Mode trims tool *output*, not the upstream tool *catalog*. Use native Code Mode for output trimming; use `mcp-code-mode --serve-mcp --catalog-limit 0` when collapsing large upstream MCP catalogs. |
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
-| **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial (3 wins)** | Keep local file reads/searches/edits on native tools; use `mcp-code-mode` for: (1) batching `>= 4` external CLI (`gh`, `engram`) or stdio MCP queries into 1 turn via `mapBounded`, (2) protecting context with bounded stdout + lossless `spill.read()`, and (3) collapsing heavy upstream stdio MCP catalogs into 3 static tools (`--serve-mcp --catalog-limit 0`). |
+| **Harnesses with parallel native file tools & lazy MCP loading** (e.g. Antigravity) | **Partial (CLI batching)** | Keep local file reads/searches/edits on native tools (and note that lazy-loading harnesses do not suffer eager MCP schema bloat). Use `mcp-code-mode` in CLI mode for: (1) batching `>= 4` external CLI (`gh`, `engram`), API, or stdio MCP queries into 1 turn via `mapBounded`, and (2) filtering large payloads in Node with bounded stdout + lossless `spill.read()`. |
 | **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
 
 ---

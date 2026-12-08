@@ -204,7 +204,15 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
-  if (opts.mode === 'code' || opts.mode === 'stdin') {
+  if (opts.mode === 'code') {
+    if (typeof opts.code !== 'string' || opts.code.trim() === '') {
+      throw new Error('--code / -e requires a non-empty code string (on Windows, npm .cmd shims truncate multiline -e; pipe via stdin with "-" instead)');
+    }
+    if (positional.length > 0) opts.argsJson = positional[0];
+    return opts;
+  }
+
+  if (opts.mode === 'stdin') {
     if (positional.length > 0) opts.argsJson = positional[0];
     return opts;
   }

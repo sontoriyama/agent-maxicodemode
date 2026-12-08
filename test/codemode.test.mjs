@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { ensureOutDir, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
-import { clampConcurrency, createManifestTools, createRegistry, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
+import { clampConcurrency, createManifestTools, createRegistry, execJson, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1046,4 +1046,53 @@ test('--catalog-limit and CODEMODE_CATALOG_LIMIT validate strictly and follow CL
       return true;
     },
   );
+});
+
+test('empty or whitespace-only --code/-e fails fast with exit 2 and Windows stdin hint', async () => {
+  for (const argv of [['-e', ''], ['-e', '   \n\t  '], ['--code', ''], ['--code=']]) {
+    assert.throws(() => parseCliArgs(argv, {}), /non-empty code string/i);
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, ...argv]),
+      (err) => {
+        assert.equal(err.code, 2);
+        assert.match(err.stderr, /non-empty code string/i);
+        assert.match(err.stderr, /stdin/i);
+        assert.equal(err.stdout, '');
+        return true;
+      },
+    );
+  }
+});
+
+test('execTool and execJson fail with clear signature ToolCallError on invalid args and tolerate opts=null', async () => {
+  for (const badCall of [
+    () => execTool('gh', ['--version']),
+    () => execJson('gh', ['api', 'repos/sontoriyama/mcp-code-mode']),
+    () => execTool('', 'node', ['-v']),
+    () => execTool('   ', 'node', ['-v']),
+    () => execTool('test.node', '', ['-v']),
+    () => execTool('test.node', '   ', ['-v']),
+    () => execTool('test.node', 'node'),
+    () => execTool('test.node', 'node', '-v'),
+    () => execTool('test.node', 'node', ['-v', undefined]),
+    () => execTool('test.node', 'node', ['-v'], 'bad-opts'),
+  ]) {
+    await assert.rejects(badCall, (err) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.match(err.message, /expected signature:.*toolName, cmd, args/i);
+      return true;
+    });
+  }
+
+  await assert.rejects(
+    () => execTool('   ', 'node', ['-v']),
+    (err) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.equal(err.toolName, 'execTool');
+      return true;
+    },
+  );
+
+  const out = await execTool('test.node', process.execPath, ['-v'], null);
+  assert.match(out.trim(), /^v\d+\./);
 });

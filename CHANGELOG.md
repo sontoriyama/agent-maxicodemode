@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-08
+
+Strictly additive patch release — eliminates two real-world Windows/CLI ergonomics footguns found during live dogfooding and clarifies README positioning for lazy-loading MCP harnesses.
+
+### Fixed & Improved
+
+- **Fail fast on empty/whitespace `--code` / `-e` (`src/run.mjs`):** Empty or whitespace-only inline snippets now exit with code `2` and an actionable Windows hint instead of silently running an empty body and returning `ok: true, result: null` when npm's `.cmd` shim truncates multiline `-e` at the first newline.
+- **Explicit `execTool` / `execJson` argument validation (`src/core.mjs`):** Calling `execTool` or `execJson` with missing `toolName` or invalid `cmd`/`args`/`opts` now throws a `ToolCallError` stating the exact signature `execTool(toolName, cmd, args: string[], opts?)` (while tolerating `opts = null`) instead of Node's generic `ERR_INVALID_ARG_TYPE`.
+
+### Docs
+
+- **Skills (`SKILL.md`, `skills/antigravity/SKILL.md`, `skills/commandcode/SKILL.md`):** Documented exact `execTool(toolName, cmd, args, { timeout, signal })` / `execJson(...)` signatures and the Windows multiline `-e` -> `stdin` (`-`) rule.
+- **README (`README.md`):** Corrected the Windows shell note to cover PowerShell + npm `.cmd` shim multiline truncation, and refined the *Who this is for* / *Harness Fit* copy for harnesses that already lazy-load MCP tool schemas (e.g. Antigravity).
+
 ## [0.8.2] - 2026-12-08
 
 Strictly additive docs patch release — details the three concrete Antigravity wins in `README.md` (`Harness Fit`).
