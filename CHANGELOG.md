@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-08
+
+Patch release fixing child-process orphan leaks on `run_code` timeout, adding automatic spill retention/GC, and fixing broken `gh` plugin examples and Windows PowerShell skill installation docs.
+
+### Fixed
+
+- **Timeout/abort propagation to `mapBounded`, `execTool`, and `execJson` (`src/core.mjs`, `src/executor.mjs`):** `mapBounded(items, concurrency, fn, opts)` now accepts `{ signal }` and aborts/rejects when the parent signal fires; `executeProgram` binds its run `AbortController.signal` into `mapBounded`, `execTool`, `execJson`, and `scope.signal` (preserving strict `opts` validation), preventing orphaned child processes when `run_code` times out or is cancelled.
+- **Broken `tools.gh.prs` examples (`SKILL.md`, `skills/antigravity/SKILL.md`, `skills/commandcode/SKILL.md`):** Replaced nonexistent `tools.gh.prs({ limit: 10 })` with the real `tools.gh.searchPRs({ author: "@me", limit: 10 })` API.
+
+### Added
+
+- **Automatic spill retention / GC (`src/spill.mjs`, `src/executor.mjs`):** Added `pruneSpillDir` with `CODEMODE_SPILL_MAX_FILES` (default `50`, `0` = unlimited) and `CODEMODE_SPILL_TTL_MS` (default `604800000` / 7 days, `0` = no expiry). Runs best-effort after spill writes, only touches regular spill-named `.json` files inside `CODEMODE_OUT_DIR` (never symlinks or unrelated JSON files), and reserves a slot for the kept spill file.
+- **Regression tests (`test/codemode.test.mjs`):** Added tests for `mapBounded` parent-signal abort, `executeProgram` timeout killing `mapBounded` and direct `execTool` children without orphans, `pruneSpillDir` count/TTL/keepPath/unrelated-file safety, and YAML frontmatter + real plugin API validation across all packaged `SKILL.md` files.
+
+### Docs
+
+- **Windows PowerShell skill installation (`README.md`, `skills/antigravity/SKILL.md`, `docs/recipes.md`):** Documented UTF-8 without BOM (`Out-File -Encoding utf8NoBOM` in PowerShell 7+ or `cmd /c` in PowerShell 5.1) instead of `>` (UTF-16LE) or PowerShell 5.1 `Out-File -Encoding utf8` (UTF-8 BOM) so YAML frontmatter stays valid.
+
 ## [0.8.3] - 2026-12-08
 
 Strictly additive patch release — eliminates two real-world Windows/CLI ergonomics footguns found during live dogfooding and clarifies README positioning for lazy-loading MCP harnesses.

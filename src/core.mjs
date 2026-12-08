@@ -124,13 +124,26 @@ export function clampConcurrency(concurrency, fallback = 4) {
   return Math.min(Math.floor(n), MAX_CONCURRENCY);
 }
 
-export async function mapBounded(items, concurrency, fn) {
+export async function mapBounded(items, concurrency, fn, opts) {
   if (!Array.isArray(items)) {
     throw new TypeError('mapBounded: items must be an array');
   }
   const limit = clampConcurrency(concurrency, 4);
   const results = new Array(items.length);
   const controller = new AbortController();
+  const parentSignal = opts?.signal;
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(parentSignal.reason ?? new Error('aborted'));
+    }
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      throw controller.signal.reason;
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
   let next = 0;
 
   async function worker() {
@@ -145,7 +158,14 @@ export async function mapBounded(items, concurrency, fn) {
     }
   }
 
-  const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
-  await Promise.all(workers);
-  return results;
+  try {
+    const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
+    await Promise.all(workers);
+    if (parentSignal?.aborted) {
+      throw controller.signal.reason ?? parentSignal.reason ?? new Error('aborted');
+    }
+    return results;
+  } finally {
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+  }
 }

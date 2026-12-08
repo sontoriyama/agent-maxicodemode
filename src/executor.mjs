@@ -7,9 +7,11 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
+import { mergeSignals } from './core.mjs';
 import {
   ensureOutDir,
   normalizeOutConfig,
+  pruneSpillDir,
   resolveOutDirConfig,
   resolveSpillTarget,
   SpillSecurityError,
@@ -182,9 +184,9 @@ async function executeSourceCode(code, scope) {
   return fn(
     scope.tools,
     scope.args,
-    mapBounded,
-    execTool,
-    execJson,
+    scope.mapBounded ?? mapBounded,
+    scope.execTool ?? execTool,
+    scope.execJson ?? execJson,
     scope.spill,
     scope.listTools,
     scope.callTool,
@@ -250,12 +252,43 @@ export async function executeProgram({
     timer.unref?.();
   }
 
+  const runSignal = controller.signal;
+  const withRunSignal = (opts) => (
+    opts === undefined || opts === null
+      ? { signal: runSignal }
+      : typeof opts === 'object' && !Array.isArray(opts)
+        ? { ...opts, signal: mergeSignals(runSignal, opts.signal) }
+        : opts
+  );
+  const scopedMapBounded = (items, concurrency, fn, opts) => mapBounded(
+    items,
+    concurrency,
+    fn,
+    withRunSignal(opts),
+  );
+  const scopedExecTool = (toolName, cmd, cmdArgs, opts) => execTool(
+    toolName,
+    cmd,
+    cmdArgs,
+    withRunSignal(opts),
+  );
+  const scopedExecJson = (toolName, cmd, cmdArgs, opts) => execJson(
+    toolName,
+    cmd,
+    cmdArgs,
+    withRunSignal(opts),
+  );
+
   const scope = {
     tools: registry,
     args,
     spill,
     listTools,
     callTool,
+    mapBounded: scopedMapBounded,
+    execTool: scopedExecTool,
+    execJson: scopedExecJson,
+    signal: runSignal,
   };
 
   try {
@@ -350,6 +383,11 @@ export async function executeProgram({
         serialized = serialize(outPath);
       }
       writeFileSync(outPath, serialized.text, { mode: 0o600, flag: 'wx' });
+      try {
+        pruneSpillDir(outConfig, { keepPath: outPath });
+      } catch {
+        // Best-effort retention cleanup; never fail a completed run.
+      }
     } catch (e) {
       if (e instanceof SpillSecurityError) throw e;
       spillError = e?.code || (e instanceof Error ? e.message : String(e));

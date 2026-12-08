@@ -221,7 +221,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~502-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
-- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_MCP_VERBOSE` (`1`).
+- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_MCP_VERBOSE` (`1`).
 
 Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries `spill.path`, so the next turn can filter the full file without parsing stderr. Small outputs do not touch disk unless `--always-spill` is passed. Exit codes: `0` program ran (`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing runs, no spill).
 
@@ -253,6 +253,16 @@ mcp-code-mode --print-skill commandcode > ~/.commandcode/skills/mcp-code-mode/SK
 mkdir -p ~/.pig/agent/skills/mcp-code-mode
 mcp-code-mode --print-skill pig > ~/.pig/agent/skills/mcp-code-mode/SKILL.md
 ```
+
+> **Windows PowerShell note:** Avoid `>` in Windows PowerShell 5.1 (writes UTF-16LE) and `Out-File -Encoding utf8` in 5.1 (writes a UTF-8 BOM that breaks strict `---` frontmatter parsers). Use `Out-File -Encoding utf8NoBOM` in PowerShell 7+, or `cmd /c` in PowerShell 5.1:
+>
+> ```powershell
+> New-Item -ItemType Directory -Force "$HOME/.gemini/skills/mcp-code-mode" | Out-Null
+> # PowerShell 7+:
+> mcp-code-mode --print-skill antigravity | Out-File -Encoding utf8NoBOM "$HOME/.gemini/skills/mcp-code-mode/SKILL.md"
+> # Windows PowerShell 5.1 (UTF-8 without BOM):
+> cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\mcp-code-mode\SKILL.md"
+> ```
 
 ## Credits
 

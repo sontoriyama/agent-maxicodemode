@@ -39,7 +39,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4]}'
 
 # 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0)
-mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
+mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Follow-up filter on the latest spilled output without re-running tools
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
@@ -70,4 +70,4 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.
-5. By default spills are stored outside your repo in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` only when truncated (or with `--always-spill`).
+5. By default spills are stored outside your repo in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` only when truncated (or with `--always-spill`) and pruned automatically (`CODEMODE_SPILL_MAX_FILES=50`, `CODEMODE_SPILL_TTL_MS=604800000`; set either to `0` to disable).

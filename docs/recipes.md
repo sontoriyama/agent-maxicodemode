@@ -165,6 +165,16 @@ mkdir -p ~/.gemini/skills/mcp-code-mode
 mcp-code-mode --print-skill antigravity > ~/.gemini/skills/mcp-code-mode/SKILL.md
 ```
 
+On Windows, avoid `>` (UTF-16LE) and `Out-File -Encoding utf8` (UTF-8 BOM) in PowerShell 5.1 — write UTF-8 without BOM instead:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME/.gemini/skills/mcp-code-mode" | Out-Null
+# PowerShell 7+:
+mcp-code-mode --print-skill antigravity | Out-File -Encoding utf8NoBOM "$HOME/.gemini/skills/mcp-code-mode/SKILL.md"
+# Windows PowerShell 5.1:
+cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\mcp-code-mode\SKILL.md"
+```
+
 ---
 
 ## Custom MCP clients (stateless `2026-07-28` `_meta` requirement)

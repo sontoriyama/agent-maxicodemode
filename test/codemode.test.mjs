@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
-import { ensureOutDir, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
-import { clampConcurrency, createManifestTools, createRegistry, execJson, execTool, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
+import { ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
+import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir } from '../src/spill.mjs';
+import { clampConcurrency, createManifestTools, createRegistry, engram, execJson, execTool, gh, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1095,4 +1096,167 @@ test('execTool and execJson fail with clear signature ToolCallError on invalid a
 
   const out = await execTool('test.node', process.execPath, ['-v'], null);
   assert.match(out.trim(), /^v\d+\./);
+});
+
+test('mapBounded propagates parent signal abort to worker signals and stops scheduling', async () => {
+  const parent = new AbortController();
+  let sawAbort = false;
+  let started = 0;
+
+  await assert.rejects(
+    () => mapBounded([1, 2, 3, 4], 1, async (_item, _idx, signal) => {
+      started += 1;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          sawAbort = true;
+          reject(signal.reason);
+        }, { once: true });
+        setTimeout(() => parent.abort(new Error('parent-cancelled')), 30);
+      });
+    }, { signal: parent.signal }),
+    /parent-cancelled/,
+  );
+
+  assert.equal(sawAbort, true);
+  assert.equal(started, 1);
+
+  const already = new AbortController();
+  already.abort(new Error('pre-aborted'));
+  let ran = false;
+  await assert.rejects(
+    () => mapBounded([1], 1, async () => { ran = true; }, { signal: already.signal }),
+    /pre-aborted/,
+  );
+  assert.equal(ran, false);
+});
+
+test('executeProgram timeout aborts mapBounded and terminates execTool children without orphans', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-timeout-orphan-'));
+  const markerA = join(dir, 'orphan-a.txt');
+  const markerB = join(dir, 'orphan-b.txt');
+  const childScript = 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 1200);';
+
+  try {
+    const outcome = await executeProgram({
+      mode: 'code',
+      source: `
+        return await mapBounded(args.markers, 2, (marker, _i, signal) =>
+          execTool('sleep.child', args.node, ['-e', args.script, marker], { signal })
+        );
+      `,
+      args: { node: process.execPath, script: childScript, markers: [markerA, markerB] },
+      registry: createRegistry(),
+      outDir: dir,
+      timeoutMs: 300,
+    });
+
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.envelope.error.message, /timed out after 300ms/);
+
+    // Also verify direct execTool without an explicit { signal } is cancelled on timeout.
+    const markerDirect = join(dir, 'orphan-direct.txt');
+    const directOutcome = await executeProgram({
+      mode: 'code',
+      source: `return await execTool('sleep.direct', args.node, ['-e', args.script, args.marker]);`,
+      args: { node: process.execPath, script: childScript, marker: markerDirect },
+      registry: createRegistry(),
+      outDir: dir,
+      timeoutMs: 300,
+    });
+    assert.equal(directOutcome.ok, false);
+    assert.match(directOutcome.envelope.error.message, /timed out after 300ms/);
+
+    // Wait past the child's 1200ms timer to prove no orphan process survived.
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(existsSync(markerA), false, 'mapBounded child A should not survive timeout');
+    assert.equal(existsSync(markerB), false, 'mapBounded child B should not survive timeout');
+    assert.equal(existsSync(markerDirect), false, 'direct execTool child should not survive timeout');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruneSpillDir enforces maxFiles and ttlMs while preserving keepPath and non-spill files', () => {
+  assert.equal(parseSpillMaxFiles(undefined), 50);
+  assert.equal(parseSpillMaxFiles('0'), 0);
+  assert.equal(parseSpillMaxFiles('10'), 10);
+  assert.equal(parseSpillMaxFiles('-1'), 50);
+  assert.equal(parseSpillTtlMs(undefined), 7 * 24 * 60 * 60 * 1000);
+  assert.equal(parseSpillTtlMs('0'), 0);
+  assert.equal(parseSpillTtlMs('1000'), 1000);
+  assert.equal(parseSpillTtlMs('bad'), 7 * 24 * 60 * 60 * 1000);
+
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-prune-'));
+  try {
+    const now = Date.now();
+    const unrelated = join(dir, 'user-notes.json');
+    writeFileSync(unrelated, '{"keep":true}');
+
+    const names = [
+      'inline-2026-01-01T00-00-00-000Z-100-aaaaaaaa.json',
+      'inline-2026-01-02T00-00-00-000Z-100-bbbbbbbb.json',
+      'inline-2026-01-03T00-00-00-000Z-100-cccccccc.json',
+      'inline-2026-01-04T00-00-00-000Z-100-dddddddd.json',
+    ];
+    const paths = names.map((name, i) => {
+      const p = join(dir, name);
+      writeFileSync(p, `{"idx":${i}}`);
+      // Make file 0 expired (10 days old), files 1..3 recent (3, 2, 1 min old).
+      const ageMs = i === 0 ? 10 * 24 * 60 * 60 * 1000 : (4 - i) * 60 * 1000;
+      const t = new Date(now - ageMs);
+      utimesSync(p, t, t);
+      return p;
+    });
+
+    // Pruning disabled when both limits are 0.
+    assert.deepEqual(pruneSpillDir(dir, { maxFiles: 0, ttlMs: 0, now }), { removed: 0 });
+    assert.equal(readdirSync(dir).length, 5);
+
+    // Keep at most 2 spill files and drop anything older than 7 days; always keep paths[3].
+    const res = pruneSpillDir(dir, { maxFiles: 2, ttlMs: 7 * 24 * 60 * 60 * 1000, now, keepPath: paths[3] });
+    assert.equal(res.removed, 2);
+    assert.equal(existsSync(unrelated), true, 'unrelated json must never be pruned');
+    assert.equal(existsSync(paths[0]), false, 'expired spill must be pruned');
+    assert.equal(existsSync(paths[1]), false, 'spill over maxFiles must be pruned');
+    assert.equal(existsSync(paths[2]), true);
+    assert.equal(existsSync(paths[3]), true);
+
+    // Even when keepPath is older than newer spills, total retained count must not exceed maxFiles.
+    const resOlderKeep = pruneSpillDir(dir, { maxFiles: 1, ttlMs: 0, now, keepPath: paths[2] });
+    assert.equal(resOlderKeep.removed, 1);
+    assert.equal(existsSync(paths[2]), true, 'older keepPath must be preserved');
+    assert.equal(existsSync(paths[3]), false, 'newer spill pruned so total stays within maxFiles');
+    assert.equal(existsSync(unrelated), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('all packaged SKILL.md files have valid frontmatter and only reference existing plugin APIs', () => {
+  const skillPaths = [
+    resolve(HERE, '../SKILL.md'),
+    resolve(HERE, '../skills/pig/SKILL.md'),
+    resolve(HERE, '../skills/commandcode/SKILL.md'),
+    resolve(HERE, '../skills/antigravity/SKILL.md'),
+  ];
+  const validPlugins = {
+    gh: new Set(Object.keys(gh)),
+    engram: new Set(Object.keys(engram)),
+  };
+
+  for (const file of skillPaths) {
+    const buf = readFileSync(file);
+    assert.equal(buf.includes(0), false, `${file} must not contain NUL bytes`);
+    const text = buf.toString('utf8');
+    assert.ok(text.split(/\r?\n/).length > 10, `${file} must be multi-line`);
+    assert.match(text, /^---\r?\nname:\s+\S+\r?\ndescription:\s+.+\r?\n---/, `${file} must have valid YAML frontmatter`);
+
+    for (const match of text.matchAll(/\btools\.(gh|engram)\.([A-Za-z0-9_]+)\b/g)) {
+      const [, ns, method] = match;
+      assert.ok(
+        validPlugins[ns].has(method),
+        `${file} references nonexistent plugin method tools.${ns}.${method} (valid: ${[...validPlugins[ns]].join(', ')})`,
+      );
+    }
+  }
 });

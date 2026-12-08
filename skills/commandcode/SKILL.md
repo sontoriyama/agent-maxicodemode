@@ -31,7 +31,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4]}'
 
 # 3. Built-in gh/engram plugins for CLI batches
-mcp-code-mode --plugins gh,engram -e 'return tools.gh.prs({ limit: 10 });'
+mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Filter the latest spill without re-running anything
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
@@ -40,7 +40,7 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`.
 Envelope: `ok`, `version`, `result`; when stdout is truncated it also carries `spill.path`.
 Exit codes: `0` ran, `1` program threw, `2` bad usage (nothing runs, no spill).
-Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`).
+Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry).
 
 ## Rules
 

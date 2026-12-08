@@ -12,11 +12,32 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  unlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const realpath = realpathSync.native ?? realpathSync;
+
+export const DEFAULT_SPILL_MAX_FILES = 50;
+export const DEFAULT_SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SPILL_FILENAME_RE = /-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-[0-9a-f]{8}\.json$/;
+
+export function parseSpillMaxFiles(raw = process.env.CODEMODE_SPILL_MAX_FILES) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_SPILL_MAX_FILES;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_SPILL_MAX_FILES;
+}
+
+export function parseSpillTtlMs(raw = process.env.CODEMODE_SPILL_TTL_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return DEFAULT_SPILL_TTL_MS;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_SPILL_TTL_MS;
+}
 
 export class SpillSecurityError extends Error {
   constructor(message) {
@@ -235,4 +256,84 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
     throw new Error('spill.read target must be a regular file');
   }
   return real;
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, now = Date.now(), keepPath } = {}) {
+  const limit = maxFiles === undefined ? parseSpillMaxFiles() : parseSpillMaxFiles(maxFiles);
+  const ttl = ttlMs === undefined ? parseSpillTtlMs() : parseSpillTtlMs(ttlMs);
+  if (limit === 0 && ttl === 0) return { removed: 0 };
+
+  const config = normalizeOutConfig(outDirOrConfig);
+  if (!existsSync(config.outDir)) return { removed: 0 };
+  if (config.isManagedTemp) {
+    assertOwnedPrivateDir(config.rootDir);
+    assertOwnedPrivateDir(config.outDir);
+  }
+
+  let baseReal;
+  try {
+    baseReal = realpath(config.outDir);
+  } catch {
+    return { removed: 0 };
+  }
+
+  let keepReal = null;
+  if (keepPath) {
+    try {
+      keepReal = realpath(keepPath);
+    } catch {
+      keepReal = resolve(keepPath);
+    }
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(baseReal);
+  } catch {
+    return { removed: 0 };
+  }
+
+  const files = [];
+  for (const entry of entries) {
+    if (!SPILL_FILENAME_RE.test(entry)) continue;
+    const candidate = resolve(baseReal, entry);
+    if (!isInsideDir(baseReal, candidate)) continue;
+    try {
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      files.push({ name: entry, path: candidate, mtime: st.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+
+  files.sort((a, b) => (b.mtime - a.mtime) || (b.name > a.name ? 1 : b.name < a.name ? -1 : 0));
+
+  const hasKeep = keepReal !== null && files.some((file) => samePath(file.path, keepReal));
+  let kept = hasKeep ? 1 : 0;
+  let removed = 0;
+  for (const file of files) {
+    if (samePath(file.path, keepReal)) {
+      continue;
+    }
+    const expired = ttl > 0 && (now - file.mtime) > ttl;
+    const overLimit = limit > 0 && kept >= limit;
+    if (expired || overLimit) {
+      try {
+        unlinkSync(file.path);
+        removed += 1;
+      } catch {
+        // Ignore concurrent removal or transient unlink failures.
+      }
+    } else {
+      kept += 1;
+    }
+  }
+
+  return { removed };
 }
