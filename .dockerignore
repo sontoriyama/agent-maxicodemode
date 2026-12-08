@@ -1,0 +1,14 @@
+.git
+.github
+.agent
+.commandcode
+node_modules
+test
+bench
+assets
+docs
+examples
+*.log
+*.tgz
+respuesta-gemini-*.txt
+ultima_respuesta_gemini.txt
