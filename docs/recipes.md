@@ -206,6 +206,6 @@ If your client does not attach per-request `_meta`, use the standard legacy `ini
 - **Allowlist specific upstream tools:** add `"--allow-tools", "mcp.github.get_*,mcp.github.list_*,mcp.filesystem.read_*"` to `"args"` to filter `tools/list`, `listTools()`, and runtime execution. Because `--allow-tools` is a **strict allowlist**, include every upstream prefix you want to keep reachable (omitting `mcp.filesystem.*` hides it completely).
 - **Pure lazy catalog discovery (`--catalog-limit 0`):** add `"--catalog-limit", "0"` (or set `CODEMODE_CATALOG_LIMIT=0`) to keep `tools/list` at a constant ~502 tokens with zero upstream spawns during handshake — cuts schema tokens starting at ~9–10 upstream tools and keeps the schema invariant for prompt caching.
 - **Adjust per-call timeout:** add `"--timeout-ms", "60000"` (default is `120000`).
-- **Keep small spills on disk:** add `"--always-spill"` if you want `read_spill` / `spill.read()` available even for non-truncated runs.
+- **Keep small spills on disk:** add `"--always-spill"` if you want MCP `read_spill({ name?, path?, offset?, maxChars? })` or CLI `spill.read(nameOrPath?: string)` available even for non-truncated runs.
 
 > **Security note:** `--allow-tools` limits which registered MCP/CLI tools `run_code` can invoke, **not** the underlying OS or Node.js runtime (`run_code` is not a sandbox — local `fs` access and child processes still execute with your user privileges). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.

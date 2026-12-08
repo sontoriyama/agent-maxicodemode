@@ -4,7 +4,7 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
-import { boundOutput, createSpillHelper, executeProgram, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { createSpillHelper, executeProgram, formatBoundedEnvelope, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { ToolCallError } from './tools.mjs';
 
@@ -211,31 +211,9 @@ export async function runMcpServer({
     if (!outcome.spillPath && outcome.spillError) {
       stderrWrite(`[codemode] spill-failed: ${outcome.spillError}\n`);
     }
-    if (outcome.text.length <= outcome.maxChars) return outcome.text;
-    if (!outcome.spillPath) return boundOutput(outcome.text, outcome.maxChars).text;
-
-    const { envelope } = outcome;
-    const core = {
-      ok: outcome.ok,
-      ...(outcome.ok ? {} : { error: envelope.error }),
-      truncated: true,
-      totalChars: outcome.text.length,
-      spill: { path: outcome.spillPath },
-    };
-    const full = {
-      version: envelope.version,
-      program: envelope.program,
-      startedAt: envelope.startedAt,
-      finishedAt: envelope.finishedAt,
-      logs: envelope.logs,
+    return formatBoundedEnvelope(outcome, {
       hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; page spill.path with read_spill.',
-      ...core,
-    };
-    for (const candidate of [full, core]) {
-      const text = safeJsonStringify(candidate);
-      if (text.length <= outcome.maxChars) return text;
-    }
-    return boundOutput(safeJsonStringify(core), outcome.maxChars).text;
+    }).text;
   }
 
   function parseModernMeta(params) {

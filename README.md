@@ -7,13 +7,13 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
-Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
+Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
 > **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, agents that already lazy-load MCP schemas (e.g. **Antigravity**) needing 1-turn batched external CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and CI/cron scripts that need a zero-dep stdio MCP batch client.
 >
-> **When NOT to use it:** If your harness already runs JS/TS in a built-in native Code Mode runtime with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with built-in `codemode`) and you do not need Node APIs or portable `.mjs` scripts across harnesses, use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
+> **When NOT to use it:** If your harness already has a built-in native Code Mode runtime enabled with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts across harnesses, use its built-in tool. (If `codemode` is off — the PiG 1.7 default, or disabled via `-builtin:codemode` — this runner still works as a drop-in CLI and stdio MCP bridge.) Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
 >
 > **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24).
 
@@ -31,7 +31,7 @@ Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`,
 | **4. 10x small MCP fetch + aggregate** | 10 turns · 107 ms · ~56 tok | **1 turn · 236 ms · ~54 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
 | **5. Single 1-step MCP call** | **1 turn · 94 ms · ~6 tok** | 1 turn · 249 ms · ~54 tok | **Direct call** (lower overhead) |
 
-*Wall-clock times measure local Node + IPC only (including upstream server spawn; CLI cold start without an upstream is ~140 ms). Token counts are estimated as `chars / 4` (scenarios 1a–1c measure wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). With the default `--catalog-limit 6000` (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools** with 0 discovery round-trips; with `--catalog-limit 0` (~502 constant tokens, invariant for prompt caching, 0 upstream spawns during `tools/list`), it wins from **~9–10 upstream tools** at the cost of one `list_tools` call on cold turns. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
+*Wall-clock times measure local Node + IPC only (including upstream server spawn; direct `node` CLI cold start without an upstream is ~140 ms, while invoking the npm `.cmd` shim on Windows adds shell/shim overhead: ~240 ms in PowerShell, ~421 ms in Git Bash). Token counts are estimated as `chars / 4` (scenarios 1a–1c measure wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). With the default `--catalog-limit 6000` (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools** with 0 discovery round-trips; with `--catalog-limit 0` (~502 constant tokens, invariant for prompt caching, 0 upstream spawns during `tools/list`), it wins from **~9–10 upstream tools** at the cost of one `list_tools` call on cold turns. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
 
 ```bash
 # 1 turn, zero temp files — lazy-spawns only the touched MCP server from .mcp.json
@@ -121,12 +121,12 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 
 > **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
-**Output envelope:** every run writes a JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` (or `--always-spill` is passed), the full JSON is spilled to disk (`0600`) and named on `stderr`; truncated envelopes also include `spill.path` so the next turn can filter the full file without parsing `stderr`.
+**Output envelope:** every run writes a valid JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` (or `--always-spill` is passed), the full JSON is spilled to disk (`0600`) and named on `stderr`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
 
 ```json
 {
   "ok": true,
-  "version": "0.8.5",
+  "version": "0.8.6",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -172,7 +172,8 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 | **Harnesses with parallel native file tools & lazy MCP loading** (e.g. Antigravity) | **Partial (CLI batching)** | Keep local file reads/searches/edits on native tools (and note that lazy-loading harnesses do not suffer eager MCP schema bloat). Use `mcp-code-mode` in CLI mode for: (1) batching `>= 4` external CLI (`gh`, `engram`), API, or stdio MCP queries into 1 turn via `mapBounded`, and (2) filtering large payloads in Node with bounded stdout + lossless `spill.read()`. |
-| **Harnesses with full native Code Mode & deferred MCP catalogs** (e.g. PiG / `pi`) | **No (use native)** | Already runs JS in-process with deferred MCP catalogs. See [`docs/pig.md`](./docs/pig.md) for the structural vs. version-dependent fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
+| **Harnesses with full native Code Mode & deferred MCP catalogs — enabled** (e.g. PiG / `pi` with `+codemode`) | **No (use native)** | Already runs JS in-process with deferred MCP catalogs. See [`docs/pig.md`](./docs/pig.md) for the structural vs. version-dependent fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
+| **PiG with `codemode` disabled** (PiG 1.7 default, or `-builtin:codemode`) | **Yes (CLI / stdio MCP)** | Without `codemode` active, stdio MCP servers configured with `codemode` exposure in `~/.pig/agent/mcp.json` are unreachable natively. `mcp-code-mode --mcp-config ~/.pig/agent/mcp.json` bridges those stdio servers immediately. |
 
 ---
 
@@ -189,7 +190,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 - **Dual-era stdio MCP server (`--serve-mcp`):** Exposes `run_code` and `read_spill` (plus `list_tools` only when the upstream catalog exceeds the ~6 KB embedded budget). Supports modern stateless `2026-07-28` (`_meta` + `server/discover`) and legacy `initialize` (`2025-11-25`) clients over NDJSON JSON-RPC 2.0.
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
-- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized stdout is truncated head+tail so one huge payload never blows up a session, and follow-up turns can filter or page the spilled file without re-running tools.
+- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized runs emit a compact valid-JSON envelope pointing to `spill.path` (falling back to head+tail truncation only if spilling failed or `maxChars` is too tiny for the minimal envelope), so `jq`/CI pipelines never break and follow-up turns can filter (`spill.read(nameOrPath?: string)`) or page (`read_spill({ name?, path?, offset?, maxChars? })`) without re-running tools.
 - **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the optional built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
 
 ## MCP Server Mode (`--serve-mcp`) Details

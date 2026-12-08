@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
-import { ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
+import { createSpillHelper, ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
 import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir } from '../src/spill.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, engram, execJson, execTool, gh, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
 
@@ -177,13 +177,28 @@ test('runner truncates stdout on small CODEMODE_MAX_OUTPUT_CHARS and handles inv
   writeFileSync(prog, `export async function run() { return { payload: 'X'.repeat(500) }; }\n`);
 
   try {
+    // Realistic small limit: stdout remains valid JSON pointing at the spill file
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
       [RUNNER, prog],
-      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '500' } },
     );
-    assert.ok(stdout.includes('code mode output truncated'));
+    const bounded = JSON.parse(stdout);
+    assert.equal(bounded.ok, true);
+    assert.equal(bounded.truncated, true);
+    assert.ok(bounded.totalChars > 500);
+    assert.ok(typeof bounded.spill?.path === 'string' && existsSync(bounded.spill.path));
+    assert.equal(JSON.parse(readFileSync(bounded.spill.path, 'utf8')).result.payload.length, 500);
     assert.ok(stderr.includes('output-limit:'));
+
+    // Tiny limit smaller than even the minimal core JSON envelope falls back to boundOutput
+    const tiny = await execFileAsync(
+      process.execPath,
+      [RUNNER, prog],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '80' } },
+    );
+    assert.ok(tiny.stdout.includes('code mode output truncated'));
+    assert.ok(tiny.stderr.includes('output-limit:'));
 
     const resBad = await execFileAsync(
       process.execPath,
@@ -680,15 +695,18 @@ test('envelope keeps version always and adds spill.path only when stdout was tru
 
     const big = await execFileAsync(
       process.execPath,
-      [RUNNER, '-e', 'return { payload: "X".repeat(500) };'],
-      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '120' } },
+      [RUNNER, '-e', 'return { payload: "X".repeat(600) };'],
+      { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '500' } },
     );
-    assert.ok(big.stdout.includes('code mode output truncated'));
+    const bigStdout = JSON.parse(big.stdout);
+    assert.equal(bigStdout.ok, true);
+    assert.equal(bigStdout.truncated, true);
     const bigPath = big.stderr.match(/full output: (.+)$/m)[1].trim();
+    assert.equal(bigStdout.spill.path, bigPath);
     const spilled = JSON.parse(readFileSync(bigPath, 'utf8'));
     assert.equal(spilled.version, VERSION);
     assert.equal(spilled.spill.path, bigPath);
-    assert.equal(spilled.result.payload.length, 500);
+    assert.equal(spilled.result.payload.length, 600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1232,6 +1250,65 @@ test('pruneSpillDir enforces maxFiles and ttlMs while preserving keepPath and no
   }
 });
 
+function assertStrictYamlFrontmatter(text, label) {
+  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  assert.ok(fmMatch, `${label} must start with YAML frontmatter delimited by ---`);
+  const lines = fmMatch[1].split(/\r?\n/);
+  const keys = new Map();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') continue;
+    assert.equal(line.includes('\t'), false, `${label} frontmatter line ${i + 1} must not contain tabs`);
+    const kv = line.match(/^([A-Za-z0-9_-]+):(?:\s+(.*))?$/);
+    assert.ok(kv, `${label} frontmatter line ${i + 1} must be a simple "key: value" mapping`);
+    const [, key, rawVal = ''] = kv;
+    const val = rawVal.trim();
+    assert.ok(val.length > 0, `${label} frontmatter "${key}" must not be empty`);
+
+    if (val.startsWith('"')) {
+      assert.ok(val.length >= 2 && val.endsWith('"'), `${label} frontmatter "${key}" has unterminated double quote`);
+      const inner = val.slice(1, -1);
+      for (let j = 0; j < inner.length; j++) {
+        if (inner[j] === '\\') {
+          const next = inner[j + 1];
+          assert.ok(
+            next !== undefined && /["\\/bfnrt0abveN_LPxuU]/.test(next),
+            `${label} frontmatter "${key}" has invalid YAML escape \\${next ?? ''}`,
+          );
+          j++;
+        } else {
+          assert.notEqual(inner[j], '"', `${label} frontmatter "${key}" has unescaped double quote`);
+        }
+      }
+    } else if (val.startsWith("'")) {
+      assert.ok(val.length >= 2 && val.endsWith("'"), `${label} frontmatter "${key}" has unterminated single quote`);
+      const inner = val.slice(1, -1);
+      assert.equal(inner.replace(/''/g, '').includes("'"), false, `${label} frontmatter "${key}" has unescaped single quote`);
+    } else {
+      assert.equal(
+        /^[\[\]{}*&!@`%|>'"#]|^[-?:](?:\s|$)/.test(val),
+        false,
+        `${label} frontmatter "${key}" plain scalar starts with reserved YAML indicator`,
+      );
+      assert.equal(
+        /:\s|:$/.test(val),
+        false,
+        `${label} frontmatter "${key}" plain scalar contains unquoted ": " (quote the value for strict YAML 1.2 parsers)`,
+      );
+      assert.equal(
+        /\s#/.test(val),
+        false,
+        `${label} frontmatter "${key}" plain scalar contains unquoted inline comment " #"`,
+      );
+    }
+    assert.equal(keys.has(key), false, `${label} frontmatter has duplicate key "${key}"`);
+    keys.set(key, val);
+  }
+
+  assert.ok(keys.has('name') && keys.has('description'), `${label} frontmatter must define name and description`);
+}
+
 test('all packaged SKILL.md files have valid frontmatter and only reference existing plugin APIs', () => {
   const skillPaths = [
     resolve(HERE, '../SKILL.md'),
@@ -1249,7 +1326,7 @@ test('all packaged SKILL.md files have valid frontmatter and only reference exis
     assert.equal(buf.includes(0), false, `${file} must not contain NUL bytes`);
     const text = buf.toString('utf8');
     assert.ok(text.split(/\r?\n/).length > 10, `${file} must be multi-line`);
-    assert.match(text, /^---\r?\nname:\s+\S+\r?\ndescription:\s+.+\r?\n---/, `${file} must have valid YAML frontmatter`);
+    assertStrictYamlFrontmatter(text, file);
 
     for (const match of text.matchAll(/\btools\.(gh|engram)\.([A-Za-z0-9_]+)\b/g)) {
       const [, ns, method] = match;
@@ -1270,5 +1347,163 @@ test('all packaged SKILL.md files have valid frontmatter and only reference exis
         `${file} mentions .agent/out without explaining CODEMODE_OUT_DIR (default spill dir is in tmpdir)`,
       );
     }
+  }
+
+  // Synthetic negative cases to verify the YAML frontmatter guardrail itself
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\ndescription: Foo. Trigger: bar\n---\n', 'unquoted-colon'),
+    /unquoted ": "/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\ndescription: Foo # comment\n---\n', 'inline-comment'),
+    /inline comment/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\n\tname: test\ndescription: Foo\n---\n', 'tab-indent'),
+    /tabs/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\ndescription: [a, b]\n---\n', 'indicator'),
+    /reserved YAML indicator/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\ndescription: "bad \\C escape"\n---\n', 'bad-escape'),
+    /invalid YAML escape/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\ndescription: # comment-only\n---\n', 'leading-hash'),
+    /reserved YAML indicator/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter('---\nname: test\nname: dup\ndescription: ok\n---\n', 'dup-key'),
+    /duplicate key/,
+  );
+  assert.throws(
+    () => assertStrictYamlFrontmatter("---\nname: test\ndescription: 'bad ''' quote'\n---\n", 'odd-single-quotes'),
+    /unescaped single quote/,
+  );
+  // CRLF valid quoted frontmatter passes
+  assertStrictYamlFrontmatter('---\r\nname: test\r\ndescription: "Valid: with colon # and hash"\r\n---\r\nbody\r\n', 'crlf-valid');
+});
+
+test('CLI truncated error envelope stays valid JSON with ok:false, bounded error, spill.path, and exit code 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-trunc-err-'));
+  const outDir = join(dir, 'out');
+  try {
+    let failed;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [RUNNER, '-e', 'throw new Error("BOOM_" + "E".repeat(1200));'],
+        { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '700' } },
+      );
+    } catch (e) {
+      failed = e;
+    }
+    assert.ok(failed, 'expected non-zero exit code');
+    assert.equal(failed.code, 1);
+    const parsed = JSON.parse(failed.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.truncated, true);
+    assert.ok(parsed.error && typeof parsed.error.message === 'string');
+    assert.ok(parsed.error.message.startsWith('BOOM_'));
+    assert.ok(parsed.error.message.length <= 405);
+    assert.ok(typeof parsed.spill?.path === 'string' && existsSync(parsed.spill.path));
+    const spilled = JSON.parse(readFileSync(parsed.spill.path, 'utf8'));
+    assert.equal(spilled.ok, false);
+    assert.ok(spilled.error.message.length > 1200);
+
+    // Tighter limit (400 chars) falls back to the bare error envelope and still stays valid JSON
+    let failedTight;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [RUNNER, '-e', 'throw new Error("BOOM_" + "E".repeat(1200));'],
+        { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '400' } },
+      );
+    } catch (e) {
+      failedTight = e;
+    }
+    assert.ok(failedTight, 'expected non-zero exit code on tight limit');
+    assert.equal(failedTight.code, 1);
+    const parsedTight = JSON.parse(failedTight.stdout);
+    assert.equal(parsedTight.ok, false);
+    assert.equal(parsedTight.truncated, true);
+    assert.equal(parsedTight.error?.message, 'Error truncated; see spill.path');
+    assert.ok(typeof parsedTight.spill?.path === 'string' && existsSync(parsedTight.spill.path));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manifest strictly validates string type, rejects unknown/prototype params, non-object inputs, and invalid spec.type', async () => {
+  const { flat } = createManifestTools({
+    tools: {
+      'node.argv': {
+        description: 'Echo argv',
+        cmd: process.execPath,
+        args: ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '{{v}}', '{{opt}}'],
+        params: {
+          v: { type: 'string', required: true },
+          opt: { type: 'string' },
+        },
+        parse: 'json',
+      },
+    },
+  });
+  const fn = flat.get('node.argv');
+
+  assert.deepEqual(await fn({ v: 'ok' }), ['ok']);
+
+  await assert.rejects(
+    () => fn({ v: { a: 1 } }),
+    (err) => err instanceof ToolCallError && /expected string, got object/.test(err.message),
+  );
+  await assert.rejects(
+    () => fn({ v: 123 }),
+    (err) => err instanceof ToolCallError && /expected string, got number/.test(err.message),
+  );
+  await assert.rejects(
+    () => fn({ v: 'ok', vv: 'typo' }),
+    (err) => err instanceof ToolCallError && /Unknown parameter\(s\) for "node\.argv": vv\. Allowed: v, opt/.test(err.message),
+  );
+  await assert.rejects(
+    () => fn({ v: 'ok', toString: 'proto' }),
+    (err) => err instanceof ToolCallError && /Unknown parameter\(s\) for "node\.argv": toString/.test(err.message),
+  );
+  await assert.rejects(
+    () => fn(null),
+    (err) => err instanceof ToolCallError && /input must be an object \(got null\)/.test(err.message),
+  );
+  await assert.rejects(
+    () => fn(['ok']),
+    (err) => err instanceof ToolCallError && /input must be an object \(got array\)/.test(err.message),
+  );
+
+  assert.throws(
+    () => createManifestTools({
+      tools: {
+        'bad.type': {
+          cmd: process.execPath,
+          args: ['-v'],
+          params: { x: { type: 'strng' } },
+        },
+      },
+    }),
+    /invalid type "strng"/,
+  );
+});
+
+test('spill.read() rejects non-string and empty-string arguments with a clear TypeError', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-type-'));
+  try {
+    const helper = createSpillHelper(dir);
+    assert.throws(() => helper.read({ path: 'x.json' }), (err) => err instanceof TypeError && /read_spill/.test(err.message));
+    assert.throws(() => helper.read(null), (err) => err instanceof TypeError && /read_spill/.test(err.message));
+    assert.throws(() => helper.read(123), (err) => err instanceof TypeError && /read_spill/.test(err.message));
+    assert.throws(() => helper.read(''), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
+    assert.throws(() => helper.read('   '), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

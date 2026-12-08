@@ -17,12 +17,13 @@ import {
   createSpillHelper,
   DEFAULT_MAX_CHARS,
   executeProgram,
+  formatBoundedEnvelope,
   parseMaxChars,
   resolveOutDirConfig,
   safeJsonStringify,
 } from './executor.mjs';
 
-export { boundOutput, createSpillHelper, DEFAULT_MAX_CHARS, executeProgram, parseMaxChars, safeJsonStringify };
+export { boundOutput, createSpillHelper, DEFAULT_MAX_CHARS, executeProgram, formatBoundedEnvelope, parseMaxChars, safeJsonStringify };
 
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
@@ -417,7 +418,9 @@ async function main() {
     await mcpBridge?.closeAll();
   }
 
-  const { text: shown, truncated } = boundOutput(outcome.text, maxChars);
+  const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
+    hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect spill.path with spill.read().',
+  });
   console.log(shown);
   const outPath = outcome.spillPath;
   const spillNote = outPath

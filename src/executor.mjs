@@ -64,6 +64,87 @@ export function boundOutput(text, maxChars = parseMaxChars()) {
   };
 }
 
+const MAX_BOUNDED_ERROR_MESSAGE_CHARS = 400;
+const MAX_BOUNDED_TOOL_NAME_CHARS = 120;
+
+function summarizeErrorForBoundedEnvelope(error) {
+  if (!error || typeof error !== 'object') return error;
+  const message = typeof error.message === 'string'
+    ? (error.message.length <= MAX_BOUNDED_ERROR_MESSAGE_CHARS
+      ? error.message
+      : `${error.message.slice(0, MAX_BOUNDED_ERROR_MESSAGE_CHARS)}…`)
+    : String(error.message ?? '');
+  return {
+    kind: typeof error.kind === 'string' ? error.kind.slice(0, 64) : 'exception',
+    ...(typeof error.toolName === 'string' ? { toolName: error.toolName.slice(0, MAX_BOUNDED_TOOL_NAME_CHARS) } : {}),
+    message,
+  };
+}
+
+export function formatBoundedEnvelope(outcome, { hint } = {}) {
+  if (outcome.text.length <= outcome.maxChars) {
+    return { text: outcome.text, truncated: false };
+  }
+  if (!outcome.spillPath) {
+    return boundOutput(outcome.text, outcome.maxChars);
+  }
+
+  const { envelope } = outcome;
+  const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
+  const bareError = outcome.ok ? undefined : {
+    kind: errorSummary?.kind ?? 'exception',
+    ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
+    message: 'Error truncated; see spill.path',
+  };
+  const bare = {
+    ok: outcome.ok,
+    ...(outcome.ok ? {} : { error: bareError }),
+    truncated: true,
+    totalChars: outcome.text.length,
+    spill: { path: outcome.spillPath },
+  };
+  const core = {
+    ok: outcome.ok,
+    ...(outcome.ok ? {} : { error: errorSummary }),
+    truncated: true,
+    totalChars: outcome.text.length,
+    spill: { path: outcome.spillPath },
+  };
+  const compact = {
+    ok: outcome.ok,
+    version: envelope.version,
+    program: envelope.program,
+    ...(outcome.ok ? {} : { error: errorSummary }),
+    truncated: true,
+    totalChars: outcome.text.length,
+    maxChars: outcome.maxChars,
+    spill: { path: outcome.spillPath },
+    ...(hint ? { hint } : {}),
+  };
+  const full = {
+    ok: outcome.ok,
+    version: envelope.version,
+    program: envelope.program,
+    startedAt: envelope.startedAt,
+    finishedAt: envelope.finishedAt,
+    logs: envelope.logs,
+    ...(outcome.ok ? {} : { error: errorSummary }),
+    truncated: true,
+    totalChars: outcome.text.length,
+    maxChars: outcome.maxChars,
+    spill: { path: outcome.spillPath },
+    ...(hint ? { hint } : {}),
+  };
+
+  for (const candidate of [full, compact, core, bare]) {
+    const text = safeJsonStringify(candidate);
+    if (text.length <= outcome.maxChars) {
+      return { text, truncated: true };
+    }
+  }
+  return boundOutput(safeJsonStringify(bare), outcome.maxChars);
+}
+
 function formatLogPart(part) {
   if (typeof part === 'string') return part;
   try {
@@ -88,6 +169,18 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
   return Object.freeze({
     dir: config.outDir,
     read(nameOrPath) {
+      if (nameOrPath !== undefined) {
+        if (typeof nameOrPath !== 'string') {
+          throw new TypeError(
+            'spill.read(nameOrPath) expects an optional string path or filename (for paginated object options use MCP read_spill({ name, path, offset, maxChars }))',
+          );
+        }
+        if (nameOrPath.trim().length === 0) {
+          throw new TypeError(
+            'spill.read(nameOrPath) expects a non-empty string path or filename (omit the argument to read the latest spill)',
+          );
+        }
+      }
       return JSON.parse(readFileSync(resolveSpillTarget(config, nameOrPath), 'utf8'));
     },
   });

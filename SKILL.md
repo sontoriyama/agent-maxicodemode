@@ -42,6 +42,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Follow-up filter on the latest spilled output without re-running tools
+# spill.read(nameOrPath?: string) returns the parsed JSON envelope (unlike MCP read_spill({ name, path, offset, maxChars }))
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 

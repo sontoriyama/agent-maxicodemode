@@ -1,12 +1,13 @@
 ---
 name: mcp-code-mode-pig
-description: Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool, not the Node runner; the runner is a fallback for five listed cases.
+description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
 # Code mode on PiG
 
-PiG has code mode built in: the `codemode` tool runs JavaScript in QuickJS/WASM inside the `pig`
-process. No Node.js, no sidecar, no `mcp-config`. Use it.
+**First check whether `codemode` is available in your session tools.** In PiG 1.7, `codemode` is off by default (or may be disabled via `extensions: ["-builtin:codemode"]`), which also leaves stdio MCP servers with `codemode` exposure unreachable.
+- **If `codemode` is NOT in your session tools:** fall back directly to `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) — including `--mcp-config ~/.pig/agent/mcp.json` for **stdio** MCP servers configured in PiG.
+- **If `codemode` IS in your session tools:** use it. PiG runs JavaScript in QuickJS/WASM inside the `pig` process with no Node.js, no sidecar, and no `mcp-config`.
 
 ## Do this
 
@@ -49,7 +50,7 @@ process. No Node.js, no sidecar, no `mcp-config`. Use it.
 
 ## The only cases where the Node runner is still right
 
-Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG only when:
+Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when `codemode` is disabled in the session (off by default in PiG 1.7 or via `extensions: ["-builtin:codemode"]`, including bridging **stdio** MCP servers from `~/.pig/agent/mcp.json`), or when `codemode` is enabled and one of these applies:
 
 **Structural (permanent):**
 1. the program needs Node APIs (`fs`, `net`, `crypto`, `timers`, `node_modules`);

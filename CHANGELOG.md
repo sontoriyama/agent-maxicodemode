@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] - 2026-12-08
+
+Patch release fixing four reproducible bugs surfaced by live testing against PiG 1.7.0, plus stricter frontmatter/manifest validation and clearer PiG/Windows documentation.
+
+### Fixed
+
+- **Invalid YAML frontmatter in `--print-skill pig` (`skills/pig/SKILL.md`):** Quoted the `description` scalar so the unquoted `Trigger: ` colon no longer fails strict YAML 1.2 parsers (`yaml.v3` / PiG 1.7 `Nested mappings are not allowed in compact mappings`).
+- **Corrupt JSON on truncated CLI stdout (`src/executor.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** Extracted shared `formatBoundedEnvelope(outcome, { hint })` so oversized CLI runs emit a compact, valid JSON envelope (`ok`, `version`, `program`, `truncated: true`, `totalChars`, `maxChars`, `spill.path`, `hint`, with bounded error summary when `!outcome.ok`) instead of slicing mid-JSON string. Cascades cleanly (`full` -> `compact` -> `core` -> `boundOutput`) so `jq` and CI/cron pipelines stay parseable.
+- **Silent coercion and ignored typo parameters in `--manifest` (`src/manifest.mjs`):**
+  - `type: "string"` now requires `typeof value === "string"` and throws a `ToolCallError` naming expected vs. actual type (blocking `{ a: 1 }` -> `"[object Object]"` and non-string primitives).
+  - Unknown parameter keys in `input` (e.g. a typo like `limt` instead of `limit`) now throw a `ToolCallError` listing both the unknown keys and the allowed keys, instead of silently falling back to defaults. Non-object inputs (`null`, arrays, primitives) are also rejected cleanly, and unknown `spec.type` values fail fast at manifest load time.
+- **Cryptic `ENOENT [object Object]` on `spill.read({})` (`src/executor.mjs`):** `spill.read(nameOrPath?)` now throws a clear `TypeError` when given a non-string or empty string, pointing out the signature difference vs. MCP `read_spill({ name?, path?, offset?, maxChars? })`.
+
+### Improved
+
+- **PiG positioning when `codemode` is off (`skills/pig/SKILL.md`, `docs/pig.md`, `README.md`):** Documented that PiG 1.7 ships with `codemode` off by default (or disabled via `-builtin:codemode`), leaving stdio MCP servers in `~/.pig/agent/mcp.json` unreachable natively, and added an upfront availability check in `skills/pig/SKILL.md`.
+- **Signature & Windows cold-start clarity (`README.md`, `SKILL.md`, `docs/pig.md`, `docs/recipes.md`):** Explicitly documented `spill.read(nameOrPath?: string)` vs. MCP `read_spill({ name?, path?, offset?, maxChars? })` and added real Windows npm-shim cold-start timings (~140 ms direct `node`, ~240 ms PowerShell npm shim, ~421 ms Git Bash).
+- **Regression tests (`test/codemode.test.mjs`):** Added strict zero-dep YAML frontmatter validation (with negative synthetic cases for `: `, ` #`, tabs, leading indicators, invalid double-quoted escapes, and CRLF), CLI valid-JSON truncation tests (both `ok: true` and oversized `ok: false`), strict manifest validation tests, and `spill.read()` argument validation tests.
+
 ## [0.8.5] - 2026-12-08
 
 Strictly additive patch release fixing stale CLI/spill paths in the packaged `pig` skill (`--print-skill pig`), adding a QuickJS-safe `mapBounded` pattern to avoid unnecessary fallbacks, reinforcing universal-first README framing, and adding CI drift guardrails for packaged skills.

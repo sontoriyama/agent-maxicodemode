@@ -1,10 +1,6 @@
 # Using this with PiG (`pig`)
 
-**Short version: on PiG you should not use this runner.** PiG ships code mode natively — a
-`codemode` tool that runs JavaScript in QuickJS compiled to WebAssembly, inside the `pig`
-process, with no Node.js involved. This page exists so PiG users find that out before wiring
-a Node runner they do not need, and so the five cases where the runner still wins are
-written down honestly.
+**Short version: when PiG's native `codemode` tool is enabled, use it instead of this runner.** PiG ships code mode natively — a `codemode` tool that runs JavaScript in QuickJS compiled to WebAssembly, inside the `pig` process, with no Node.js involved. Note that in PiG 1.7 `codemode` is **off by default** (or may be disabled with `extensions: ["-builtin:codemode"]`), which also leaves **stdio** MCP servers with `codemode` exposure unreachable; in that setup `mcp-code-mode` works as a drop-in CLI runner and stdio MCP bridge. This page documents both setups and the five cases where the runner still wins even with `codemode` enabled.
 
 Measured against `pig` 1.7.0 on Windows 11 (Node 24.22.1 available).
 
@@ -18,9 +14,11 @@ Measured against `pig` 1.7.0 on Windows 11 (Node 24.22.1 available).
 }
 ```
 
-`+codemode` keeps the default `read`, `bash`, `edit`, `write` and adds the script tool.
+`+codemode` keeps the default `read`, `bash`, `edit`, `write` and adds the script tool (make sure `extensions` does not contain `"-builtin:codemode"`).
 `tool_search` is deliberately left out: with no MCP servers configured it has nothing to
 search, and PiG activates it by itself for a server with `deferred` exposure.
+
+If `codemode` is **off** (the PiG 1.7 default, or disabled via `"-builtin:codemode"`), any MCP servers configured with `codemode` exposure in `~/.pig/agent/mcp.json` cannot be invoked natively. In that case `mcp-code-mode --mcp-config ~/.pig/agent/mcp.json -e '...'` bridges all **stdio** MCP entries in that file immediately (HTTP/SSE entries are outside this runner's stdio-only scope).
 
 Reference: `pig docs path` → `codemode.md`.
 
@@ -37,7 +35,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
 | `CODEMODE_MAX_OUTPUT_CHARS` (32000) | `// @options: {"max_output_tokens": N}` (default 10000) |
-| `spill.read()` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) | the tool result names a temp file; `tools.read({ path })` it |
+| `spill.read(nameOrPath?: string)` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) — returns parsed JSON envelope (vs. MCP `read_spill({ name?, path?, offset?, maxChars? })` returning a text slice) | the tool result names a temp file; `tools.read({ path })` it |
 | `jsonArgs` argument | `args` is not a thing; inline the data in the script or `load(key)` it |
 | (none) | `store(key, value)` / `load(key)` between calls |
 | (none) | `models.classify()` / `models.generateImages()` |
@@ -102,7 +100,7 @@ async function mapBounded(items, limit, fn) {
 
 ## Where the runner still wins
 
-Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) only when one of these applies:
+Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) when `codemode` is disabled (default in PiG 1.7 or `-builtin:codemode`, including bridging **stdio** MCP servers from `~/.pig/agent/mcp.json`), or when `codemode` is enabled and one of these applies:
 
 ### Structural (permanent — outside QuickJS sandbox scope)
 

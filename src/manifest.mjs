@@ -14,6 +14,13 @@ import {
 const TOOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$/;
 const PLACEHOLDER_RE = /\{\{([A-Za-z0-9_]+)\}\}/g;
 const RESERVED_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call']);
+const VALID_PARAM_TYPES = new Set(['string', 'int', 'repo', 'safeToken', 'enum']);
+
+function describeType(value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
 
 function validateParam(toolName, paramName, spec = {}, rawValue) {
   const value = rawValue === undefined ? spec.default : rawValue;
@@ -45,22 +52,51 @@ function validateParam(toolName, paramName, spec = {}, rawValue) {
     return value;
   }
 
-  // Default: string (rejects leading '-' unless spec.allowFlag === true)
-  const str = String(value);
-  if (str.length === 0) {
+  // Default: string (rejects non-strings and leading '-' unless spec.allowFlag === true)
+  if (typeof value !== 'string') {
+    throw new ToolCallError(toolName, `${paramName} must be a string (expected string, got ${describeType(value)})`);
+  }
+  if (value.length === 0) {
     if (spec.required) throw new ToolCallError(toolName, `${paramName} must be non-empty`);
     return undefined;
   }
-  if (spec.allowFlag !== true && str.startsWith('-')) {
+  if (spec.allowFlag !== true && value.startsWith('-')) {
     throw new ToolCallError(toolName, `${paramName} must not start with '-' (flag injection blocked)`);
   }
-  return str;
+  return value;
 }
 
-function resolveArgv(toolName, argTemplates, paramsSpec, input = {}) {
-  const validated = {};
+function collectAllowedKeys(argTemplates, paramsSpec) {
+  const allowed = new Set(Object.keys(paramsSpec ?? {}));
+  for (const template of argTemplates) {
+    if (typeof template !== 'string') continue;
+    for (const match of template.matchAll(PLACEHOLDER_RE)) {
+      allowed.add(match[1]);
+    }
+  }
+  return allowed;
+}
+
+function resolveArgv(toolName, argTemplates, paramsSpec, input, allowedKeys) {
+  if (input === undefined) {
+    input = {};
+  } else if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new ToolCallError(toolName, `input must be an object (got ${describeType(input)})`);
+  }
+
+  const unknown = Object.keys(input).filter((k) => !allowedKeys.has(k));
+  if (unknown.length > 0) {
+    const allowedList = allowedKeys.size > 0 ? [...allowedKeys].join(', ') : '(none)';
+    throw new ToolCallError(
+      toolName,
+      `Unknown parameter(s) for "${toolName}": ${unknown.join(', ')}. Allowed: ${allowedList}`,
+    );
+  }
+
+  const validated = new Map();
   for (const [paramName, spec] of Object.entries(paramsSpec ?? {})) {
-    validated[paramName] = validateParam(toolName, paramName, spec, input?.[paramName]);
+    const raw = Object.hasOwn(input, paramName) ? input[paramName] : undefined;
+    validated.set(paramName, validateParam(toolName, paramName, spec, raw));
   }
 
   const argv = [];
@@ -72,23 +108,25 @@ function resolveArgv(toolName, argTemplates, paramsSpec, input = {}) {
     const exactMatch = /^\{\{([A-Za-z0-9_]+)\}\}$/.exec(template);
     if (exactMatch) {
       const key = exactMatch[1];
-      if (!(key in validated)) {
-        validated[key] = validateParam(toolName, key, { type: 'string', required: true }, input?.[key]);
+      if (!validated.has(key)) {
+        const raw = Object.hasOwn(input, key) ? input[key] : undefined;
+        validated.set(key, validateParam(toolName, key, { type: 'string', required: true }, raw));
       }
-      if (validated[key] !== undefined) argv.push(validated[key]);
+      if (validated.get(key) !== undefined) argv.push(validated.get(key));
       continue;
     }
 
     let missingOptional = false;
     const expanded = template.replace(PLACEHOLDER_RE, (_m, key) => {
-      if (!(key in validated)) {
-        validated[key] = validateParam(toolName, key, { type: 'string', required: true }, input?.[key]);
+      if (!validated.has(key)) {
+        const raw = Object.hasOwn(input, key) ? input[key] : undefined;
+        validated.set(key, validateParam(toolName, key, { type: 'string', required: true }, raw));
       }
-      if (validated[key] === undefined) {
+      if (validated.get(key) === undefined) {
         missingOptional = true;
         return '';
       }
-      return validated[key];
+      return validated.get(key);
     });
     if (!missingOptional) argv.push(expanded);
   }
@@ -118,10 +156,18 @@ export function createManifestTools(manifest, sourceLabel = 'manifest') {
     const parse = def.parse === 'json' ? 'json' : 'text';
     const timeout = Number.isInteger(def.timeout) && def.timeout > 0 ? def.timeout : 180000;
     const paramsSpec = def.params && typeof def.params === 'object' ? def.params : {};
+    for (const [paramName, spec] of Object.entries(paramsSpec)) {
+      if (spec && typeof spec === 'object' && spec.type !== undefined && !VALID_PARAM_TYPES.has(spec.type)) {
+        throw new Error(
+          `manifest tool "${name}" parameter "${paramName}" has invalid type "${spec.type}" (allowed: ${[...VALID_PARAM_TYPES].join(', ')})`,
+        );
+      }
+    }
+    const allowedKeys = collectAllowedKeys(argTemplates, paramsSpec);
 
-    const fn = async (input = {}, opts) => {
+    const fn = async (input, opts) => {
       const signal = opts?.signal;
-      const argv = resolveArgv(name, argTemplates, paramsSpec, input);
+      const argv = resolveArgv(name, argTemplates, paramsSpec, input, allowedKeys);
       if (parse === 'json') {
         return execJson(name, def.cmd, argv, { timeout, signal });
       }
