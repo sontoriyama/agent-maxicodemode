@@ -6,8 +6,8 @@ Security fixes are applied to the latest `0.x` minor release:
 
 | Version | Supported |
 | :--- | :---: |
-| `0.7.x` | Yes |
-| `< 0.7.0` | No |
+| `0.9.x` | Yes |
+| `< 0.9.0` | No |
 
 ## Threat Model (Read Before Reporting)
 

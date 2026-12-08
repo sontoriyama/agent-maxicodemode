@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { boundOutput, DEFAULT_MAX_CHARS, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
+import { boundOutput, DEFAULT_MAX_CHARS, EXIT_CODES, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { createSpillHelper, ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
 import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir } from '../src/spill.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, engram, execJson, execTool, gh, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
@@ -1494,15 +1494,321 @@ test('manifest strictly validates string type, rejects unknown/prototype params,
   );
 });
 
-test('spill.read() rejects non-string and empty-string arguments with a clear TypeError', () => {
+test('spill.read() supports paginated object options and rejects invalid arguments with TypeError', () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-type-'));
   try {
     const helper = createSpillHelper(dir);
-    assert.throws(() => helper.read({ path: 'x.json' }), (err) => err instanceof TypeError && /read_spill/.test(err.message));
-    assert.throws(() => helper.read(null), (err) => err instanceof TypeError && /read_spill/.test(err.message));
-    assert.throws(() => helper.read(123), (err) => err instanceof TypeError && /read_spill/.test(err.message));
+    writeFileSync(join(dir, 'sample.json'), JSON.stringify({ ok: true, result: { text: '0123456789abcdefghij' } }));
+
+    // Paginated object mode mirrors MCP read_spill({ name, path, offset, maxChars })
+    const page1 = helper.read({ name: 'sample.json', offset: 0, maxChars: 12 });
+    assert.equal(page1.offset, 0);
+    assert.equal(page1.truncated, true);
+    assert.equal(page1.text.length, 12);
+    assert.equal(page1.nextOffset, 12);
+
+    const page2 = helper.read({ path: join(dir, 'sample.json'), offset: page1.nextOffset, maxChars: 200 });
+    assert.equal(page2.truncated, false);
+    assert.equal(page2.nextOffset, null);
+    assert.deepEqual(JSON.parse(page1.text + page2.text), { ok: true, result: { text: '0123456789abcdefghij' } });
+
+    // Empty options object pages the latest spill
+    const latestPage = helper.read({});
+    assert.equal(latestPage.offset, 0);
+    assert.equal(latestPage.truncated, false);
+
+    // Invalid types (including non-plain objects like Date/RegExp) still throw TypeError
+    assert.throws(() => helper.read(null), (err) => err instanceof TypeError);
+    assert.throws(() => helper.read(123), (err) => err instanceof TypeError);
+    assert.throws(() => helper.read([]), (err) => err instanceof TypeError);
+    assert.throws(() => helper.read(new Date()), (err) => err instanceof TypeError);
+    assert.throws(() => helper.read(/abc/), (err) => err instanceof TypeError);
     assert.throws(() => helper.read(''), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
     assert.throws(() => helper.read('   '), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
+    assert.throws(() => helper.read({ name: '' }), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
+    assert.throws(() => helper.read({ path: '   ' }), (err) => err instanceof TypeError && /non-empty string/.test(err.message));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI E2E harness invariant: stdout is always valid JSON and exit codes follow contract', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-cli-contract-'));
+  const env = { ...process.env, CODEMODE_OUT_DIR: join(dir, 'out') };
+  const runCli = (cliArgs) => new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...cliArgs], { env, windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+
+  try {
+    // 1. console.info/debug/dir/trace + process.stdout.write must not corrupt JSON stdout
+    const noisy = await runCli([
+      '-e',
+      "console.info('INFO-LINE'); console.debug('DEBUG-LINE'); console.dir({ a: 1 }); console.trace('TRACE-STDERR'); process.stdout.write('RAW-STDOUT'); return 42;",
+    ]);
+    assert.equal(noisy.code, EXIT_CODES.OK);
+    const noisyEnv = JSON.parse(noisy.stdout);
+    assert.equal(noisyEnv.ok, true);
+    assert.equal(noisyEnv.result, 42);
+    assert.ok(noisyEnv.logs.includes('INFO-LINE'));
+    assert.ok(noisyEnv.logs.includes('DEBUG-LINE'));
+    assert.ok(noisyEnv.logs.some((l) => l.includes('a: 1')));
+    assert.ok(noisyEnv.logs.includes('RAW-STDOUT'));
+
+    // 2. process.exit(0), process.exit(42), process.exit('1'), and non-coercible Symbol() are blocked -> exit code 3 + ok:false JSON envelope
+    for (const [expr, expected] of [['0', 0], ['42', 42], ["'1'", 1], ['Symbol()', 0]]) {
+      const blocked = await runCli(['-e', `process.exit(${expr}); return 99;`]);
+      assert.equal(blocked.code, EXIT_CODES.EXIT_BLOCKED);
+      const blockedEnv = JSON.parse(blocked.stdout);
+      assert.equal(blockedEnv.ok, false);
+      assert.equal(blockedEnv.error.kind, 'process-exit');
+      assert.equal(blockedEnv.error.exitCode, expected);
+    }
+
+    // 3. --timeout-ms is enforced in CLI -> exit code 124 + ok:false + timedOut:true
+    const timed = await runCli(['--timeout-ms', '120', '-e', 'await new Promise(() => {}); return 1;']);
+    assert.equal(timed.code, EXIT_CODES.TIMEOUT);
+    const timedEnv = JSON.parse(timed.stdout);
+    assert.equal(timedEnv.ok, false);
+    assert.equal(timedEnv.timedOut, true);
+    assert.equal(timedEnv.error.kind, 'timeout');
+    assert.match(timedEnv.error.message, /timed out after 120ms/);
+
+    // 4. Late timers (including late process.exit(0), Symbol(), and null-proto objects) and floating promises must not corrupt stdout or exit early
+    const late = await runCli([
+      '-e',
+      "setTimeout(() => { console.log('LATE-LOG'); process.stdout.write('LATE-RAW'); process.exit(0); process.exit(Symbol('late')); process.exit(Object.create(null)); }, 0); Promise.resolve().then(() => { console.info('LATE-MICRO'); process.exit(Symbol('micro')); }); return 4;",
+    ]);
+    assert.equal(late.code, EXIT_CODES.OK);
+    const lateEnv = JSON.parse(late.stdout);
+    assert.equal(lateEnv.ok, true);
+    assert.equal(lateEnv.result, 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('executeProgram isolates concurrent calls without cross-talking console or stdout logs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-concurrent-exec-'));
+  try {
+    const outDir = join(dir, 'out');
+    const [a, b] = await Promise.all([
+      executeProgram({
+        mode: 'code',
+        source: `
+          console.log('a-1');
+          process.stdout.write('a-raw');
+          await new Promise((r) => setTimeout(r, 30));
+          console.info('a-2');
+          return 'A';
+        `,
+        outDir,
+        label: 'run-a',
+        version: VERSION,
+        isolateProcess: true,
+      }),
+      executeProgram({
+        mode: 'code',
+        source: `
+          console.log('b-1');
+          await new Promise((r) => setTimeout(r, 10));
+          process.stdout.write('b-raw');
+          console.debug('b-2');
+          return 'B';
+        `,
+        outDir,
+        label: 'run-b',
+        version: VERSION,
+        isolateProcess: true,
+      }),
+    ]);
+
+    assert.equal(a.ok, true);
+    assert.equal(b.ok, true);
+    assert.equal(a.envelope.result, 'A');
+    assert.equal(b.envelope.result, 'B');
+    assert.deepEqual(a.logs, ['a-1', 'a-raw', 'a-2']);
+    assert.deepEqual(b.logs, ['b-1', 'b-raw', 'b-2']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('escaped global hook references remain callable after executeProgram releases hooks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-escaped-hooks-'));
+  const origDir = console.dir;
+  const origStdoutWrite = process.stdout.write;
+  const origProcessExit = process.exit;
+  const calls = { dir: [], stdout: [], exit: [] };
+  let captured = null;
+
+  console.dir = (obj) => { calls.dir.push(obj); };
+  process.stdout.write = (chunk, encoding, cb) => {
+    if (chunk === 'post-run-escaped') {
+      calls.stdout.push(chunk);
+      if (typeof encoding === 'function') encoding();
+      else if (typeof cb === 'function') cb();
+      return true;
+    }
+    return origStdoutWrite.call(process.stdout, chunk, encoding, cb);
+  };
+  process.exit = (code) => { calls.exit.push(code); };
+
+  try {
+    const outcome = await executeProgram({
+      mode: 'code',
+      source: `
+        args.capture({
+          dir: console.dir,
+          write: process.stdout.write,
+          exit: process.exit,
+        });
+        return 'ok';
+      `,
+      args: { capture: (refs) => { captured = refs; } },
+      outDir: join(dir, 'out'),
+      label: 'escaped-hooks',
+      version: VERSION,
+      isolateProcess: true,
+    });
+    assert.equal(outcome.ok, true);
+    assert.ok(captured, 'expected captured hook references');
+
+    // Hooks have been released (saved* module refs are now null); calling escaped refs must delegate cleanly.
+    captured.dir({ x: 1 });
+    captured.write('post-run-escaped');
+    captured.exit(7);
+
+    assert.deepEqual(calls.dir, [{ x: 1 }]);
+    assert.deepEqual(calls.stdout, ['post-run-escaped']);
+    assert.deepEqual(calls.exit, [7]);
+  } finally {
+    console.dir = origDir;
+    process.stdout.write = origStdoutWrite;
+    process.exit = origProcessExit;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --validate / --dry-run checks syntax without executing code or side effects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-validate-'));
+  const marker = join(dir, 'should-not-exist.txt');
+  const validFile = join(dir, 'valid.mjs');
+  const invalidFile = join(dir, 'invalid.mjs');
+  writeFileSync(
+    validFile,
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\nexport async function run() { return 1; }\n`,
+  );
+  writeFileSync(invalidFile, 'export async function run( { return 1; }\n');
+
+  try {
+    // Valid inline snippet with side effect that must NOT execute
+    const okInline = await execFileAsync(process.execPath, [
+      RUNNER,
+      '--validate',
+      '-e',
+      `const fs = await import('node:fs'); fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); return 1;`,
+    ]);
+    const okInlineJson = JSON.parse(okInline.stdout);
+    assert.equal(okInlineJson.ok, true);
+    assert.equal(okInlineJson.valid, true);
+    assert.equal(okInlineJson.syntax, 'body');
+    assert.equal(existsSync(marker), false);
+
+    // Invalid inline syntax -> exit 1 + valid:false
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--dry-run', '-e', 'return (']),
+      (err) => {
+        assert.equal(err.code, EXIT_CODES.PROGRAM_ERROR);
+        const parsed = JSON.parse(err.stdout);
+        assert.equal(parsed.ok, false);
+        assert.equal(parsed.valid, false);
+        assert.equal(parsed.error.kind, 'syntax');
+        return true;
+      },
+    );
+
+    // Valid ESM file -> exit 0, top-level side effect must NOT execute
+    const okFile = await execFileAsync(process.execPath, [RUNNER, '--validate', validFile]);
+    const okFileJson = JSON.parse(okFile.stdout);
+    assert.equal(okFileJson.ok, true);
+    assert.equal(okFileJson.valid, true);
+    assert.equal(okFileJson.syntax, 'module');
+    assert.equal(existsSync(marker), false);
+
+    // Invalid ESM file -> exit 1
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--validate', invalidFile]),
+      (err) => {
+        assert.equal(err.code, EXIT_CODES.PROGRAM_ERROR);
+        const parsed = JSON.parse(err.stdout);
+        assert.equal(parsed.ok, false);
+        assert.equal(parsed.valid, false);
+        assert.equal(parsed.error.kind, 'syntax');
+        return true;
+      },
+    );
+
+    // Valid inline ESM snippet -> exit 0, syntax:'module', side effects NOT executed
+    const okInlineEsm = await execFileAsync(process.execPath, [
+      RUNNER,
+      '--validate',
+      '-e',
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'ran'); export async function run() { return 1; }`,
+    ]);
+    const okInlineEsmJson = JSON.parse(okInlineEsm.stdout);
+    assert.equal(okInlineEsmJson.ok, true);
+    assert.equal(okInlineEsmJson.valid, true);
+    assert.equal(okInlineEsmJson.syntax, 'module');
+    assert.equal(existsSync(marker), false);
+
+    // Invalid inline ESM snippet -> exit 1
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--validate', '-e', 'export async function run( { return 1; }']),
+      (err) => {
+        assert.equal(err.code, EXIT_CODES.PROGRAM_ERROR);
+        const parsed = JSON.parse(err.stdout);
+        assert.equal(parsed.ok, false);
+        assert.equal(parsed.valid, false);
+        assert.equal(parsed.error.kind, 'syntax');
+        return true;
+      },
+    );
+
+    // Valid & empty --validate --stdin
+    const runStdin = (input) => new Promise((resolveRun) => {
+      const child = spawn(process.execPath, [RUNNER, '--validate', '--stdin'], { windowsHide: true });
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.on('close', (code) => resolveRun({ code, stdout }));
+      child.stdin.end(input);
+    });
+    const okStdin = await runStdin('return 123;');
+    assert.equal(okStdin.code, EXIT_CODES.OK);
+    assert.equal(JSON.parse(okStdin.stdout).valid, true);
+    const emptyStdin = await runStdin('   ');
+    assert.equal(emptyStdin.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.equal(JSON.parse(emptyStdin.stdout).valid, false);
+
+    // --validate with invalid jsonArgs -> exit 2
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--validate', '-e', 'return 1', '{not json']),
+      (err) => err.code === EXIT_CODES.USAGE_ERROR,
+    );
+
+    // --validate combined with --serve-mcp or --list-tools -> exit 2 with specific message
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--validate', '--serve-mcp']),
+      (err) => err.code === EXIT_CODES.USAGE_ERROR && /cannot be combined with --serve-mcp/.test(err.stderr),
+    );
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [RUNNER, '--validate', '--list-tools']),
+      (err) => err.code === EXIT_CODES.USAGE_ERROR && /cannot be combined with --list-tools/.test(err.stderr),
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

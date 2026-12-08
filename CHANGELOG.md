@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-08
+
+Hardening & additive minor release sealing the CLI output/exit contract, making `executeProgram` concurrency-safe as a library, unifying `spill.read()` with paginated `read_spill`, and adding `--validate` / `--dry-run` for CI.
+
+### Added
+
+- **Explicit CLI exit-code contract (`src/run.mjs`, `README.md`):** Exported `EXIT_CODES` (`0` ok, `1` program/runtime/syntax error, `2` CLI/config error, `3` blocked `process.exit()`, `124` timeout) and documented the table in `--help` and `README.md`.
+- **Paginated `spill.read({ name?, path?, offset?, maxChars? })` (`src/executor.mjs`):** `spill.read()` now accepts either the existing optional string path/filename (returning parsed JSON) or a pagination options object returning `{ text, totalChars, offset, truncated, nextOffset }` matching MCP `read_spill`.
+- **Syntax validation mode (`--validate` / `--dry-run`) (`src/run.mjs`, `src/executor.mjs`):** Parses and syntax-checks `<program.mjs>`, `--code`/`-e`, or `-`/`--stdin` without executing code or spawning upstream MCP servers; emits `{ ok, valid, syntax, ... }` with exit `0` (valid) or `1` (syntax error).
+- **Structured timeout and exit-block errors (`src/executor.mjs`, `src/mcp-server.mjs`):** Exported `ProcessExitBlockedError` (`error.kind === "process-exit"`, `exitCode`) and `ExecutionTimeoutError` (`error.kind === "timeout"`, `timedOut: true` preserved through `formatBoundedEnvelope`).
+- **E2E harness invariant & concurrency tests (`test/codemode.test.mjs`):** Verified against the real CLI binary that `console.info`/`debug`/`dir`/`trace`, `process.stdout.write`, `process.exit()`, `--timeout-ms`, and late timers always produce parseable JSON stdout and exact contract exit codes, plus concurrent `executeProgram()` isolation and `--validate` tests.
+
+### Fixed
+
+- **CLI `process.exit()` false success (`src/run.mjs`, `src/executor.mjs`):** Enabled `isolateProcess: true` in CLI execution so `process.exit(code)` is blocked and produces a valid `{ ok: false, error: { kind: "process-exit", exitCode } }` envelope with exit code `3` instead of empty stdout and exit `0`.
+- **CLI `--timeout-ms` ignored & unref'd timer exit (`src/run.mjs`, `src/executor.mjs`):** Wired `opts.timeoutMs` into CLI `executeProgram()` and removed `timer.unref()` on the execution timeout (still cleared in `finally`) so hanging promises reliably abort with `timedOut: true` and exit code `124`.
+- **CLI stdout leaks & post-run timers (`src/run.mjs`, `src/executor.mjs`):** Diverted `process.stdout.write` to `stderr` in CLI mode (matching `--serve-mcp`), captured `console.info`/`debug`/`dir` and `process.stdout.write` into `envelope.logs`, wrote the final envelope through the raw stdout writer, and performed explicit flush + exit so late timers cannot append after the JSON or hang the process.
+- **Global `console.log` race in concurrent `executeProgram()` (`src/executor.mjs`):** Replaced raw global patching with `AsyncLocalStorage` + refcounted global hooks and a scoped `console` parameter so parallel library calls never cross-talk or prematurely restore globals.
+- **Stale supported version in `SECURITY.md`:** Updated supported versions table to `0.9.x`.
+
+### Improved
+
+- **Docs & positioning (`README.md`):** Surfaced "NOT a security sandbox" in the lead summary, promoted `--serve-mcp --catalog-limit 0` (invariant prompt caching) in the 1-Minute Setup section, and documented `--validate`/`--dry-run`, CLI `--timeout-ms`, paginated `spill.read({})`, and the exit-code table.
+
 ## [0.8.6] - 2026-12-08
 
 Patch release fixing four reproducible bugs surfaced by live testing against PiG 1.7.0, plus stricter frontmatter/manifest validation and clearer PiG/Windows documentation.

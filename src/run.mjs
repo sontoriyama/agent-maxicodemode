@@ -21,9 +21,27 @@ import {
   parseMaxChars,
   resolveOutDirConfig,
   safeJsonStringify,
+  validateProgram,
 } from './executor.mjs';
 
-export { boundOutput, createSpillHelper, DEFAULT_MAX_CHARS, executeProgram, formatBoundedEnvelope, parseMaxChars, safeJsonStringify };
+export {
+  boundOutput,
+  createSpillHelper,
+  DEFAULT_MAX_CHARS,
+  executeProgram,
+  formatBoundedEnvelope,
+  parseMaxChars,
+  safeJsonStringify,
+  validateProgram,
+};
+
+export const EXIT_CODES = Object.freeze({
+  OK: 0,
+  PROGRAM_ERROR: 1,
+  USAGE_ERROR: 2,
+  EXIT_BLOCKED: 3,
+  TIMEOUT: 124,
+});
 
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
@@ -87,6 +105,7 @@ export function parseCliArgs(argv, env = process.env) {
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
+    validate: false,
   };
   let hasCliCatalogLimit = false;
 
@@ -130,6 +149,8 @@ export function parseCliArgs(argv, env = process.env) {
       opts.deprecatedNoDefaultPlugins = true;
     } else if (arg === '--always-spill') {
       opts.alwaysSpill = true;
+    } else if (arg === '--validate' || arg === '--dry-run') {
+      opts.validate = true;
     } else if (arg === '--serve-mcp') {
       opts.mode = 'serve-mcp';
     } else if (arg === '--allow-tools') {
@@ -191,6 +212,9 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode === 'serve-mcp') {
+    if (opts.validate) {
+      throw new Error('--validate / --dry-run cannot be combined with --serve-mcp');
+    }
     if (!hasCliCatalogLimit && hasEnvCatalogLimit) {
       opts.catalogLimit = parseCatalogLimit(rawEnvCatalogLimit, 'CODEMODE_CATALOG_LIMIT');
     }
@@ -201,8 +225,15 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode === 'list-tools') {
+    if (opts.validate) {
+      throw new Error('--validate / --dry-run cannot be combined with --list-tools');
+    }
     if (!opts.listFilter && positional.length > 0) opts.listFilter = positional[0];
     return opts;
+  }
+
+  if (opts.validate && !['file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
+    throw new Error('--validate / --dry-run requires a program (<program.mjs>, --code/-e, or -/--stdin)');
   }
 
   if (opts.mode === 'code') {
@@ -261,15 +292,16 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
+    'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
   ].join('\n');
 }
@@ -296,6 +328,35 @@ export function buildRuntime(opts) {
   return { mcpBridge, registry };
 }
 
+function writeAndFlush(stream, writer, text) {
+  if (!stream || stream.writableDestroyed || stream.writableEnded) {
+    return Promise.resolve();
+  }
+  return new Promise((resolveWrite) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(guard);
+      stream.off?.('close', finish);
+      resolveWrite();
+    };
+    const guard = setTimeout(finish, 1000);
+    guard.unref?.();
+    // Keep a silent error listener attached until rawExit so a delayed EPIPE
+    // emitted on the next tick after writer's callback cannot become an
+    // Unhandled 'error' event.
+    stream.on?.('error', () => {});
+    stream.once?.('error', finish);
+    stream.once?.('close', finish);
+    try {
+      writer(text, finish);
+    } catch {
+      finish();
+    }
+  });
+}
+
 async function main() {
   let opts;
   try {
@@ -303,7 +364,7 @@ async function main() {
   } catch (e) {
     console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
     printUsage();
-    process.exit(2);
+    process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
   if (opts.mode === 'version') {
@@ -323,11 +384,53 @@ async function main() {
 
   if (!opts.mode) {
     printUsage();
-    process.exit(2);
+    process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
   if (opts.deprecatedNoDefaultPlugins) {
     console.error('[codemode] warning: --no-default-plugins is deprecated and will be removed in v1.0.0; use --plugins= instead.');
+  }
+
+  if (opts.validate) {
+    if (opts.argsJson !== undefined) {
+      try {
+        JSON.parse(opts.argsJson);
+      } catch {
+        console.error('[codemode] invalid jsonArgs');
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+    }
+    const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
+    let source;
+    let sourceError;
+    if (opts.mode === 'code') {
+      source = opts.code;
+    } else if (opts.mode === 'stdin') {
+      try {
+        source = await readStdin();
+      } catch (e) {
+        sourceError = e instanceof Error ? e : new Error(String(e));
+      }
+    }
+    const check = validateProgram({
+      mode: opts.mode === 'file' ? 'file' : 'code',
+      source,
+      programPath: opts.programPath,
+      emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
+      sourceError,
+    });
+    const envelope = {
+      ok: check.ok,
+      valid: check.valid,
+      version: VERSION,
+      program: programLabel,
+      mode: opts.mode,
+      ...(check.syntax ? { syntax: check.syntax } : {}),
+      ...(check.error ? { error: check.error } : {}),
+    };
+    console.log(safeJsonStringify(envelope, 2));
+    process.exitCode = check.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
   }
 
   let mcpBridge = null;
@@ -337,7 +440,7 @@ async function main() {
   } catch (e) {
     await mcpBridge?.closeAll();
     console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
-    process.exit(2);
+    process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
   if (opts.mode === 'serve-mcp') {
@@ -361,7 +464,7 @@ async function main() {
       console.log(safeJsonStringify({ tools: [...staticTools, ...mcpTools] }, 2));
     } catch (e) {
       console.error(`[codemode] list-tools-failed: ${e instanceof Error ? e.message : String(e)}`);
-      process.exitCode = 1;
+      process.exitCode = EXIT_CODES.PROGRAM_ERROR;
     } finally {
       await mcpBridge?.closeAll();
     }
@@ -375,7 +478,7 @@ async function main() {
       args = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
     } catch {
       console.error('[codemode] invalid jsonArgs');
-      process.exit(2);
+      process.exit(EXIT_CODES.USAGE_ERROR);
     }
   }
 
@@ -396,44 +499,87 @@ async function main() {
     }
   }
 
+  // stdout is reserved exclusively for the final JSON envelope, and process.exit
+  // stays blocked until rawExit(exitCode) so late timers/callbacks firing during
+  // mcpBridge.closeAll() or stdout flush cannot kill the process with exit 0.
+  const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+  const rawExit = process.exit.bind(process);
+  const stderrWrite = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (chunk, encoding, callback) => {
+    if (typeof encoding === 'function') {
+      stderrWrite(chunk, encoding);
+    } else if (encoding !== undefined) {
+      stderrWrite(chunk, encoding, callback);
+    } else {
+      stderrWrite(chunk, callback);
+    }
+    return true;
+  };
+  process.exit = (code) => {
+    let rendered;
+    try {
+      rendered = String(code ?? 0);
+    } catch {
+      rendered = '<unprintable>';
+    }
+    stderrWrite(`[codemode] ignored post-run process.exit(${rendered})\n`);
+  };
+
   let outcome;
   try {
-    outcome = await executeProgram({
-      mode: opts.mode === 'file' ? 'file' : 'code',
-      source,
-      programPath: opts.programPath,
-      args,
-      registry,
-      spill: createSpillHelper(outConfig),
-      outDir: outConfig,
-      alwaysSpill: opts.alwaysSpill,
-      label: programLabel,
-      spillStem,
-      version: VERSION,
-      maxChars,
-      emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
-      sourceError,
-    });
-  } finally {
-    await mcpBridge?.closeAll();
-  }
+    try {
+      outcome = await executeProgram({
+        mode: opts.mode === 'file' ? 'file' : 'code',
+        source,
+        programPath: opts.programPath,
+        args,
+        registry,
+        spill: createSpillHelper(outConfig),
+        outDir: outConfig,
+        alwaysSpill: opts.alwaysSpill,
+        label: programLabel,
+        spillStem,
+        version: VERSION,
+        maxChars,
+        timeoutMs: opts.timeoutMs,
+        isolateProcess: true,
+        emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
+        sourceError,
+      });
+    } finally {
+      await mcpBridge?.closeAll();
+    }
 
-  const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
-    hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect spill.path with spill.read().',
-  });
-  console.log(shown);
-  const outPath = outcome.spillPath;
-  const spillNote = outPath
-    ? `; full output: ${outPath}`
-    : outcome.spillError
-      ? `; spill-failed: ${outcome.spillError}`
-      : '';
-  if (truncated || outcome.truncated) {
-    console.error(`[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}`);
-  } else {
-    console.error(`[codemode] v${VERSION} ${outcome.text.length} chars${spillNote}`);
+    const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
+      hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect spill.path with spill.read().',
+    });
+    const outPath = outcome.spillPath;
+    const spillNote = outPath
+      ? `; full output: ${outPath}`
+      : outcome.spillError
+        ? `; spill-failed: ${outcome.spillError}`
+        : '';
+    const diagLine = truncated || outcome.truncated
+      ? `[codemode] v${VERSION} output-limit: ${outcome.text.length} chars > ${maxChars}${spillNote}\n`
+      : `[codemode] v${VERSION} ${outcome.text.length} chars${spillNote}\n`;
+
+    const exitCode = outcome.ok
+      ? EXIT_CODES.OK
+      : outcome.timedOut
+        ? EXIT_CODES.TIMEOUT
+        : outcome.exitBlocked
+          ? EXIT_CODES.EXIT_BLOCKED
+          : EXIT_CODES.PROGRAM_ERROR;
+
+    process.exitCode = exitCode;
+    await writeAndFlush(process.stdout, rawStdoutWrite, `${shown}\n`);
+    await writeAndFlush(process.stderr, stderrWrite, diagLine);
+    rawExit(exitCode);
+  } catch (e) {
+    process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+    await writeAndFlush(process.stderr, stderrWrite, `[codemode] fatal: ${e instanceof Error ? e.message : String(e)}\n`);
+    rawExit(EXIT_CODES.PROGRAM_ERROR);
   }
-  if (!outcome.ok) process.exitCode = 1;
 }
 
 if (isDirectCliRun()) {

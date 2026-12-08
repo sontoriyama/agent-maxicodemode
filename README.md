@@ -3,10 +3,10 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~55 kB packed](https://img.shields.io/badge/packed-~55_kB-informational)
+![Size: ~71 kB packed](https://img.shields.io/badge/packed-~71_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
+**Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens (local runner, NOT a security sandbox).**  
 Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
@@ -87,6 +87,8 @@ claude mcp add codemode -- mcp-code-mode --serve-mcp --mcp-config /absolute/path
 
 See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, zero-install `npx` variants, Windows path tips, and `--allow-tools` hardening.
 
+> **Tip (invariant prompt caching):** Pass `--catalog-limit 0` (or `CODEMODE_CATALOG_LIMIT=0`) in `--serve-mcp` when you want a static ~502-token `tools/list` schema that never changes between turns and spawns zero upstreams until first use — ideal for prompt caching and catalogs of ~10+ tools.
+>
 > **Do not declare the same upstream twice** (once at the host level and once inside `upstreams.json`): you will duplicate its tools, prompt tokens, and spawned processes.
 
 ### Explicit Limitations & Security Model
@@ -190,7 +192,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 - **Dual-era stdio MCP server (`--serve-mcp`):** Exposes `run_code` and `read_spill` (plus `list_tools` only when the upstream catalog exceeds the ~6 KB embedded budget). Supports modern stateless `2026-07-28` (`_meta` + `server/discover`) and legacy `initialize` (`2025-11-25`) clients over NDJSON JSON-RPC 2.0.
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
-- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized runs emit a compact valid-JSON envelope pointing to `spill.path` (falling back to head+tail truncation only if spilling failed or `maxChars` is too tiny for the minimal envelope), so `jq`/CI pipelines never break and follow-up turns can filter (`spill.read(nameOrPath?: string)`) or page (`read_spill({ name?, path?, offset?, maxChars? })`) without re-running tools.
+- **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized runs emit a compact valid-JSON envelope pointing to `spill.path` (falling back to head+tail truncation only if spilling failed or `maxChars` is too tiny for the minimal envelope), so `jq`/CI pipelines never break and follow-up turns can filter (`spill.read(nameOrPath?: string)`) or page (`spill.read({ name?, path?, offset?, maxChars? })` / MCP `read_spill`) without re-running tools.
 - **Declarative CLI manifests & opt-in plugins:** Plug in internal CLIs with `--manifest <file>` (typed validation + anti-flag-injection via `execFile` without shell) or enable the optional built-in `gh` / `engram` plugins on demand via `--plugins gh,engram` or `CODEMODE_PLUGINS=gh,engram`.
 
 ## MCP Server Mode (`--serve-mcp`) Details
@@ -215,16 +217,25 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS`.
+- `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
 - `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
-- `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
+- `--timeout-ms <n>`: hard timeout per execution in both CLI and `--serve-mcp` modes (default `120000`). In CLI mode, expiration emits `{ ok: false, timedOut: true, error: { kind: "timeout", ... } }` and exits `124`.
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~502-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_MCP_VERBOSE` (`1`).
 
-Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every run prints a JSON envelope with a `version` field; when stdout had to be truncated the envelope also carries `spill.path`, so the next turn can filter the full file without parsing stderr. Small outputs do not touch disk unless `--always-spill` is passed. Exit codes: `0` program ran (`ok: true`), `1` program threw (`ok: false` plus `error`), `2` invalid usage or `jsonArgs` (nothing runs, no spill).
+Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, and `spill.path` when truncated) and a deterministic exit code:
+
+| Exit code | Meaning |
+| :---: | :--- |
+| `0` | Program succeeded (`ok: true`) or `--validate` passed (`valid: true`). |
+| `1` | Program/runtime/syntax error (`ok: false` plus `error`). |
+| `2` | Invalid CLI usage, `jsonArgs`, or config/registry init (nothing ran, no spill). |
+| `3` | `process.exit()` was called inside the program and blocked (`error.kind === "process-exit"`). |
+| `124` | Execution exceeded `--timeout-ms` (`timedOut: true`, `error.kind === "timeout"`). |
 
 ## FAQ
 

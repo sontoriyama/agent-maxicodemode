@@ -1,6 +1,8 @@
 // Shared execution core: own the console capture, spill envelope and optional
 // timeout/abort so the CLI front-end (run.mjs) and the MCP front-end
 // (mcp-server.mjs) run exactly the same program semantics.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -24,6 +26,38 @@ export const DEFAULT_MAX_CHARS = 32000;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected token 'export'|cannot use 'import\.meta' outside a module/i;
+
+export class ProcessExitBlockedError extends Error {
+  constructor(code = 0, label = 'run_code') {
+    let normalized = 0;
+    if (code !== undefined && code !== null && code !== '') {
+      try {
+        const parsed = Number(code);
+        if (Number.isInteger(parsed)) normalized = parsed;
+      } catch {
+        normalized = 0;
+      }
+    }
+    super(`process.exit(${normalized}) is not allowed inside ${label}`);
+    this.name = 'ProcessExitBlockedError';
+    this.exitCode = normalized;
+  }
+}
+
+export class ExecutionTimeoutError extends Error {
+  constructor(timeoutMs, label = 'run_code') {
+    super(`${label} timed out after ${timeoutMs}ms`);
+    this.name = 'ExecutionTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+const executionContext = new AsyncLocalStorage();
+let activeRuns = 0;
+let activeIsolatedRuns = 0;
+let savedConsole = null;
+let savedStdoutWrite = null;
+let savedProcessExit = null;
 
 export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -99,6 +133,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const bare = {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: bareError }),
+    ...(envelope.timedOut ? { timedOut: true } : {}),
     truncated: true,
     totalChars: outcome.text.length,
     spill: { path: outcome.spillPath },
@@ -106,6 +141,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const core = {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: errorSummary }),
+    ...(envelope.timedOut ? { timedOut: true } : {}),
     truncated: true,
     totalChars: outcome.text.length,
     spill: { path: outcome.spillPath },
@@ -115,6 +151,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     version: envelope.version,
     program: envelope.program,
     ...(outcome.ok ? {} : { error: errorSummary }),
+    ...(envelope.timedOut ? { timedOut: true } : {}),
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -129,6 +166,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     finishedAt: envelope.finishedAt,
     logs: envelope.logs,
     ...(outcome.ok ? {} : { error: errorSummary }),
+    ...(envelope.timedOut ? { timedOut: true } : {}),
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -158,6 +196,12 @@ export function normalizeError(err) {
   if (err instanceof ToolCallError) {
     return { kind: 'tool-call', toolName: err.toolName, message: err.message };
   }
+  if (err instanceof ProcessExitBlockedError) {
+    return { kind: 'process-exit', exitCode: err.exitCode, message: err.message };
+  }
+  if (err instanceof ExecutionTimeoutError) {
+    return { kind: 'timeout', timeoutMs: err.timeoutMs, message: err.message };
+  }
   if (err instanceof Error) {
     return { kind: 'exception', message: err.message };
   }
@@ -168,20 +212,34 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
   const config = normalizeOutConfig(outDirOrConfig);
   return Object.freeze({
     dir: config.outDir,
-    read(nameOrPath) {
-      if (nameOrPath !== undefined) {
-        if (typeof nameOrPath !== 'string') {
+    read(nameOrPathOrOpts) {
+      if (nameOrPathOrOpts !== undefined) {
+        const isPlainObject = nameOrPathOrOpts !== null
+          && typeof nameOrPathOrOpts === 'object'
+          && !Array.isArray(nameOrPathOrOpts)
+          && (Object.getPrototypeOf(nameOrPathOrOpts) === Object.prototype || Object.getPrototypeOf(nameOrPathOrOpts) === null);
+        if (isPlainObject) {
+          const { name, path, offset, maxChars } = nameOrPathOrOpts;
+          if (name !== undefined && (typeof name !== 'string' || name.trim().length === 0)) {
+            throw new TypeError('spill.read({ name }) expects a non-empty string');
+          }
+          if (path !== undefined && (typeof path !== 'string' || path.trim().length === 0)) {
+            throw new TypeError('spill.read({ path }) expects a non-empty string');
+          }
+          return readSpillPage(config, { name, path, offset, maxChars });
+        }
+        if (typeof nameOrPathOrOpts !== 'string') {
           throw new TypeError(
-            'spill.read(nameOrPath) expects an optional string path or filename (for paginated object options use MCP read_spill({ name, path, offset, maxChars }))',
+            'spill.read(arg) expects an optional string path/filename or pagination options { name?, path?, offset?, maxChars? }',
           );
         }
-        if (nameOrPath.trim().length === 0) {
+        if (nameOrPathOrOpts.trim().length === 0) {
           throw new TypeError(
             'spill.read(nameOrPath) expects a non-empty string path or filename (omit the argument to read the latest spill)',
           );
         }
       }
-      return JSON.parse(readFileSync(resolveSpillTarget(config, nameOrPath), 'utf8'));
+      return JSON.parse(readFileSync(resolveSpillTarget(config, nameOrPathOrOpts), 'utf8'));
     },
   });
 }
@@ -268,6 +326,7 @@ async function executeSourceCode(code, scope) {
       'spill',
       'listTools',
       'callTool',
+      'console',
       code,
     );
   } catch (err) {
@@ -283,7 +342,175 @@ async function executeSourceCode(code, scope) {
     scope.spill,
     scope.listTools,
     scope.callTool,
+    scope.console ?? console,
   );
+}
+
+function checkModuleSyntaxWithNode(args, input) {
+  const isRealNode = Boolean(process.versions?.node) && !process.versions?.bun && !process.versions?.deno;
+  if (!isRealNode) {
+    throw new Error('--validate / --dry-run module syntax check requires Node.js (refusing to invoke --check on a non-Node runtime)');
+  }
+  const res = spawnSync(process.execPath, args, {
+    input,
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  if (res.error) throw res.error;
+  if (res.status === 0) return { valid: true };
+  const detail = (res.stderr || res.stdout || 'syntax check failed').trim();
+  const err = new SyntaxError(detail);
+  throw err;
+}
+
+export function validateProgram({
+  mode,
+  source,
+  programPath,
+  emptySourceMessage,
+  sourceError,
+} = {}) {
+  try {
+    if (sourceError) throw sourceError;
+    if (mode === 'file') {
+      const resolvedPath = resolve(programPath);
+      readFileSync(resolvedPath, 'utf8');
+      checkModuleSyntaxWithNode(['--check', resolvedPath]);
+      return { ok: true, valid: true, syntax: 'module' };
+    }
+    if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+      throw new Error(emptySourceMessage);
+    }
+    try {
+      new AsyncFunction(
+        'tools',
+        'args',
+        'mapBounded',
+        'execTool',
+        'execJson',
+        'spill',
+        'listTools',
+        'callTool',
+        'console',
+        source,
+      );
+      return { ok: true, valid: true, syntax: 'body' };
+    } catch (err) {
+      if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
+      checkModuleSyntaxWithNode(['--check', '--input-type=module'], source);
+      return { ok: true, valid: true, syntax: 'module' };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      valid: false,
+      error: err instanceof SyntaxError
+        ? { kind: 'syntax', message: err.message }
+        : normalizeError(err),
+    };
+  }
+}
+
+function createScopedConsole(ctx, originals) {
+  const makeForwarder = (method) => (...parts) => {
+    if (!ctx.finished) {
+      ctx.logs.push(parts.map(formatLogPart).join(' '));
+      return;
+    }
+    originals[method].apply(console, parts);
+  };
+  return Object.assign(Object.create(console), {
+    log: makeForwarder('log'),
+    info: makeForwarder('info'),
+    debug: makeForwarder('debug'),
+    dir: (obj, opts) => {
+      if (!ctx.finished) {
+        ctx.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        return;
+      }
+      originals.dir.call(console, obj, opts);
+    },
+  });
+}
+
+function acquireGlobalHooks(isolateProcess) {
+  activeRuns += 1;
+  if (activeRuns === 1) {
+    savedConsole = {
+      log: console.log,
+      info: console.info,
+      debug: console.debug,
+      dir: console.dir,
+    };
+    const origDir = savedConsole.dir;
+    const makeLogger = (original) => (...parts) => {
+      const store = executionContext.getStore();
+      if (store && !store.finished) {
+        store.logs.push(parts.map(formatLogPart).join(' '));
+        return;
+      }
+      original.apply(console, parts);
+    };
+    console.log = makeLogger(savedConsole.log);
+    console.info = makeLogger(savedConsole.info);
+    console.debug = makeLogger(savedConsole.debug);
+    console.dir = (obj, opts) => {
+      const store = executionContext.getStore();
+      if (store && !store.finished) {
+        store.logs.push(inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }));
+        return;
+      }
+      origDir.call(console, obj, opts);
+    };
+  }
+  if (isolateProcess) {
+    activeIsolatedRuns += 1;
+    if (activeIsolatedRuns === 1) {
+      const origStdoutWrite = process.stdout.write;
+      const origProcessExit = process.exit;
+      savedStdoutWrite = origStdoutWrite;
+      savedProcessExit = origProcessExit;
+      process.stdout.write = (chunk, encoding, callback) => {
+        const store = executionContext.getStore();
+        if (store?.isolateProcess && !store.finished) {
+          store.logs.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
+          if (typeof encoding === 'function') encoding();
+          else if (typeof callback === 'function') callback();
+          return true;
+        }
+        return origStdoutWrite.call(process.stdout, chunk, encoding, callback);
+      };
+      process.exit = (code) => {
+        const store = executionContext.getStore();
+        if (store?.isolateProcess && !store.finished) {
+          throw new ProcessExitBlockedError(code, store.label);
+        }
+        return origProcessExit.call(process, code);
+      };
+    }
+  }
+  return savedConsole;
+}
+
+function releaseGlobalHooks(isolateProcess) {
+  activeRuns = Math.max(0, activeRuns - 1);
+  if (activeRuns === 0 && savedConsole) {
+    console.log = savedConsole.log;
+    console.info = savedConsole.info;
+    console.debug = savedConsole.debug;
+    console.dir = savedConsole.dir;
+    savedConsole = null;
+  }
+  if (isolateProcess) {
+    activeIsolatedRuns = Math.max(0, activeIsolatedRuns - 1);
+    if (activeIsolatedRuns === 0) {
+      if (savedStdoutWrite) process.stdout.write = savedStdoutWrite;
+      if (savedProcessExit) process.exit = savedProcessExit;
+      savedStdoutWrite = null;
+      savedProcessExit = null;
+    }
+  }
 }
 
 export async function executeProgram({
@@ -314,38 +541,16 @@ export async function executeProgram({
   let failed = false;
   let errorPayload;
 
-  const originalLog = console.log;
-  const originalWrite = process.stdout.write;
-  const originalExit = process.exit;
-
-  console.log = (...parts) => logs.push(parts.map(formatLogPart).join(' '));
-  if (isolateProcess) {
-    process.stdout.write = (chunk, encoding, callback) => {
-      logs.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk));
-      if (typeof encoding === 'function') encoding();
-      else if (typeof callback === 'function') callback();
-      return true;
-    };
-    process.exit = (code) => {
-      throw new Error(`process.exit(${code ?? 0}) is not allowed inside run_code`);
-    };
-  }
+  const ctx = {
+    logs,
+    isolateProcess: Boolean(isolateProcess),
+    label,
+    finished: false,
+  };
 
   const controller = new AbortController();
-  let timer = null;
-  const abortFromOutside = () => controller.abort(signal.reason);
-  if (signal) {
-    if (signal.aborted) controller.abort(signal.reason);
-    else signal.addEventListener('abort', abortFromOutside, { once: true });
-  }
-  if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      controller.abort(new Error(`run_code timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-  }
-
   const runSignal = controller.signal;
+  const abortFromOutside = () => controller.abort(signal.reason);
   const withRunSignal = (opts) => (
     opts === undefined || opts === null
       ? { signal: runSignal }
@@ -372,61 +577,86 @@ export async function executeProgram({
     withRunSignal(opts),
   );
 
-  const scope = {
-    tools: registry,
-    args,
-    spill,
-    listTools,
-    callTool,
-    mapBounded: scopedMapBounded,
-    execTool: scopedExecTool,
-    execJson: scopedExecJson,
-    signal: runSignal,
-  };
+  let timer = null;
+  let hooksAcquired = false;
+  let listenerAttached = false;
 
   try {
-    const programPromise = (async () => {
-      if (sourceError) throw sourceError;
-      if (emptySourceMessage && String(source ?? '').trim().length === 0) {
-        throw new Error(emptySourceMessage);
-      }
-      if (mode === 'file') {
-        const url = `${pathToFileURL(resolve(programPath)).href}?t=${Date.now()}`;
-        const mod = await import(url);
-        const run = mod.run ?? mod.default;
-        if (typeof run !== 'function') {
-          throw new Error('program must export run({ tools, args }) or a default function');
-        }
-        return run(scope);
-      }
-      return executeSourceCode(source, scope);
-    })();
+    const originals = acquireGlobalHooks(ctx.isolateProcess);
+    hooksAcquired = true;
+    const scopedConsole = createScopedConsole(ctx, originals);
 
-    const aborted = new Promise((_resolve, reject) => {
-      if (controller.signal.aborted) {
-        reject(controller.signal.reason ?? new Error('aborted'));
-        return;
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener('abort', abortFromOutside, { once: true });
+        listenerAttached = true;
       }
-      controller.signal.addEventListener(
-        'abort',
-        () => reject(controller.signal.reason ?? new Error('aborted')),
-        { once: true },
-      );
+    }
+    if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        controller.abort(new ExecutionTimeoutError(timeoutMs, label));
+      }, timeoutMs);
+    }
+
+    const scope = {
+      tools: registry,
+      args,
+      spill,
+      listTools,
+      callTool,
+      mapBounded: scopedMapBounded,
+      execTool: scopedExecTool,
+      execJson: scopedExecJson,
+      signal: runSignal,
+      console: scopedConsole,
+    };
+
+    result = await executionContext.run(ctx, async () => {
+      const programPromise = (async () => {
+        if (sourceError) throw sourceError;
+        if (emptySourceMessage && String(source ?? '').trim().length === 0) {
+          throw new Error(emptySourceMessage);
+        }
+        if (mode === 'file') {
+          const url = `${pathToFileURL(resolve(programPath)).href}?t=${Date.now()}`;
+          const mod = await import(url);
+          const run = mod.run ?? mod.default;
+          if (typeof run !== 'function') {
+            throw new Error('program must export run({ tools, args }) or a default function');
+          }
+          return run(scope);
+        }
+        return executeSourceCode(source, scope);
+      })();
+
+      const aborted = new Promise((_resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        controller.signal.addEventListener(
+          'abort',
+          () => reject(controller.signal.reason ?? new Error('aborted')),
+          { once: true },
+        );
+      });
+      programPromise.catch(() => {});
+      return Promise.race([programPromise, aborted]);
     });
-    programPromise.catch(() => {});
-    result = await Promise.race([programPromise, aborted]);
   } catch (e) {
     failed = true;
     errorPayload = normalizeError(e);
   } finally {
+    ctx.finished = true;
     if (timer) clearTimeout(timer);
-    if (signal) signal.removeEventListener('abort', abortFromOutside);
-    console.log = originalLog;
-    if (isolateProcess) {
-      process.stdout.write = originalWrite;
-      process.exit = originalExit;
-    }
+    if (listenerAttached && signal) signal.removeEventListener('abort', abortFromOutside);
+    if (hooksAcquired) releaseGlobalHooks(ctx.isolateProcess);
   }
+
+  const timedOut = failed && errorPayload?.kind === 'timeout';
+  const exitBlocked = failed && errorPayload?.kind === 'process-exit';
 
   const finishedAt = new Date().toISOString();
   const stamp = startedAt.replace(/[:.]/g, '-');
@@ -442,6 +672,7 @@ export async function executeProgram({
       finishedAt,
       logs,
       ...(failed ? { error: errorPayload } : { result: result ?? null }),
+      ...(timedOut ? { timedOut: true } : {}),
       ...(spillPath ? { spill: { path: spillPath } } : {}),
     };
     try {
@@ -456,6 +687,7 @@ export async function executeProgram({
         finishedAt,
         logs,
         error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
+        ...(timedOut ? { timedOut: true } : {}),
         ...(spillPath ? { spill: { path: spillPath } } : {}),
       };
       return { envelope: fallback, text: safeJsonStringify(fallback, 2) };
@@ -492,6 +724,8 @@ export async function executeProgram({
 
   return {
     ok: !failed,
+    timedOut,
+    exitBlocked,
     envelope: serialized.envelope,
     text: serialized.text,
     logs,

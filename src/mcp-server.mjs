@@ -4,7 +4,7 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
-import { createSpillHelper, executeProgram, formatBoundedEnvelope, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { ToolCallError } from './tools.mjs';
 
@@ -453,7 +453,7 @@ export async function runMcpServer({
         // hard timeout also cancels in-flight upstream MCP requests instead of
         // leaving them running with no notifications/cancelled.
         const timeoutTimer = setTimeout(() => {
-          controller.abort(new Error(`run_code timed out after ${runTimeoutMs}ms`));
+          controller.abort(new ExecutionTimeoutError(runTimeoutMs, 'run_code'));
         }, runTimeoutMs);
         timeoutTimer.unref?.();
         try {
