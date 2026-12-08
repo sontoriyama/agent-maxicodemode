@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-08
+
+Strictly additive release — zero breaking changes (defaults remain unchanged).
+
+### Added
+
+- **Configurable embedded catalog budget (`--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`):** Controls the total character budget for `run_code`'s MCP description during `--serve-mcp` (default `6000`, valid range `0..1000000`, including the ~465-character base instructions/header; strict base-10 validation failing fast with `exit 2` and empty `stdout`; precedence `CLI > env > 6000`).
+- **Pure lazy discovery mode (`--catalog-limit 0`):** Exposes the invariant static trio (`run_code`, `read_spill`, `list_tools`) at ~502 tokens total with zero upstream spawns during `tools/list`, keeping the schema immutable for LLM prompt caching and cutting schema tokens starting from ~9–10 upstream tools (`-93%` on a 120-tool catalog).
+- **Dual-mode benchmark coverage (`bench/benchmark.mjs`):** Added `--catalog-limit 0` rows for both 120-tool (`-93%` schema tokens) and 20-tool (`-56%` schema tokens) catalogs alongside the default `6000` baseline.
+
+### Fixed & Hardened
+
+- **Deterministic catalog ordering:** `ensureCatalog()` in `src/mcp-server.mjs` now sorts entries with binary lexicographical comparison before rendering, preventing parallel upstream arrival order from busting prompt caches.
+- **`clip(text, 0)` guard:** Fixed `clip()` in `src/mcp-server.mjs` to return `''` when `max <= 0` instead of slicing `str.slice(0, -1)`, and handled tiny non-zero `--catalog-limit` values cleanly without malformed partial headers.
+
+### Docs
+
+- Updated `README.md` and `docs/recipes.md` to clarify positioning relative to Claude Code `>= v2.1.323` experimental Code Mode (output trimming vs catalog collapse) and MCP Tool Search, added explicit *When NOT to use* and *Stability* statements, and refreshed benchmark tables.
+
 ## [0.7.2] - 2026-12-08
 
 ### Added

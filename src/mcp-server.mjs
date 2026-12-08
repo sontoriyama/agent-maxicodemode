@@ -11,7 +11,8 @@ import { ToolCallError } from './tools.mjs';
 const MODERN_VERSION = '2026-07-28';
 const LEGACY_VERSIONS = ['2025-11-25', '2024-11-05'];
 const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
-const CATALOG_LIMIT_CHARS = 6000;
+export const DEFAULT_CATALOG_LIMIT_CHARS = 6000;
+export const MAX_CATALOG_LIMIT_CHARS = 1_000_000;
 const CATALOG_TIMEOUT_MS = 5000;
 const FAILURE_BACKOFF_MS = 10000;
 export const DEFAULT_RUN_TIMEOUT_MS = 120000;
@@ -30,8 +31,13 @@ const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const rawExit = process.exit.bind(process);
 
 function clip(text, max) {
+  if (max <= 0) return '';
   const str = String(text);
   return str.length <= max ? str : `${str.slice(0, max - 1)}…`;
+}
+
+function compareBinary(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 export function makeAllowMatcher(allowTools) {
@@ -138,6 +144,7 @@ export async function runMcpServer({
   alwaysSpill = false,
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
+  catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
 }) {
   // stdout is the JSON-RPC transport. A finished or aborted program can still
   // fire timers or floating promises, and those writes must never reach the
@@ -325,7 +332,9 @@ export async function runMcpServer({
         const tools = aliasTools.get(alias);
         if (Array.isArray(tools)) upstreamEntries.push(...tools);
       }
-      return [...staticEntries, ...upstreamEntries].filter((entry) => isAllowed(entry.name));
+      return [...staticEntries, ...upstreamEntries]
+        .filter((entry) => isAllowed(entry.name))
+        .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
     })();
     try {
       return await catalogInFlight;
@@ -350,13 +359,41 @@ export async function runMcpServer({
   }
 
   async function wireTools() {
-    const entries = await ensureCatalog();
-    const catalog = catalogText(entries);
     const base = [
       'Run a JavaScript program in a local Node process (NOT a sandbox) and get one bounded envelope back.',
       'Inside: tools.<ns>.<tool>(input, opts), args, mapBounded(items, limit, fn), execTool, execJson, spill.read(), listTools(filter), callTool(name, args, opts).',
       'Return a value; console.log is captured; oversized output spills to disk (page it with read_spill).',
     ].join('\n');
+
+    const effectiveLimit = Number.isInteger(catalogLimit) && catalogLimit >= 0
+      ? Math.min(catalogLimit, MAX_CATALOG_LIMIT_CHARS)
+      : DEFAULT_CATALOG_LIMIT_CHARS;
+
+    if (effectiveLimit === 0) {
+      return [
+        {
+          name: 'run_code',
+          title: 'Run a code-mode program',
+          description: `${base}\nUpstream tools are not embedded (--catalog-limit 0); call list_tools or listTools() inside run_code to discover callable tools.`,
+          inputSchema: schemaRunCode(),
+        },
+        {
+          name: 'read_spill',
+          title: 'Page spilled output',
+          description: 'Read a spilled envelope in chunks. Last resort: prefer returning summaries from run_code. Returns { text, totalChars, offset, truncated, nextOffset }; nextOffset is null at the end.',
+          inputSchema: schemaReadSpill(),
+        },
+        {
+          name: 'list_tools',
+          title: 'List callable tools',
+          description: 'List callable tools with compact parameter hints. Use this (or listTools() inside run_code) to discover upstream tools on demand.',
+          inputSchema: schemaListTools(),
+        },
+      ];
+    }
+
+    const entries = await ensureCatalog();
+    const catalog = catalogText(entries);
     const notice = '\n… catalog truncated; call list_tools for the full list.';
     const header = '\nTool catalog (hint, not a limit — listTools()/callTool() work for anything reachable):\n';
     const partialHeader = '\nTool catalog (partial — call list_tools for the rest):\n';
@@ -365,7 +402,7 @@ export async function runMcpServer({
     const failureNote = unavailable.length > 0
       ? `\nUnavailable upstreams: ${unavailable.join(', ')} (retried with backoff).`
       : '';
-    const available = CATALOG_LIMIT_CHARS - base.length - failureNote.length;
+    const available = effectiveLimit - base.length - failureNote.length;
     const embedded = entries.length === 0 || catalog.length + header.length <= available;
     let tail;
     if (entries.length === 0) {
@@ -374,7 +411,9 @@ export async function runMcpServer({
       tail = header + catalog;
     } else {
       const budget = Math.max(0, available - partialHeader.length - notice.length);
-      tail = `${partialHeader}${clip(catalog, budget)}${notice}`;
+      tail = budget > 0
+        ? `${partialHeader}${clip(catalog, budget)}${notice}`
+        : '\nCatalog omitted (exceeds --catalog-limit); call list_tools for the full list.';
     }
     const runCodeDescription = base + tail + failureNote;
 

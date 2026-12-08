@@ -9,21 +9,27 @@
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
 Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`). Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
-> **Who this is for:** MCP hosts suffering from tool bloat (Cursor, Claude Desktop, Claude Code, Windsurf, Codex), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client. If your harness already ships native Code Mode, use its built-in tool instead.
+> **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client.
+>
+> **When NOT to use it:** If your harness already ships full native Code Mode with deferred MCP catalogs (`pi`, `pig`), use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
+>
+> **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24).
 
 ## Measured Savings (`npm run bench`)
 
-Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-07`; includes the honest 1-step case where direct calling wins):
+Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-08`; includes the honest 1-step case where direct calling wins):
 
 | Scenario | Direct MCP | `mcp-code-mode` | Winner |
 | :--- | :---: | :---: | :--- |
-| **1. 120-tool MCP catalog (prompt bloat)** | 120 tools · ~6,816 schema tok | **3 tools · ~1,887 schema tok** | **`mcp-code-mode`** (**-72%** tool-schema tok every turn) |
-| **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 100 ms · ~10,321 tok | **1 turn · 241 ms · ~102 tok** | **`mcp-code-mode`** (**-99.0%** payload tok, **10x** fewer turns) |
-| **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 381 ms · ~20 tok | **1 turn · 274 ms · ~49 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
-| **4. 10x small MCP fetch + aggregate** | 10 turns · 103 ms · ~56 tok | **1 turn · 227 ms · ~54 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
-| **5. Single 1-step MCP call** | **1 turn · 95 ms · ~6 tok** | 1 turn · 212 ms · ~54 tok | **Direct call** (lower overhead) |
+| **1a. 120-tool MCP catalog (default `6000`)** | 120 tools · ~6,816 schema tok | **3 tools · ~1,887 schema tok** | **`mcp-code-mode`** (**-72%** tool-schema tok every turn) |
+| **1b. 120-tool MCP catalog (`--catalog-limit 0`)** | 120 tools · ~6,816 schema tok | **3 tools · ~502 schema tok** | **`mcp-code-mode`** (**-93%** tool-schema tok, 0 upstream spawn) |
+| **1c. 20-tool MCP catalog (`--catalog-limit 0`)** | 20 tools · ~1,131 schema tok | **3 tools · ~502 schema tok** | **`mcp-code-mode`** (**-56%** tool-schema tok; wins from ~9–10 tools) |
+| **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 91 ms · ~10,321 tok | **1 turn · 234 ms · ~102 tok** | **`mcp-code-mode`** (**-99.0%** payload tok, **10x** fewer turns) |
+| **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 366 ms · ~20 tok | **1 turn · 281 ms · ~49 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
+| **4. 10x small MCP fetch + aggregate** | 10 turns · 107 ms · ~56 tok | **1 turn · 236 ms · ~54 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
+| **5. Single 1-step MCP call** | **1 turn · 94 ms · ~6 tok** | 1 turn · 249 ms · ~54 tok | **Direct call** (lower overhead) |
 
-*Wall-clock times measure local Node + IPC only (including upstream server spawn; CLI cold start without an upstream is ~140 ms). Token counts are estimated as `chars / 4` (scenario 1 measures wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). Because `run_code` embeds up to ~6 KB of catalog preview (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools**; on smaller single servers, the win comes from batching multi-step calls and filtering payloads. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
+*Wall-clock times measure local Node + IPC only (including upstream server spawn; CLI cold start without an upstream is ~140 ms). Token counts are estimated as `chars / 4` (scenarios 1a–1c measure wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). With the default `--catalog-limit 6000` (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools** with 0 discovery round-trips; with `--catalog-limit 0` (~502 constant tokens, invariant for prompt caching, 0 upstream spawns during `tools/list`), it wins from **~9–10 upstream tools** at the cost of one `list_tools` call on cold turns. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
 
 ```bash
 # 1 turn, zero temp files — lazy-spawns only the touched MCP server from .mcp.json
@@ -118,7 +124,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.7.2",
+  "version": "0.8.0",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -159,7 +165,8 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 
 | Environment | Recommended? | Why |
 | :--- | :---: | :--- |
-| **MCP hosts with tool bloat** (Cursor, Claude Desktop, Claude Code, Windsurf, Codex) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to cut prompt context on every turn. |
+| **MCP hosts without native Code Mode** (Cursor, Claude Desktop, Windsurf, Codex CLI) | **Yes (`--serve-mcp`)** | Collapses multiple upstream stdio MCP servers into 2–3 tools (`run_code`, `read_spill`, optional `list_tools`) to cut prompt context on every turn. Pass `--catalog-limit 0` for ~502 constant schema tokens on catalogs of ~10+ tools. |
+| **Claude Code (`>= v2.1.323`)** | **Catalog collapse (`--serve-mcp`)** | Native experimental Code Mode trims tool *output*, not the upstream tool *catalog*. Use native Code Mode for output trimming; use `mcp-code-mode --serve-mcp --catalog-limit 0` when collapsing large upstream MCP catalogs. |
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 | **Harnesses with parallel native file tools** (e.g. Antigravity) | **Partial** | Keep file reads/edits on native tools; use this runner only for batched stdio MCP or external CLI queries. |
@@ -187,7 +194,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 - **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `spill.read()`, `listTools()`, and `callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
 - **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }`. Last resort: prefer returning summaries from `run_code`.
-- **`list_tools`** — only exposed when the upstream catalog does not fit in the ~6 KB embedded budget.
+- **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~502 tokens, invariant for prompt caching, with zero upstream spawns until first use).
 
 Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
 
@@ -209,6 +216,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
+- `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~502-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig]`: print the packaged `SKILL.md` (or the PiG variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_MCP_VERBOSE` (`1`).

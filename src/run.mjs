@@ -9,7 +9,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runMcpServer } from './mcp-server.mjs';
+import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, runMcpServer } from './mcp-server.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry } from './tools.mjs';
 import {
@@ -52,8 +52,22 @@ export function parsePluginList(raw) {
   )];
 }
 
+export function parseCatalogLimit(raw, source = '--catalog-limit') {
+  const str = String(raw);
+  if (!/^(0|[1-9]\d*)$/.test(str)) {
+    throw new Error(`${source} requires a non-negative base-10 integer (0..${MAX_CATALOG_LIMIT_CHARS}), got: ${raw}`);
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n > MAX_CATALOG_LIMIT_CHARS) {
+    throw new Error(`${source} exceeds maximum (${MAX_CATALOG_LIMIT_CHARS}), got: ${raw}`);
+  }
+  return n;
+}
+
 export function parseCliArgs(argv, env = process.env) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
+  const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
+  const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
   const opts = {
     mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'version' | 'help'
     programPath: null,
@@ -69,7 +83,9 @@ export function parseCliArgs(argv, env = process.env) {
     skillTarget: 'default',
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
+    catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
   };
+  let hasCliCatalogLimit = false;
 
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -123,6 +139,15 @@ export function parseCliArgs(argv, env = process.env) {
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', argv[++i]);
     } else if (arg.startsWith('--timeout-ms=')) {
       opts.timeoutMs = parsePositiveIntFlag('--timeout-ms', arg.slice('--timeout-ms='.length));
+    } else if (arg === '--catalog-limit') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error('--catalog-limit requires a non-negative integer');
+      }
+      opts.catalogLimit = parseCatalogLimit(argv[++i], '--catalog-limit');
+      hasCliCatalogLimit = true;
+    } else if (arg.startsWith('--catalog-limit=')) {
+      opts.catalogLimit = parseCatalogLimit(arg.slice('--catalog-limit='.length), '--catalog-limit');
+      hasCliCatalogLimit = true;
     } else if (arg === '--list-tools') {
       opts.mode = 'list-tools';
       if (i + 1 < argv.length && !argv[i + 1].startsWith('-')) {
@@ -163,6 +188,9 @@ export function parseCliArgs(argv, env = process.env) {
   }
 
   if (opts.mode === 'serve-mcp') {
+    if (!hasCliCatalogLimit && hasEnvCatalogLimit) {
+      opts.catalogLimit = parseCatalogLimit(rawEnvCatalogLimit, 'CODEMODE_CATALOG_LIMIT');
+    }
     if (positional.length > 0) {
       throw new Error('--serve-mcp does not take a program argument');
     }
@@ -226,7 +254,7 @@ function usageText() {
     '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
     '  mcp-code-mode --print-skill [default|pig]',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
@@ -310,6 +338,7 @@ async function main() {
       alwaysSpill: opts.alwaysSpill,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
+      catalogLimit: opts.catalogLimit,
     });
     return;
   }

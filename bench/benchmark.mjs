@@ -159,10 +159,16 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bench-'));
   const outDir = join(dir, 'out');
   const mcpConfigPath = join(dir, 'mcp.json');
+  const midCatalogConfigPath = join(dir, 'mid-catalog.mcp.json');
   const bigCatalogConfigPath = join(dir, 'big-catalog.mcp.json');
   writeFileSync(
     mcpConfigPath,
     JSON.stringify({ mcpServers: { mock: { command: process.execPath, args: [MOCK_SERVER] } } }),
+    'utf8',
+  );
+  writeFileSync(
+    midCatalogConfigPath,
+    JSON.stringify({ mcpServers: { mid: { command: process.execPath, args: [BIG_CATALOG_SERVER, '20'] } } }),
     'utf8',
   );
   writeFileSync(
@@ -172,15 +178,32 @@ async function main() {
   );
 
   try {
-    // Scenario 1 (output row 1): Tool-bloat collapse (--serve-mcp wrapping a 120-tool upstream MCP server)
+    // Scenario 1a: Tool-bloat collapse (--serve-mcp default 6000 vs --catalog-limit 0 on 120 tools)
     const directCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '120']);
     const wrappedCatalog = await measureToolsListWire(
       process.execPath,
       [RUNNER, '--serve-mcp', '--mcp-config', bigCatalogConfigPath],
       cleanBenchEnv(outDir),
     );
+    const lazyBigCatalog = await measureToolsListWire(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', bigCatalogConfigPath],
+      cleanBenchEnv(outDir),
+    );
     const catalogReductionPct =
       directCatalog.chars > 0 ? Math.round((1 - wrappedCatalog.chars / directCatalog.chars) * 100) : 0;
+    const lazyBigReductionPct =
+      directCatalog.chars > 0 ? Math.round((1 - lazyBigCatalog.chars / directCatalog.chars) * 100) : 0;
+
+    // Scenario 1c: 20-tool catalog (1-2 typical MCP servers) with --catalog-limit 0
+    const directMidCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '20']);
+    const lazyMidCatalog = await measureToolsListWire(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', midCatalogConfigPath],
+      cleanBenchEnv(outDir),
+    );
+    const lazyMidReductionPct =
+      directMidCatalog.chars > 0 ? Math.round((1 - lazyMidCatalog.chars / directMidCatalog.chars) * 100) : 0;
 
     // Scenario 2 (output row 2): 10 realistic ~4 KB MCP payloads (e.g. GitHub issues/PRs) + filter/project
     const bridgeLarge = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
@@ -269,10 +292,22 @@ async function main() {
       directCharsLarge > 0 ? ((1 - cmLarge.chars / directCharsLarge) * 100).toFixed(1) : '0.0';
     const rows = [
       {
-        scenario: '1. 120-tool MCP catalog (prompt bloat)',
+        scenario: '1a. 120-tool MCP catalog (default 6000)',
         direct: `${directCatalog.count} tools · ~${directCatalog.tokens.toLocaleString('en-US')} schema tok`,
         codemode: `${wrappedCatalog.count} tools · ~${wrappedCatalog.tokens.toLocaleString('en-US')} schema tok`,
         winner: `mcp-code-mode (-${catalogReductionPct}% tool-schema tok every turn)`,
+      },
+      {
+        scenario: '1b. 120-tool MCP catalog (--catalog-limit 0)',
+        direct: `${directCatalog.count} tools · ~${directCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        codemode: `${lazyBigCatalog.count} tools · ~${lazyBigCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        winner: `mcp-code-mode (-${lazyBigReductionPct}% tool-schema tok, 0 upstream spawn)`,
+      },
+      {
+        scenario: '1c. 20-tool MCP catalog (--catalog-limit 0)',
+        direct: `${directMidCatalog.count} tools · ~${directMidCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        codemode: `${lazyMidCatalog.count} tools · ~${lazyMidCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        winner: `mcp-code-mode (-${lazyMidReductionPct}% tool-schema tok; wins from ~9-10 tools)`,
       },
       {
         scenario: '2. 10x ~4 KB MCP payloads + filter',

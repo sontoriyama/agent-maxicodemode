@@ -693,3 +693,145 @@ test('end-to-end against a real MCP upstream', { skip: process.env.CODEMODE_MCP_
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('--catalog-limit 0 exposes static trio without spawning upstreams and supports concurrent cold-start calls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-lazy-'));
+  const pidFile = join(dir, 'upstream.pid');
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', mockSpec([pidFile])],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    // Modern stateless server/discover + tools/list
+    const discovered = await srv.call('server/discover', { _meta: meta() }).promise;
+    assert.ok(Array.isArray(discovered.result.supportedVersions));
+
+    const listedModern = await srv.call('tools/list', { _meta: meta() }).promise;
+    const modernNames = listedModern.result.tools.map((t) => t.name);
+    assert.deepEqual(modernNames, ['run_code', 'read_spill', 'list_tools']);
+    const runCodeDesc = listedModern.result.tools[0].description;
+    assert.match(runCodeDesc, /--catalog-limit 0/);
+    assert.doesNotMatch(runCodeDesc, /echo_item/);
+    // Pure lazy mode must NOT spawn the upstream during tools/list
+    assert.equal(existsSync(pidFile), false, 'upstream must not spawn during tools/list when --catalog-limit 0');
+
+    // Legacy initialize + tools/list returns identical static schema
+    const init = await srv.call('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } }).promise;
+    assert.equal(init.result.protocolVersion, '2025-11-25');
+    const listedLegacy = await srv.call('tools/list', {}).promise;
+    assert.deepEqual(listedLegacy.result.tools, listedModern.result.tools);
+
+    // Cold-start concurrent list_tools + run_code should both succeed cleanly
+    const pList = srv.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: { filter: 'echo' } }).promise;
+    const pRun = srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 7, tag: "ok" });' },
+    }).promise;
+    const [resList, resRun] = await Promise.all([pList, pRun]);
+    const listPayload = JSON.parse(resList.result.content[0].text);
+    assert.equal(listPayload.tools.length, 1);
+    assert.equal(listPayload.tools[0].name, 'mcp.mock.echo_item');
+    const runPayload = JSON.parse(resRun.result.content[0].text);
+    assert.equal(runPayload.ok, true);
+    assert.equal(runPayload.result.echoed, 7);
+    assert.equal(existsSync(pidFile), true, 'upstream should have spawned on demand');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--catalog-limit 0 with zero upstreams still exposes the invariant trio, and tiny non-zero limit omits catalog cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-limit-edge-'));
+  const srvEmpty = startServer(['--catalog-limit', '0'], { CODEMODE_OUT_DIR: join(dir, 'out-empty') });
+  const srvTiny = startServer(
+    ['--catalog-limit', '100', '--mcp', mockSpec()],
+    { CODEMODE_OUT_DIR: join(dir, 'out-tiny') },
+  );
+  try {
+    const emptyListed = await srvEmpty.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(emptyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+
+    const tinyListed = await srvTiny.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(tinyListed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+    const tinyDesc = tinyListed.result.tools[0].description;
+    assert.match(tinyDesc, /Catalog omitted/);
+    assert.doesNotMatch(tinyDesc, /echo_item/);
+  } finally {
+    await srvEmpty.close();
+    await srvTiny.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--catalog-limit 0 supports sole cold-start run_code without any prior list_tools call', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-sole-run-'));
+  const pidFile = join(dir, 'upstream.pid');
+  const srv = startServer(
+    ['--catalog-limit', '0', '--mcp', mockSpec([pidFile])],
+    { CODEMODE_OUT_DIR: join(dir, 'out') },
+  );
+  try {
+    const listed = await srv.call('tools/list', { _meta: meta() }).promise;
+    assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill', 'list_tools']);
+    assert.equal(existsSync(pidFile), false, 'upstream must not spawn on tools/list');
+
+    // First and only tools/call is run_code (no prior or concurrent list_tools)
+    const runRes = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return await tools.mcp.mock.echo_item({ id: 42, tag: "solo" });' },
+    }).promise;
+    const payload = JSON.parse(runRes.result.content[0].text);
+    assert.equal(payload.ok, true);
+    assert.deepEqual(payload.result, { echoed: 42, tag: 'solo' });
+    assert.equal(existsSync(pidFile), true, 'upstream should spawn lazily on first run_code');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureCatalog returns deterministic binary-sorted order regardless of upstream declaration order', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-order-'));
+  const alphaSpec = `alpha="${process.execPath}" "${MOCK}"`;
+  const zetaSpec = `Zeta="${process.execPath}" "${MOCK}"`;
+  let srvZetaFirst;
+  let srvAlphaFirst;
+  try {
+    srvZetaFirst = startServer(
+      ['--mcp', zetaSpec, '--mcp', alphaSpec],
+      { CODEMODE_OUT_DIR: join(dir, 'out-za') },
+    );
+    srvAlphaFirst = startServer(
+      ['--mcp', alphaSpec, '--mcp', zetaSpec],
+      { CODEMODE_OUT_DIR: join(dir, 'out-az') },
+    );
+    const [listedZA, listedAZ] = await Promise.all([
+      srvZetaFirst.call('tools/list', { _meta: meta() }).promise,
+      srvAlphaFirst.call('tools/list', { _meta: meta() }).promise,
+    ]);
+    assert.equal(
+      listedZA.result.tools[0].description,
+      listedAZ.result.tools[0].description,
+      'run_code description must be byte-identical regardless of upstream declaration order',
+    );
+
+    const [catalogZA, catalogAZ] = await Promise.all([
+      srvZetaFirst.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise,
+      srvAlphaFirst.call('tools/call', { _meta: meta(), name: 'list_tools', arguments: {} }).promise,
+    ]);
+    const namesZA = JSON.parse(catalogZA.result.content[0].text).tools.map((t) => t.name);
+    const namesAZ = JSON.parse(catalogAZ.result.content[0].text).tools.map((t) => t.name);
+    const expectedSorted = [...namesZA].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    // Binary UTF-16 order places 'Z' (0x5A) before 'a' (0x61), unlike localeCompare()
+    assert.ok(namesZA[0].startsWith('mcp.Zeta.'), `expected binary sort (Zeta before alpha), got: ${namesZA[0]}`);
+    assert.ok(namesZA.some((n) => n.startsWith('mcp.alpha.')));
+    assert.deepEqual(namesZA, expectedSorted);
+    assert.deepEqual(namesAZ, expectedSorted);
+  } finally {
+    await Promise.allSettled([srvZetaFirst?.close(), srvAlphaFirst?.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

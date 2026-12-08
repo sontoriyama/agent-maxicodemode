@@ -107,10 +107,12 @@ If your Windows path contains spaces (for example `C:/Users/First Last/...`), by
 
 ## 3. Claude Code (`claude mcp add` or project `.mcp.json`)
 
+> **Note for Claude Code `>= v2.1.323`:** Claude Code's experimental native Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`) trims tool *output*, not the upstream tool *catalog*. Use `--catalog-limit 0` below when your goal is collapsing a large upstream MCP catalog into 3 static tools (~502 tokens).
+
 One-liner via CLI:
 
 ```bash
-claude mcp add codemode -- mcp-code-mode --serve-mcp --mcp-config /absolute/path/to/upstreams.json
+claude mcp add codemode -- mcp-code-mode --serve-mcp --catalog-limit 0 --mcp-config /absolute/path/to/upstreams.json
 ```
 
 Or checked into project `.mcp.json`:
@@ -122,6 +124,7 @@ Or checked into project `.mcp.json`:
       "command": "mcp-code-mode",
       "args": [
         "--serve-mcp",
+        "--catalog-limit", "0",
         "--mcp-config", "./upstreams.json"
       ]
     }
@@ -158,6 +161,7 @@ args = ["--serve-mcp", "--mcp-config", "/absolute/path/to/upstreams.json"]
 ## Optional hardening flags
 
 - **Allowlist specific upstream tools:** add `"--allow-tools", "mcp.github.get_*,mcp.github.list_*,mcp.filesystem.read_*"` to `"args"` to filter `tools/list`, `listTools()`, and runtime execution. Because `--allow-tools` is a **strict allowlist**, include every upstream prefix you want to keep reachable (omitting `mcp.filesystem.*` hides it completely).
+- **Pure lazy catalog discovery (`--catalog-limit 0`):** add `"--catalog-limit", "0"` (or set `CODEMODE_CATALOG_LIMIT=0`) to keep `tools/list` at a constant ~502 tokens with zero upstream spawns during handshake — cuts schema tokens starting at ~9–10 upstream tools and keeps the schema invariant for prompt caching.
 - **Adjust per-call timeout:** add `"--timeout-ms", "60000"` (default is `120000`).
 - **Keep small spills on disk:** add `"--always-spill"` if you want `read_spill` / `spill.read()` available even for non-truncated runs.
 

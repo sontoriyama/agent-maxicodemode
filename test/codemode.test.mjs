@@ -996,3 +996,50 @@ test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknow
     },
   );
 });
+
+test('--catalog-limit and CODEMODE_CATALOG_LIMIT validate strictly and follow CLI > env > default precedence', async () => {
+  assert.equal(parseCliArgs(['--serve-mcp'], {}).catalogLimit, 6000);
+  assert.equal(parseCliArgs(['--serve-mcp'], { CODEMODE_CATALOG_LIMIT: '' }).catalogLimit, 6000);
+  assert.equal(parseCliArgs(['--serve-mcp'], { CODEMODE_CATALOG_LIMIT: '0' }).catalogLimit, 0);
+  assert.equal(parseCliArgs(['--serve-mcp'], { CODEMODE_CATALOG_LIMIT: '2048' }).catalogLimit, 2048);
+  assert.equal(parseCliArgs(['--serve-mcp', '--catalog-limit', '0'], { CODEMODE_CATALOG_LIMIT: '4096' }).catalogLimit, 0);
+  assert.equal(parseCliArgs(['--serve-mcp', '--catalog-limit=512'], { CODEMODE_CATALOG_LIMIT: 'invalid' }).catalogLimit, 512);
+  assert.equal(parseCliArgs(['--version'], { CODEMODE_CATALOG_LIMIT: 'invalid' }).mode, 'version');
+  // Invalid CODEMODE_CATALOG_LIMIT env var must not break non-serve-mcp CLI modes,
+  // whereas an explicit --catalog-limit CLI flag still validates strictly in any mode.
+  assert.equal(parseCliArgs(['-e', 'return 1;'], { CODEMODE_CATALOG_LIMIT: 'invalid' }).mode, 'code');
+  assert.equal(parseCliArgs(['--list-tools'], { CODEMODE_CATALOG_LIMIT: 'invalid' }).mode, 'list-tools');
+  assert.equal(parseCliArgs(['--print-skill'], { CODEMODE_CATALOG_LIMIT: 'invalid' }).mode, 'print-skill');
+  assert.throws(() => parseCliArgs(['-e', 'return 1;', '--catalog-limit', 'bad'], {}), /--catalog-limit/);
+
+  for (const bad of ['-1', '1.5', 'NaN', 'Infinity', '6k', '1e3', '01', '1000001', '']) {
+    assert.throws(() => parseCliArgs(['--serve-mcp', '--catalog-limit', bad], {}), /--catalog-limit/);
+    assert.throws(() => parseCliArgs(['--serve-mcp', `--catalog-limit=${bad}`], {}), /--catalog-limit/);
+  }
+  assert.throws(() => parseCliArgs(['--serve-mcp', '--catalog-limit'], {}), /--catalog-limit/);
+  assert.throws(() => parseCliArgs(['--catalog-limit', '--serve-mcp'], {}), /--catalog-limit/);
+  assert.throws(() => parseCliArgs(['--serve-mcp'], { CODEMODE_CATALOG_LIMIT: '-5' }), /CODEMODE_CATALOG_LIMIT/);
+  assert.throws(() => parseCliArgs(['--serve-mcp'], { CODEMODE_CATALOG_LIMIT: '1.5' }), /CODEMODE_CATALOG_LIMIT/);
+
+  const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
+  assert.match(help.stdout, /--catalog-limit/);
+
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--serve-mcp', '--catalog-limit', '-1']),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /--catalog-limit/);
+      assert.equal(err.stdout, '');
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [RUNNER, '--serve-mcp'], { env: { ...process.env, CODEMODE_CATALOG_LIMIT: 'bad' } }),
+    (err) => {
+      assert.equal(err.code, 2);
+      assert.match(err.stderr, /CODEMODE_CATALOG_LIMIT/);
+      assert.equal(err.stdout, '');
+      return true;
+    },
+  );
+});
