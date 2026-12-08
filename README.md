@@ -9,6 +9,8 @@
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
 Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`). Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
+![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](./assets/demo.gif)
+
 > **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client.
 >
 > **When NOT to use it:** If your harness already ships full native Code Mode with deferred MCP catalogs (`pi`, `pig`), use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
