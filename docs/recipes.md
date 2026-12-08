@@ -156,6 +156,39 @@ command = "mcp-code-mode"
 args = ["--serve-mcp", "--mcp-config", "/absolute/path/to/upstreams.json"]
 ```
 
+## 6. Antigravity (CLI skill, `~/.gemini/skills/mcp-code-mode/SKILL.md`)
+
+Antigravity already provides fast parallel native tools for local files, so the recommended setup is installing the dedicated CLI skill for batched `gh` / `engram` / external CLI or stdio MCP reads without duplicating built-in MCPs:
+
+```bash
+mkdir -p ~/.gemini/skills/mcp-code-mode
+mcp-code-mode --print-skill antigravity > ~/.gemini/skills/mcp-code-mode/SKILL.md
+```
+
+---
+
+## Custom MCP clients (stateless `2026-07-28` `_meta` requirement)
+
+`--serve-mcp` is dual-era: it supports both legacy stateful handshakes (`initialize` with `2025-11-25` or `2024-11-05`) and the stateless `2026-07-28` protocol (`server/discover`).
+
+In stateless `2026-07-28` mode, after calling `server/discover`, **every** subsequent request (`tools/list`, `tools/call`, etc.) must include `params._meta` with both `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. Omitting `params._meta` without a prior legacy `initialize` handshake returns JSON-RPC error `-32602`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/list",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}
+```
+
+If your client does not attach per-request `_meta`, use the standard legacy `initialize` + `notifications/initialized` handshake instead.
+
 ---
 
 ## Optional hardening flags
@@ -165,4 +198,4 @@ args = ["--serve-mcp", "--mcp-config", "/absolute/path/to/upstreams.json"]
 - **Adjust per-call timeout:** add `"--timeout-ms", "60000"` (default is `120000`).
 - **Keep small spills on disk:** add `"--always-spill"` if you want `read_spill` / `spill.read()` available even for non-truncated runs.
 
-> **Security note:** `--allow-tools` is a tool-registry guardrail against accidental LLM tool calls, **not** a JS sandbox (`run_code` executes with your user privileges). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.
+> **Security note:** `--allow-tools` limits which registered MCP/CLI tools `run_code` can invoke, **not** the underlying OS or Node.js runtime (`run_code` is not a sandbox — local `fs` access and child processes still execute with your user privileges). Keep read/filter workflows in `run_code` and keep destructive writes in explicit tool calls.

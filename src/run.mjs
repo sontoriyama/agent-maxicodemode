@@ -32,6 +32,8 @@ export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import
 const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
   default: new URL('../SKILL.md', import.meta.url),
   pig: new URL('../skills/pig/SKILL.md', import.meta.url),
+  commandcode: new URL('../skills/commandcode/SKILL.md', import.meta.url),
+  antigravity: new URL('../skills/antigravity/SKILL.md', import.meta.url),
 }));
 
 export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
@@ -179,7 +181,7 @@ export function parseCliArgs(argv, env = process.env) {
 
   if (opts.mode === 'print-skill') {
     if (positional.length > 0) {
-      throw new Error('--print-skill takes at most one target (default or pig)');
+      throw new Error(`--print-skill takes at most one target (${Object.keys(SKILL_FILES).join(', ')})`);
     }
     if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
       throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
@@ -255,7 +257,7 @@ function usageText() {
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--always-spill]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
-    '  mcp-code-mode --print-skill [default|pig]',
+    `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',

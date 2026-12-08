@@ -946,28 +946,32 @@ test('isDirectCliRun handles direct match and catch fallback without ReferenceEr
 });
 
 test('--print-skill prints packaged SKILL.md targets verbatim and rejects unknown targets or extra args', async () => {
-  const defaultSkill = readFileSync(resolve('SKILL.md'), 'utf8');
-  const pigSkill = readFileSync(resolve('skills/pig/SKILL.md'), 'utf8');
+  const expectedSkills = {
+    default: readFileSync(resolve('SKILL.md'), 'utf8'),
+    pig: readFileSync(resolve('skills/pig/SKILL.md'), 'utf8'),
+    commandcode: readFileSync(resolve('skills/commandcode/SKILL.md'), 'utf8'),
+    antigravity: readFileSync(resolve('skills/antigravity/SKILL.md'), 'utf8'),
+  };
 
   const implicit = await execFileAsync(process.execPath, [RUNNER, '--print-skill']);
-  assert.equal(implicit.stdout, defaultSkill);
+  assert.equal(implicit.stdout, expectedSkills.default);
   assert.equal(implicit.stderr, '');
 
-  const explicit = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'default']);
-  assert.equal(explicit.stdout, defaultSkill);
+  for (const [target, expected] of Object.entries(expectedSkills)) {
+    const byArg = await execFileAsync(process.execPath, [RUNNER, '--print-skill', target]);
+    assert.equal(byArg.stdout, expected);
+    assert.equal(byArg.stderr, '');
 
-  const pig = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'pig']);
-  assert.equal(pig.stdout, pigSkill);
-  assert.equal(pig.stderr, '');
-
-  const pigEq = await execFileAsync(process.execPath, [RUNNER, '--print-skill=pig']);
-  assert.equal(pigEq.stdout, pigSkill);
+    const byEq = await execFileAsync(process.execPath, [RUNNER, `--print-skill=${target}`]);
+    assert.equal(byEq.stdout, expected);
+    assert.equal(byEq.stderr, '');
+  }
 
   const repeatedReset = await execFileAsync(process.execPath, [RUNNER, '--print-skill', 'pig', '--print-skill']);
-  assert.equal(repeatedReset.stdout, defaultSkill);
+  assert.equal(repeatedReset.stdout, expectedSkills.default);
 
   const help = await execFileAsync(process.execPath, [RUNNER, '--help']);
-  assert.match(help.stdout, /--print-skill/);
+  assert.match(help.stdout, /--print-skill \[default\|pig\|commandcode\|antigravity\]/);
 
   for (const badArgs of [
     ['--print-skill', '../package.json'],

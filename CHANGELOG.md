@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-08
+
+Strictly additive patch release — expands `--print-skill` targets, adds the Antigravity skill + recipe, and documents stateless `2026-07-28` `_meta` requirements.
+
+### Added
+
+- **Expanded `--print-skill` targets (`default|pig|commandcode|antigravity`):** `SKILL_FILES` in `src/run.mjs` now exposes `commandcode` and `antigravity` alongside `default` and `pig`, with dynamically derived `--help` / error messages and full test coverage in `test/codemode.test.mjs`.
+- **Antigravity skill (`skills/antigravity/SKILL.md`):** Packaged skill tailored for Antigravity (`~/.gemini/skills/mcp-code-mode/SKILL.md`), keeping local file reads/searches/edits on native parallel tools and reserving `mcp-code-mode` for `>= 4` homogeneous external CLI or stdio MCP reads.
+
+### Docs
+
+- **Stateless `2026-07-28` `_meta` protocol note (`docs/recipes.md`):** Documented that every request (`tools/list`, `tools/call`) after `server/discover` must include `params._meta` (`io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`) to avoid `-32602`, added an Antigravity recipe, and reinforced that `--allow-tools` restricts registered tools rather than sandboxing the OS/Node runtime.
+- **README polish:** Aligned `--serve-mcp` hero copy (`2–3 static tools`), switched the above-the-fold `demo.gif` link to `raw.githubusercontent.com` so it renders on `npmjs.com` and `node_modules` copies, and added `antigravity` and `commandcode` `--print-skill` examples.
+
 ## [0.8.0] - 2026-12-08
 
 Strictly additive release — zero breaking changes (defaults remain unchanged).

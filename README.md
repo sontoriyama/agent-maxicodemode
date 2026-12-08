@@ -7,9 +7,9 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens.**  
-Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into `run_code` + `read_spill` (`--serve-mcp`). Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
+Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms CLI cold start, Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
-![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](./assets/demo.gif)
+![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
 > **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, and CI/cron scripts that need a zero-dep stdio MCP batch client.
 >
@@ -219,7 +219,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) in `tools/list`, `listTools()` and execution.
 - `--timeout-ms <n>`: hard timeout per `run_code` in server mode (default `120000`).
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~502-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
-- `--print-skill [default|pig]`: print the packaged `SKILL.md` (or the PiG variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
+- `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
 - `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_MCP_VERBOSE` (`1`).
 
@@ -240,6 +240,14 @@ Emit the packaged [`SKILL.md`](./SKILL.md) directly after installing (no repo cl
 ```bash
 mkdir -p ~/.claude/skills/mcp-code-mode
 mcp-code-mode --print-skill > ~/.claude/skills/mcp-code-mode/SKILL.md
+
+# Or for Antigravity (keeps local files on native tools; batches gh/engram/MCP):
+mkdir -p ~/.gemini/skills/mcp-code-mode
+mcp-code-mode --print-skill antigravity > ~/.gemini/skills/mcp-code-mode/SKILL.md
+
+# Or for Command Code:
+mkdir -p ~/.commandcode/skills/mcp-code-mode
+mcp-code-mode --print-skill commandcode > ~/.commandcode/skills/mcp-code-mode/SKILL.md
 
 # Or for PiG (delegates to native codemode first):
 mkdir -p ~/.pig/agent/skills/mcp-code-mode
