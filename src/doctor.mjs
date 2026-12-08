@@ -1,0 +1,526 @@
+// Local environment diagnostics (--doctor) and explicit skill installation (--install-skill).
+// Zero external dependencies, strictly local and fast (<50ms): never spawns MCP upstreams.
+import { createHash, randomBytes } from 'node:crypto';
+import { accessSync, constants as fsConstants, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { loadMcpConfig } from './mcp-client.mjs';
+import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
+import { resolveOutDirConfig } from './spill.mjs';
+
+export const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
+  default: new URL('../SKILL.md', import.meta.url),
+  pig: new URL('../skills/pig/SKILL.md', import.meta.url),
+  commandcode: new URL('../skills/commandcode/SKILL.md', import.meta.url),
+  antigravity: new URL('../skills/antigravity/SKILL.md', import.meta.url),
+}));
+
+// Known harness install locations relative to os.homedir().
+export const KNOWN_SKILL_LOCATIONS = Object.freeze([
+  Object.freeze({ target: 'commandcode', relPath: join('.commandcode', 'skills', 'mcp-code-mode', 'SKILL.md') }),
+  Object.freeze({ target: 'antigravity', relPath: join('.gemini', 'skills', 'mcp-code-mode', 'SKILL.md') }),
+  Object.freeze({ target: 'pig', relPath: join('.pig', 'agent', 'skills', 'mcp-code-mode', 'SKILL.md') }),
+]);
+
+const KNOWN_LOCATION_BY_TARGET = Object.freeze(
+  Object.fromEntries(KNOWN_SKILL_LOCATIONS.map((entry) => [entry.target, entry.relPath])),
+);
+
+export function normalizeSkillContent(text) {
+  return String(text).replace(/\r\n/g, '\n').trimEnd();
+}
+
+export function sha256Skill(text) {
+  return createHash('sha256').update(normalizeSkillContent(text), 'utf8').digest('hex');
+}
+
+export function renderSkill(target = 'default') {
+  if (!Object.hasOwn(SKILL_FILES, target)) {
+    throw new Error(`unknown skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+  }
+  return readFileSync(SKILL_FILES[target], 'utf8');
+}
+
+function safeLstat(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function quoteFixPath(filePath) {
+  const str = String(filePath);
+  if (process.platform === 'win32') {
+    return `"${str.replace(/"/g, '\\"')}"`;
+  }
+  return `"${str.replace(/(["$`\\])/g, '\\$1')}"`;
+}
+
+function getEnvVarCaseInsensitive(env, key) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (process.platform !== 'win32') return env[key];
+  const upper = key.toUpperCase();
+  const entries = Object.entries(env);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i][0].toUpperCase() === upper) return entries[i][1];
+  }
+  return undefined;
+}
+
+function nearestExistingEntry(targetPath) {
+  let current = resolve(targetPath);
+  for (;;) {
+    const st = safeLstat(current);
+    if (st) return { path: current, lstat: st };
+    const parent = dirname(current);
+    if (parent === current) return { path: current, lstat: null };
+    current = parent;
+  }
+}
+
+function checkOutDirWritable(outConfig) {
+  const outPath = resolve(outConfig.outDir);
+  let exists = false;
+  try {
+    const directLstat = safeLstat(outPath);
+    exists = Boolean(directLstat);
+    if (directLstat) {
+      if (directLstat.isSymbolicLink()) {
+        // Broken symlink always fails mkdir/writes; managed default dir on POSIX also rejects symlinks in spill.mjs.
+        let targetStat = null;
+        try { targetStat = statSync(outPath); } catch {}
+        if (!targetStat || (process.platform !== 'win32' && outConfig.isManagedDefault)) {
+          return {
+            path: outPath,
+            exists: true,
+            writable: false,
+            ok: false,
+            error: !targetStat
+              ? `broken symbolic link: ${outPath}`
+              : `managed spill directory must not be a symbolic link: ${outPath}`,
+          };
+        }
+        if (!targetStat.isDirectory()) {
+          return { path: outPath, exists: true, writable: false, ok: false, error: `not a directory: ${outPath}` };
+        }
+        accessSync(outPath, fsConstants.W_OK);
+        return { path: outPath, exists: true, writable: true, ok: true };
+      }
+      if (!directLstat.isDirectory()) {
+        return { path: outPath, exists: true, writable: false, ok: false, error: `not a directory: ${outPath}` };
+      }
+      accessSync(outPath, fsConstants.W_OK);
+      return { path: outPath, exists: true, writable: true, ok: true };
+    }
+
+    const nearest = nearestExistingEntry(outPath);
+    if (!nearest.lstat) {
+      return { path: outPath, exists: false, writable: false, ok: false, error: `no existing ancestor directory for: ${outPath}` };
+    }
+    if (nearest.lstat.isSymbolicLink()) {
+      let targetStat = null;
+      try { targetStat = statSync(nearest.path); } catch {}
+      if (!targetStat || !targetStat.isDirectory()) {
+        return { path: outPath, exists: false, writable: false, ok: false, error: `broken or non-directory symbolic link ancestor: ${nearest.path}` };
+      }
+    } else if (!nearest.lstat.isDirectory()) {
+      return { path: outPath, exists: false, writable: false, ok: false, error: `not a directory: ${nearest.path}` };
+    }
+    accessSync(nearest.path, fsConstants.W_OK);
+    return { path: outPath, exists, writable: true, ok: true };
+  } catch (e) {
+    return {
+      path: outPath,
+      exists,
+      writable: false,
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+function resolveExecutable(command, env = process.env, cwd = undefined) {
+  if (typeof command !== 'string' || command.trim().length === 0) return null;
+  const isWin = process.platform === 'win32';
+  const rawPathext = isWin ? (getEnvVarCaseInsensitive(env, 'PATHEXT') || '.COM;.EXE;.BAT;.CMD') : '';
+  const pathext = isWin
+    ? String(rawPathext).split(';').map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : [''];
+
+  const checkFile = (candidate) => {
+    try {
+      const st = statSync(candidate);
+      if (!st.isFile()) return false;
+      if (!isWin) accessSync(candidate, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hasKnownPathext = (name) => isWin && pathext.includes(extname(name).toLowerCase());
+
+  if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
+    const base = cwd ? resolve(cwd, command) : resolve(command);
+    if (checkFile(base)) return base;
+    if (isWin && !hasKnownPathext(base)) {
+      for (const ext of pathext) {
+        if (checkFile(`${base}${ext}`)) return `${base}${ext}`;
+      }
+    }
+    return null;
+  }
+
+  const pathVar = getEnvVarCaseInsensitive(env, 'PATH') ?? '';
+  const dirs = String(pathVar)
+    .split(delimiter)
+    .map((d) => (isWin ? d.trim().replace(/^"+|"+$/g, '') : d))
+    .filter(Boolean);
+  const alreadyHasExt = hasKnownPathext(command);
+  for (const dir of dirs) {
+    const literal = join(dir, command);
+    if (checkFile(literal)) return literal;
+    if (isWin && !alreadyHasExt) {
+      for (const ext of pathext) {
+        const candidate = join(dir, `${command}${ext}`);
+        if (checkFile(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
+  const expectedContent = renderSkill(target);
+  const expectedSha256 = sha256Skill(expectedContent);
+  const fixFlag = explicit ? ` --skill-path ${quoteFixPath(filePath)}` : '';
+  let lstat;
+  try {
+    lstat = safeLstat(filePath);
+  } catch (e) {
+    return {
+      target,
+      path: filePath,
+      status: 'unreadable',
+      ...(explicit ? { explicit: true } : {}),
+      expectedSha256,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+  if (!lstat) {
+    return {
+      target,
+      path: filePath,
+      status: 'missing',
+      ...(explicit ? { explicit: true } : {}),
+      expectedSha256,
+      ...(explicit ? { fix: `mcp-code-mode --install-skill ${target}${fixFlag}` } : {}),
+    };
+  }
+  const isSymlink = lstat.isSymbolicLink();
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (e) {
+    return {
+      target,
+      path: filePath,
+      status: 'unreadable',
+      ...(explicit ? { explicit: true } : {}),
+      ...(isSymlink ? { isSymlink: true } : {}),
+      expectedSha256,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+  const actualSha256 = sha256Skill(raw);
+  if (actualSha256 === expectedSha256) {
+    return {
+      target,
+      path: filePath,
+      status: 'ok',
+      ...(explicit ? { explicit: true } : {}),
+      ...(isSymlink ? { isSymlink: true } : {}),
+      sha256: actualSha256,
+    };
+  }
+  if (inferTarget) {
+    for (const candidateTarget of Object.keys(SKILL_FILES)) {
+      if (candidateTarget === target) continue;
+      if (sha256Skill(renderSkill(candidateTarget)) === actualSha256) {
+        return {
+          target: candidateTarget,
+          path: filePath,
+          status: 'ok',
+          ...(explicit ? { explicit: true } : {}),
+          ...(isSymlink ? { isSymlink: true } : {}),
+          sha256: actualSha256,
+        };
+      }
+    }
+  }
+  return {
+    target,
+    path: filePath,
+    status: 'outdated',
+    ...(explicit ? { explicit: true } : {}),
+    ...(isSymlink ? { isSymlink: true } : {}),
+    actualSha256,
+    expectedSha256,
+    ...(isSymlink ? {} : { fix: `mcp-code-mode --install-skill ${target}${fixFlag} --force` }),
+  };
+}
+
+export function runDoctor({
+  version,
+  outDir = resolveOutDirConfig(),
+  mcpConfigPath = null,
+  skillPath = null,
+  skillTarget = null,
+  homeDir = homedir(),
+  env = process.env,
+} = {}) {
+  const major = Number(process.versions.node.split('.')[0]);
+  const nodeCheck = {
+    version: process.version,
+    major,
+    ok: Number.isInteger(major) && major >= 20,
+  };
+
+  const rawCatalogTimeout = env.CODEMODE_CATALOG_TIMEOUT_MS;
+  const hasCatalogTimeoutEnv = rawCatalogTimeout !== undefined && rawCatalogTimeout !== null && String(rawCatalogTimeout).trim() !== '';
+  const effectiveCatalogTimeout = parseCatalogTimeoutMs(rawCatalogTimeout);
+  const parsedRawTimeout = hasCatalogTimeoutEnv ? Number(rawCatalogTimeout) : null;
+  const invalidCatalogTimeoutEnv = hasCatalogTimeoutEnv
+    && !(Number.isInteger(parsedRawTimeout) && parsedRawTimeout >= 1 && parsedRawTimeout <= 600000);
+  const catalogTimeoutMs = {
+    value: effectiveCatalogTimeout,
+    default: DEFAULT_CATALOG_TIMEOUT_MS,
+    source: !hasCatalogTimeoutEnv ? 'default' : invalidCatalogTimeoutEnv ? 'default-fallback' : 'env',
+    ...(invalidCatalogTimeoutEnv ? { rawValue: String(rawCatalogTimeout), warning: 'invalid CODEMODE_CATALOG_TIMEOUT_MS; fell back to default' } : {}),
+  };
+
+  const outDirCheck = checkOutDirWritable(outDir);
+
+  let mcpConfigCheck;
+  if (mcpConfigPath) {
+    const resolvedConfig = resolve(mcpConfigPath);
+    try {
+      const servers = loadMcpConfig(resolvedConfig);
+      const serverChecks = Object.entries(servers).map(([alias, cfg]) => {
+        const mergedEnv = cfg.inheritEnv === false ? (cfg.env ?? {}) : { ...env, ...(cfg.env ?? {}) };
+        const foundPath = resolveExecutable(cfg.command, mergedEnv, cfg.cwd);
+        return {
+          alias,
+          command: cfg.command,
+          found: Boolean(foundPath),
+          ...(foundPath ? { resolvedPath: foundPath } : { error: `command not found in PATH: ${cfg.command}` }),
+        };
+      });
+      mcpConfigCheck = {
+        path: resolvedConfig,
+        ok: serverChecks.every((s) => s.found),
+        servers: serverChecks,
+      };
+    } catch (e) {
+      mcpConfigCheck = {
+        path: resolvedConfig,
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+  }
+
+  const normalizeKey = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const resolvedExplicitPath = skillPath ? resolve(skillPath) : null;
+  const explicitKey = resolvedExplicitPath ? normalizeKey(resolvedExplicitPath) : null;
+
+  let matchedKnown = false;
+  const skills = KNOWN_SKILL_LOCATIONS.map(({ target, relPath }) => {
+    const fullPath = resolve(join(homeDir, relPath));
+    const isExplicitMatch = explicitKey !== null && normalizeKey(fullPath) === explicitKey;
+    if (isExplicitMatch) matchedKnown = true;
+    return checkSkillFile({
+      target: isExplicitMatch && skillTarget && Object.hasOwn(SKILL_FILES, skillTarget) ? skillTarget : target,
+      filePath: fullPath,
+      explicit: isExplicitMatch,
+    });
+  });
+
+  if (resolvedExplicitPath && !matchedKnown) {
+    const hasExplicitTarget = Boolean(skillTarget && Object.hasOwn(SKILL_FILES, skillTarget));
+    const target = hasExplicitTarget ? skillTarget : 'default';
+    skills.push(checkSkillFile({
+      target,
+      filePath: resolvedExplicitPath,
+      explicit: true,
+      inferTarget: !hasExplicitTarget,
+    }));
+  }
+
+  const skillsOk = skills.every((s) => (
+    s.status === 'ok' || (s.status === 'missing' && !s.explicit)
+  ));
+
+  const ok = Boolean(
+    nodeCheck.ok
+    && outDirCheck.ok
+    && (mcpConfigCheck ? mcpConfigCheck.ok : true)
+    && skillsOk,
+  );
+
+  return {
+    ok,
+    version,
+    node: nodeCheck,
+    catalogTimeoutMs,
+    outDir: outDirCheck,
+    ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
+    skills,
+  };
+}
+
+export function resolveInstallTargetPath({ target, skillPath = null, homeDir = homedir() }) {
+  if (!Object.hasOwn(SKILL_FILES, target)) {
+    throw new Error(`unknown --install-skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+  }
+  if (skillPath) {
+    return resolve(skillPath);
+  }
+  const rel = KNOWN_LOCATION_BY_TARGET[target];
+  if (!rel) {
+    throw new Error(`--install-skill ${target} requires --skill-path <path> (known default targets: ${Object.keys(KNOWN_LOCATION_BY_TARGET).join(', ')})`);
+  }
+  return join(homeDir, rel);
+}
+
+function writeAtomic(filePath, content) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.SKILL.md.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+export function installSkill({
+  target,
+  skillPath = null,
+  force = false,
+  homeDir = homedir(),
+}) {
+  const destPath = resolveInstallTargetPath({ target, skillPath, homeDir });
+  const expectedContent = renderSkill(target);
+  const expectedSha256 = sha256Skill(expectedContent);
+
+  let destLstat;
+  try {
+    destLstat = safeLstat(destPath);
+  } catch (e) {
+    return {
+      ok: false,
+      status: 'unreadable',
+      target,
+      path: destPath,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
+
+  if (destLstat) {
+    if (destLstat.isSymbolicLink()) {
+      return {
+        ok: false,
+        status: 'symlink',
+        target,
+        path: destPath,
+        message: `refusing to overwrite symbolic link at ${destPath}; remove or update the symlink target manually`,
+      };
+    }
+    if (!destLstat.isFile()) {
+      return {
+        ok: false,
+        status: 'error',
+        target,
+        path: destPath,
+        message: `destination exists and is not a regular file: ${destPath}`,
+      };
+    }
+    let existing;
+    try {
+      existing = readFileSync(destPath, 'utf8');
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'unreadable',
+        target,
+        path: destPath,
+        message: e instanceof Error ? e.message : String(e),
+      };
+    }
+    const actualSha256 = sha256Skill(existing);
+    if (actualSha256 === expectedSha256) {
+      return {
+        ok: true,
+        status: 'up-to-date',
+        target,
+        path: destPath,
+        sha256: expectedSha256,
+      };
+    }
+    if (!force) {
+      const pathFlag = skillPath ? ` --skill-path ${quoteFixPath(destPath)}` : '';
+      return {
+        ok: false,
+        status: 'conflict',
+        target,
+        path: destPath,
+        actualSha256,
+        expectedSha256,
+        message: `existing skill at ${destPath} differs from packaged ${target} skill; re-run with --force to overwrite`,
+        fix: `mcp-code-mode --install-skill ${target}${pathFlag} --force`,
+      };
+    }
+    try {
+      writeAtomic(destPath, expectedContent);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'error',
+        target,
+        path: destPath,
+        message: e instanceof Error ? e.message : String(e),
+      };
+    }
+    return {
+      ok: true,
+      status: 'updated',
+      target,
+      path: destPath,
+      sha256: expectedSha256,
+    };
+  }
+
+  try {
+    writeAtomic(destPath, expectedContent);
+  } catch (e) {
+    return {
+      ok: false,
+      status: 'error',
+      target,
+      path: destPath,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
+  return {
+    ok: true,
+    status: 'installed',
+    target,
+    path: destPath,
+    sha256: expectedSha256,
+  };
+}

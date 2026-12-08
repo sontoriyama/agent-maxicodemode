@@ -16,21 +16,11 @@ npm install -g @sontoriyama/mcp-code-mode   # binary: mcp-code-mode (Node >= 20,
 npx @sontoriyama/mcp-code-mode --version    # on demand, no install
 ```
 
-Save this skill to `~/.gemini/skills/mcp-code-mode/SKILL.md`:
+Install or update this skill in one command (atomic UTF-8 without BOM — safe on Windows/macOS/Linux):
 
 ```bash
-mkdir -p ~/.gemini/skills/mcp-code-mode
-mcp-code-mode --print-skill antigravity > ~/.gemini/skills/mcp-code-mode/SKILL.md
-```
-
-On Windows, avoid `>` (UTF-16LE) and `Out-File -Encoding utf8` (UTF-8 BOM) in PowerShell 5.1 — both break strict `---` frontmatter parsing. Write UTF-8 without BOM:
-
-```powershell
-New-Item -ItemType Directory -Force "$HOME/.gemini/skills/mcp-code-mode" | Out-Null
-# PowerShell 7+:
-mcp-code-mode --print-skill antigravity | Out-File -Encoding utf8NoBOM "$HOME/.gemini/skills/mcp-code-mode/SKILL.md"
-# Windows PowerShell 5.1:
-cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\mcp-code-mode\SKILL.md"
+mcp-code-mode --install-skill antigravity
+mcp-code-mode --doctor   # verify environment & detect skill drift after upgrades
 ```
 
 ## Trigger rule
@@ -57,8 +47,9 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
 Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.  
-Envelope: `ok`, `version`, `result`; when stdout is truncated it also carries `spill.path`.  
-Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
+Envelope: `ok`, `version`, `result`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` when stdout is truncated.  
+Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.  
+Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).
 
 ## Rules
 

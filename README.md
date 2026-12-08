@@ -95,7 +95,7 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
-- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you drop [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --print-skill` to emit it directly) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
 
 ---
 
@@ -128,7 +128,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.9.1",
+  "version": "0.9.2",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -199,7 +199,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 - **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `spill.read()`, `await listTools()`, and `await callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
 - **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }`. Last resort: prefer returning summaries from `run_code`.
-- **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~502 tokens, invariant for prompt caching, with zero upstream spawns until first use). Returns `{ tools, unavailable? }` when any upstream failed or timed out during discovery (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000`).
+- **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~502 tokens, invariant for prompt caching, with zero upstream spawns until first use). Returns `{ tools, unavailable? }` when any upstream failed or timed out during discovery (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000` ms; in `--serve-mcp`, failed upstreams enter a `10 s` backoff so repeat queries resolve in ~1 ms and keep reporting `unavailable`). Hung cold-start child processes are terminated immediately on catalog timeout.
 
 Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
 
@@ -218,16 +218,18 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS`.
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
-- `--list-tools [filter]`: print compact JSON catalog (including compacted MCP schemas) and exit.
+- `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON).
+- `--doctor [--mcp-config <file>] [--skill-path <file>]`: fast, read-only local diagnostic (< 50 ms, never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution, and SHA-256 skill drift against installed skills (`ok` / `outdated` / `missing` / `unreadable`, with exact `fix` commands). Exits `0` when healthy, `1` on environment/config errors or outdated skills.
+- `--install-skill <commandcode|antigravity|pig|default> [--skill-path <file>] [--force]`: explicitly install or update the packaged `SKILL.md` atomically in UTF-8 (no BOM) into the harness skill path (or `--skill-path`). Idempotent (`up-to-date` exits `0`); refuses to overwrite modified files without `--force` (`conflict`, exits `1`).
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) across CLI execution, `--list-tools`, and `--serve-mcp` (`tools/list`, `await listTools()`, `tools.*`, `tools.call()`, `tools.mcp.<alias>.call()`, `await callTool()`, and `tools.describe()`). Passing `--allow-tools ""` denies every tool.
 - `--timeout-ms <n>`: hard timeout per execution in both CLI and `--serve-mcp` modes (default `120000`). In CLI mode, expiration emits `{ ok: false, timedOut: true, error: { kind: "timeout", ... } }` and exits `124`.
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~502-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
-- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000`), `CODEMODE_MCP_VERBOSE` (`1`).
+- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_MCP_VERBOSE` (`1`).
 
-Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, and `spill.path` when truncated) and a deterministic exit code:
+Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, `unavailable` whenever `await listTools()` observed failed/backoff upstreams during that run, and `spill.path` when truncated) and a deterministic exit code:
 
 | Exit code | Meaning |
 | :---: | :--- |
@@ -247,34 +249,23 @@ If you run the same workflow every week, a checked-in script is better. `mcp-cod
 
 ## Agent Integration
 
-Emit the packaged [`SKILL.md`](./SKILL.md) directly after installing (no repo clone needed) and save it into your agent's skills directory, or copy its rules into `AGENTS.md`:
+Install the packaged skill in one command (atomic UTF-8 write without BOM, safe on macOS/Linux/Windows) and verify your setup or detect skill drift after upgrades with `--doctor`:
 
 ```bash
-mkdir -p ~/.claude/skills/mcp-code-mode
-mcp-code-mode --print-skill > ~/.claude/skills/mcp-code-mode/SKILL.md
+# 1. Install skill for your harness (idempotent; add --force to overwrite drift)
+mcp-code-mode --install-skill commandcode
+mcp-code-mode --install-skill antigravity
+mcp-code-mode --install-skill pig
 
-# Or for Antigravity (keeps local files on native tools; batches gh/engram/MCP):
-mkdir -p ~/.gemini/skills/mcp-code-mode
-mcp-code-mode --print-skill antigravity > ~/.gemini/skills/mcp-code-mode/SKILL.md
+# Or install the generic SKILL.md to a custom path (e.g. Claude Code):
+mcp-code-mode --install-skill default --skill-path ~/.claude/skills/mcp-code-mode/SKILL.md
 
-# Or for Command Code:
-mkdir -p ~/.commandcode/skills/mcp-code-mode
-mcp-code-mode --print-skill commandcode > ~/.commandcode/skills/mcp-code-mode/SKILL.md
-
-# Or for PiG (delegates to native codemode first):
-mkdir -p ~/.pig/agent/skills/mcp-code-mode
-mcp-code-mode --print-skill pig > ~/.pig/agent/skills/mcp-code-mode/SKILL.md
+# 2. Check environment and detect skill drift (fast, read-only JSON)
+mcp-code-mode --doctor
+mcp-code-mode --doctor --mcp-config /path/to/upstreams.json
 ```
 
-> **Windows PowerShell note:** Avoid `>` in Windows PowerShell 5.1 (writes UTF-16LE) and `Out-File -Encoding utf8` in 5.1 (writes a UTF-8 BOM that breaks strict `---` frontmatter parsers). Use `Out-File -Encoding utf8NoBOM` in PowerShell 7+, or `cmd /c` in PowerShell 5.1:
->
-> ```powershell
-> New-Item -ItemType Directory -Force "$HOME/.gemini/skills/mcp-code-mode" | Out-Null
-> # PowerShell 7+:
-> mcp-code-mode --print-skill antigravity | Out-File -Encoding utf8NoBOM "$HOME/.gemini/skills/mcp-code-mode/SKILL.md"
-> # Windows PowerShell 5.1 (UTF-8 without BOM):
-> cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\mcp-code-mode\SKILL.md"
-> ```
+You can still print any skill verbatim with `mcp-code-mode --print-skill [default|commandcode|antigravity|pig]` (note on Windows PowerShell 5.1: avoid `>` / `Out-File -Encoding utf8`, which write UTF-16LE or BOM — prefer `--install-skill` instead).
 
 ## Credits
 

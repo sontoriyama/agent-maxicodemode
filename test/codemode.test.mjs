@@ -1910,8 +1910,10 @@ test('CLI --allow-tools enforces allowlist across --list-tools, tools.*, tools.c
       child.on('close', (code) => resolveRun({ code, stdout, stderr }));
     });
     const elapsed = Date.now() - started;
-    assert.equal(hungListed.code, EXIT_CODES.OK);
-    assert.deepEqual(JSON.parse(hungListed.stdout).tools, []);
+    assert.equal(hungListed.code, EXIT_CODES.PROGRAM_ERROR);
+    const hungPayload = JSON.parse(hungListed.stdout);
+    assert.deepEqual(hungPayload.tools, []);
+    assert.deepEqual(hungPayload.unavailable, ['hung']);
     assert.ok(elapsed < 5000, `expected --list-tools to time out near 300ms, took ${elapsed}ms`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

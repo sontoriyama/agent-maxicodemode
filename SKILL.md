@@ -11,6 +11,7 @@ Use local Code Mode when a task needs **>= 4 read-only MCP or CLI calls** (or mu
 
 ```bash
 npm install -g @sontoriyama/mcp-code-mode   # binary: mcp-code-mode
+mcp-code-mode --doctor                      # verify env & detect skill drift
 npx @sontoriyama/mcp-code-mode --version    # on demand, no install
 ```
 

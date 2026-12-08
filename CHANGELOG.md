@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-08
+
+Operational & OSS adoption release unifying `unavailable` upstream reporting across CLI and MCP envelopes, adding `--doctor` (local diagnostics + SHA-256 skill drift check) and `--install-skill` (one-command atomic UTF-8 onboarding), hardening hung cold-start child cleanup, and automating tag-driven npm + GitHub Release publishing.
+
+### Added
+
+- **Local diagnostics & skill drift detection (`src/doctor.mjs`, `src/run.mjs`):** Added `mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>]` — fast (< 50 ms), read-only structured JSON check covering Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` executable resolution, and normalized SHA-256 drift detection for installed skills (`ok` / `outdated` / `missing` / `unreadable`, with actionable `fix` commands). Exits `0` when healthy, `1` on environment/config errors or outdated skills.
+- **Explicit one-command skill installation (`src/doctor.mjs`, `src/run.mjs`):** Added `mcp-code-mode --install-skill <commandcode|antigravity|pig|default> [--skill-path <file>] [--force]` with closed target allowlist, atomic UTF-8 (no BOM) writes, idempotent `up-to-date` detection, and safe conflict refusal (`exit 1`) unless `--force` is passed.
+- **Per-run `unavailable` envelope propagation (`src/executor.mjs`, `src/mcp-server.mjs`, `src/run.mjs`, `src/mcp-client.mjs`):** Unified `unavailable` across MCP `list_tools`, CLI `--list-tools`, and program envelopes (`run_code` and CLI runs). `await listTools()` keeps returning a pure `Array`, while any failed or backoff-skipped upstream observed during that run is automatically reported in sorted `envelope.unavailable` (isolated per execution, preserved across `formatBoundedEnvelope` truncation, and omitted when empty). CLI `--list-tools` exits `1` (still emitting valid JSON `{ tools: [], unavailable }`) when every queried MCP upstream fails and no tools are available.
+
+### Fixed
+
+- **Hung cold-start MCP child cleanup (`src/mcp-client.mjs`, `src/mcp-server.mjs`):** Added `McpStdioClient.recycleIfNotReady()` so upstreams that time out during initial handshake (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000 ms`) are immediately terminated instead of lingering until the 60 s fallback handshake timeout, and emitted a `CODEMODE_CATALOG_TIMEOUT_MS` hint to stderr on catalog timeouts.
+- **Git tag / npm / GitHub Release split-brain (`.github/workflows/publish.yml`):** Triggered publish workflow directly on semver tag push (`v*.*.*`) as well as `release: [published]` and `workflow_dispatch`, enforcing `package.json` vs. tag parity, npm idempotency check, `npm test` + `npm pack --dry-run`, OIDC provenance publishing, and automatic GitHub Release creation post-publish.
+
 ## [0.9.1] - 2026-12-08
 
 Patch release closing `--allow-tools` enforcement across CLI and `--list-tools`, unifying `await listTools()` / `await callTool()` across CLI and `--serve-mcp`, and hardening cold-start MCP catalog discovery.

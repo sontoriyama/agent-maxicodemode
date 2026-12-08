@@ -231,6 +231,12 @@ export async function runMcpServer({
     };
   }
 
+  function getUnavailableAliases() {
+    return (mcpBridge ? mcpBridge.aliases : [])
+      .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
+      .sort(compareBinary);
+  }
+
   async function refreshCatalog() {
     const aliases = mcpBridge ? mcpBridge.aliases : [];
     const now = Date.now();
@@ -240,12 +246,18 @@ export async function runMcpServer({
       const failedAt = aliasFailures.get(alias);
       if (failedAt !== undefined && now - failedAt < FAILURE_BACKOFF_MS) continue;
       pending.push((async () => {
+        const client = mcpBridge.getClient(alias);
         try {
-          const tools = await mcpBridge.getClient(alias).listTools({ timeout: catalogTimeoutMs });
+          const tools = await client.listTools({ timeout: catalogTimeoutMs });
           aliasTools.set(alias, tools);
           aliasFailures.delete(alias);
-        } catch {
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTimedOut = /timed out/i.test(msg);
+          if (isTimedOut) client.recycleIfNotReady?.();
           aliasFailures.set(alias, Date.now());
+          const hint = isTimedOut ? ' (adjust with CODEMODE_CATALOG_TIMEOUT_MS)' : '';
+          stderrWrite(`[codemode] mcp:${alias} catalog failed: ${msg}${hint}\n`);
         }
       })());
     }
@@ -327,9 +339,7 @@ export async function runMcpServer({
     const notice = '\n… catalog truncated; call list_tools for the full list.';
     const header = '\nTool catalog (hint, not a limit — listTools()/callTool() work for anything reachable):\n';
     const partialHeader = '\nTool catalog (partial — call list_tools for the rest):\n';
-    const unavailable = (mcpBridge ? mcpBridge.aliases : [])
-      .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
-      .sort(compareBinary);
+    const unavailable = getUnavailableAliases();
     const failureNote = unavailable.length > 0
       ? `\nUnavailable upstreams: ${unavailable.join(', ')} (retried with backoff).`
       : '';
@@ -411,6 +421,7 @@ export async function runMcpServer({
         timeoutTimer.unref?.();
         try {
           const scopeTools = createScopedTools(registry, { signal: controller.signal, isAllowed });
+          const runUnavailable = new Set();
           return await executeProgram({
             mode: 'code',
             source: code,
@@ -426,9 +437,26 @@ export async function runMcpServer({
             timeoutMs: runTimeoutMs,
             signal: controller.signal,
             isolateProcess: true,
+            getUnavailable: () => [...runUnavailable],
             listTools: async (filter) => {
               const entries = await ensureCatalog();
               const needle = filter ? String(filter).toLowerCase() : null;
+              const allAliases = mcpBridge ? mcpBridge.aliases : [];
+              const matchingAliasPrefix = needle
+                ? allAliases.filter((alias) => {
+                  const a = alias.toLowerCase();
+                  return a === needle
+                    || needle === `mcp.${a}`
+                    || needle.startsWith(`${a}.`)
+                    || needle.startsWith(`mcp.${a}.`);
+                })
+                : [];
+              const relevantUnavailable = matchingAliasPrefix.length > 0
+                ? getUnavailableAliases().filter((alias) => matchingAliasPrefix.includes(alias))
+                : getUnavailableAliases();
+              for (const alias of relevantUnavailable) {
+                runUnavailable.add(alias);
+              }
               return entries
                 .filter((entry) => !needle
                   || entry.name.toLowerCase().includes(needle)

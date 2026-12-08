@@ -11,6 +11,7 @@ import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
+import { installSkill, runDoctor, SKILL_FILES } from './doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
@@ -50,13 +51,6 @@ export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
-const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
-  default: new URL('../SKILL.md', import.meta.url),
-  pig: new URL('../skills/pig/SKILL.md', import.meta.url),
-  commandcode: new URL('../skills/commandcode/SKILL.md', import.meta.url),
-  antigravity: new URL('../skills/antigravity/SKILL.md', import.meta.url),
-}));
-
 export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
     return DEFAULT_MAX_STDIN_BYTES;
@@ -92,7 +86,7 @@ export function parseCliArgs(argv, env = process.env) {
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
   const opts = {
-    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'version' | 'help'
+    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'version' | 'help'
     programPath: null,
     code: null,
     argsJson: undefined,
@@ -104,6 +98,8 @@ export function parseCliArgs(argv, env = process.env) {
     alwaysSpill: false,
     listFilter: null,
     skillTarget: 'default',
+    skillPath: null,
+    force: false,
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
@@ -188,6 +184,32 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg.startsWith('--print-skill=')) {
       opts.mode = 'print-skill';
       opts.skillTarget = arg.slice('--print-skill='.length);
+    } else if (arg === '--doctor') {
+      opts.mode = 'doctor';
+    } else if (arg === '--install-skill') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error(`--install-skill requires a target (${Object.keys(SKILL_FILES).join(', ')})`);
+      }
+      opts.mode = 'install-skill';
+      opts.skillTarget = argv[++i];
+    } else if (arg.startsWith('--install-skill=')) {
+      opts.mode = 'install-skill';
+      opts.skillTarget = arg.slice('--install-skill='.length);
+      if (!opts.skillTarget) {
+        throw new Error(`--install-skill requires a target (${Object.keys(SKILL_FILES).join(', ')})`);
+      }
+    } else if (arg === '--skill-path') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--skill-path requires a non-empty file path');
+      }
+      opts.skillPath = argv[++i];
+    } else if (arg.startsWith('--skill-path=')) {
+      opts.skillPath = arg.slice('--skill-path='.length);
+      if (opts.skillPath.trim() === '' || opts.skillPath.startsWith('-')) {
+        throw new Error('--skill-path requires a non-empty file path');
+      }
+    } else if (arg === '--force') {
+      opts.force = true;
     } else if (arg === '--version' || arg === '-v') {
       opts.mode = 'version';
     } else if (arg === '--help' || arg === '-h') {
@@ -209,6 +231,32 @@ export function parseCliArgs(argv, env = process.env) {
     }
     if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
       throw new Error(`unknown --print-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+    }
+    return opts;
+  }
+
+  if (opts.mode === 'doctor') {
+    if (opts.validate) {
+      throw new Error('--validate / --dry-run cannot be combined with --doctor');
+    }
+    if (positional.length > 0) {
+      throw new Error('--doctor does not take positional arguments');
+    }
+    return opts;
+  }
+
+  if (opts.mode === 'install-skill') {
+    if (opts.validate) {
+      throw new Error('--validate / --dry-run cannot be combined with --install-skill');
+    }
+    if (positional.length > 0) {
+      throw new Error(`--install-skill takes one target (${Object.keys(SKILL_FILES).join(', ')})`);
+    }
+    if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
+      throw new Error(`unknown --install-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+    }
+    if (opts.skillTarget === 'default' && !opts.skillPath) {
+      throw new Error('--install-skill default requires --skill-path <file> (known default targets: commandcode, antigravity, pig)');
     }
     return opts;
   }
@@ -300,6 +348,8 @@ function usageText() {
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>]',
+    `  mcp-code-mode --install-skill <${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
@@ -384,6 +434,29 @@ async function main() {
     return;
   }
 
+  if (opts.mode === 'doctor') {
+    const report = runDoctor({
+      version: VERSION,
+      outDir: resolveOutDirConfig(),
+      mcpConfigPath: opts.mcpConfigPath,
+      skillPath: opts.skillPath,
+    });
+    console.log(safeJsonStringify(report, 2));
+    process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'install-skill') {
+    const outcome = installSkill({
+      target: opts.skillTarget,
+      skillPath: opts.skillPath,
+      force: opts.force,
+    });
+    console.log(safeJsonStringify(outcome, 2));
+    process.exitCode = outcome.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
   if (!opts.mode) {
     printUsage();
     process.exit(EXIT_CODES.USAGE_ERROR);
@@ -465,13 +538,20 @@ async function main() {
   if (opts.mode === 'list-tools') {
     try {
       const staticTools = registry.describe(opts.listFilter);
-      const mcpTools = mcpBridge
-        ? await mcpBridge.listAll(opts.listFilter, { timeout: parseCatalogTimeoutMs() })
-        : [];
-      const visible = [...staticTools, ...mcpTools]
+      const mcpResult = mcpBridge
+        ? await mcpBridge.listAllWithStatus(opts.listFilter, { timeout: parseCatalogTimeoutMs() })
+        : { tools: [], unavailable: [], queriedCount: 0 };
+      const visible = [...staticTools, ...mcpResult.tools]
         .filter((entry) => isAllowed(entry.name))
         .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
-      console.log(safeJsonStringify({ tools: visible }, 2));
+      const payload = {
+        tools: visible,
+        ...(mcpResult.unavailable.length > 0 ? { unavailable: mcpResult.unavailable } : {}),
+      };
+      console.log(safeJsonStringify(payload, 2));
+      if (mcpResult.queriedCount > 0 && mcpResult.unavailable.length === mcpResult.queriedCount && visible.length === 0) {
+        process.exitCode = EXIT_CODES.PROGRAM_ERROR;
+      }
     } catch (e) {
       console.error(`[codemode] list-tools-failed: ${e instanceof Error ? e.message : String(e)}`);
       process.exitCode = EXIT_CODES.PROGRAM_ERROR;
@@ -537,12 +617,16 @@ async function main() {
 
   const cliController = new AbortController();
   const scopedRegistry = createScopedTools(registry, { signal: cliController.signal, isAllowed });
+  const runUnavailable = new Set();
   const cliListTools = async (filter) => {
     const staticTools = registry.describe(filter);
-    const mcpTools = mcpBridge
-      ? await mcpBridge.listAll(filter, { timeout: parseCatalogTimeoutMs(), signal: cliController.signal })
-      : [];
-    return [...staticTools, ...mcpTools]
+    const mcpResult = mcpBridge
+      ? await mcpBridge.listAllWithStatus(filter, { timeout: parseCatalogTimeoutMs(), signal: cliController.signal })
+      : { tools: [], unavailable: [] };
+    for (const alias of mcpResult.unavailable) {
+      runUnavailable.add(alias);
+    }
+    return [...staticTools, ...mcpResult.tools]
       .filter((entry) => isAllowed(entry.name))
       .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')))
       .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
@@ -584,6 +668,7 @@ async function main() {
         signal: cliController.signal,
         listTools: cliListTools,
         callTool: cliCallTool,
+        getUnavailable: () => [...runUnavailable],
         isolateProcess: true,
         emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
         sourceError,

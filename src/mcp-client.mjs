@@ -334,6 +334,8 @@ export class McpStdioClient {
     this.pending = new Map();
     this.buffer = '';
     this.readyPromise = null;
+    this.readyWaiters = 0;
+    this.negotiateGen = 0;
     this.closePromise = null;
     this.closed = false;
     this.era = null; // 'modern' | 'legacy'
@@ -352,6 +354,7 @@ export class McpStdioClient {
     this.child = null;
     this.readyPromise = null;
     this.buffer = '';
+    this.timeoutStreak = 0;
     if (err) this._failAll(err);
   }
 
@@ -633,13 +636,19 @@ export class McpStdioClient {
       // Prevent unhandled rejection if every waiter aborted before handshake failed
       this.readyPromise.catch(() => {});
     }
-    await raceWithAbort(this.readyPromise, toolName, { signal, timeout });
+    this.readyWaiters += 1;
+    try {
+      await raceWithAbort(this.readyPromise, toolName, { signal, timeout });
+    } finally {
+      this.readyWaiters -= 1;
+    }
   }
 
   // Dual-era negotiation, stdio rules: probe server/discover first (modern),
   // any non-modern error means the server predates per-request _meta, so fall
   // back to the initialize handshake on the same child.
   async _negotiate(toolName) {
+    const gen = this.negotiateGen;
     const probeTimeout = Math.min(
       Number.isInteger(this.config.timeout) && this.config.timeout > 0
         ? this.config.timeout
@@ -658,6 +667,7 @@ export class McpStdioClient {
       this._absorbDiscover(res);
       return;
     } catch (err) {
+      if (this.closed || this.negotiateGen !== gen) throw err;
       if (this.verbose) {
         process.stderr.write(`[mcp:${this.alias}:negotiate] discover failed (code ${err?.code}): ${err?.message}\n`);
       }
@@ -758,6 +768,18 @@ export class McpStdioClient {
     return unwrapMcpResult(fullName, res);
   }
 
+  recycleIfNotReady() {
+    if (this.closed || this.era !== null || !this.child || this.readyWaiters > 0) return false;
+    this.negotiateGen += 1;
+    const hungChild = this.child;
+    this._resetChild(
+      hungChild,
+      new ToolCallError(`mcp.${this.alias}`, `MCP server "${this.alias}" timed out during startup and was recycled`),
+    );
+    this._killTree(hungChild, 'SIGKILL', { forceGroup: true });
+    return true;
+  }
+
   close() {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
@@ -839,7 +861,9 @@ export function createMcpBridge(servers = {}, opts) {
 
   const namespace = Object.freeze(serverProxies);
 
-  async function listAll(filter, callOpts) {
+  const compareBinary = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+  async function listAllWithStatus(filter, callOpts) {
     const needle = filter ? String(filter).toLowerCase() : null;
     const allAliases = Object.keys(configs);
     const matchingPrefix = needle
@@ -857,10 +881,20 @@ export function createMcpBridge(servers = {}, opts) {
       aliasesToQuery.map((alias) => getClient(alias).listTools(callOpts)),
     );
     const results = [];
+    const unavailableSet = new Set();
     for (let i = 0; i < settled.length; i++) {
       const outcome = settled[i];
+      const alias = aliasesToQuery[i];
       if (outcome.status === 'rejected') {
-        process.stderr.write(`[codemode] mcp:${aliasesToQuery[i]} list-tools failed: ${outcome.reason?.message || outcome.reason}\n`);
+        const msg = outcome.reason?.message || String(outcome.reason);
+        const isTimedOut = /timed out/i.test(msg);
+        if (!callOpts?.signal?.aborted && isTimedOut) {
+          const client = clients.get(alias);
+          client?.recycleIfNotReady?.();
+        }
+        unavailableSet.add(alias);
+        const hint = isTimedOut ? ' (adjust with CODEMODE_CATALOG_TIMEOUT_MS)' : '';
+        process.stderr.write(`[codemode] mcp:${alias} list-tools failed: ${msg}${hint}\n`);
         continue;
       }
       for (const item of outcome.value) {
@@ -874,7 +908,13 @@ export function createMcpBridge(servers = {}, opts) {
         }
       }
     }
-    return results;
+    const unavailable = [...unavailableSet].sort(compareBinary);
+    return { tools: results, unavailable, queriedCount: aliasesToQuery.length };
+  }
+
+  async function listAll(filter, callOpts) {
+    const { tools } = await listAllWithStatus(filter, callOpts);
+    return tools;
   }
 
   async function closeAll() {
@@ -886,6 +926,7 @@ export function createMcpBridge(servers = {}, opts) {
     namespace,
     getClient,
     listAll,
+    listAllWithStatus,
     closeAll,
   };
 }

@@ -124,6 +124,9 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   }
 
   const { envelope } = outcome;
+  const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
+    ? { unavailable: envelope.unavailable }
+    : {};
   const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
   const bareError = outcome.ok ? undefined : {
     kind: errorSummary?.kind ?? 'exception',
@@ -134,6 +137,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: bareError }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
     spill: { path: outcome.spillPath },
@@ -142,6 +146,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
     spill: { path: outcome.spillPath },
@@ -152,6 +157,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     program: envelope.program,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -167,6 +173,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     logs: envelope.logs,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -530,6 +537,7 @@ export async function executeProgram({
   signal,
   listTools,
   callTool,
+  getUnavailable,
   isolateProcess = false,
   emptySourceMessage,
   sourceError,
@@ -666,6 +674,12 @@ export async function executeProgram({
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const outConfig = normalizeOutConfig(outDir);
 
+  const compareBinary = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const rawUnavailable = typeof getUnavailable === 'function' ? getUnavailable() : [];
+  const unavailable = Array.isArray(rawUnavailable)
+    ? [...new Set(rawUnavailable.map((x) => String(x)).filter(Boolean))].sort(compareBinary)
+    : [];
+
   const serialize = (spillPath) => {
     const envelope = {
       ok: !failed,
@@ -676,6 +690,7 @@ export async function executeProgram({
       logs,
       ...(failed ? { error: errorPayload } : { result: result ?? null }),
       ...(timedOut ? { timedOut: true } : {}),
+      ...(unavailable.length > 0 ? { unavailable } : {}),
       ...(spillPath ? { spill: { path: spillPath } } : {}),
     };
     try {
@@ -691,6 +706,7 @@ export async function executeProgram({
         logs,
         error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
         ...(timedOut ? { timedOut: true } : {}),
+        ...(unavailable.length > 0 ? { unavailable } : {}),
         ...(spillPath ? { spill: { path: spillPath } } : {}),
       };
       return { envelope: fallback, text: safeJsonStringify(fallback, 2) };

@@ -38,9 +38,10 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
 Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.
-Envelope: `ok`, `version`, `result`; when stdout is truncated it also carries `spill.path`.
-Exit codes: `0` ok, `1` program/syntax error, `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
-Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000).
+Envelope: `ok`, `version`, `result`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` when stdout is truncated.
+Exit codes: `0` ok, `1` program/syntax error (or `--doctor` drift / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
+Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000 ms; in `--serve-mcp`, failed upstreams enter a 10 s backoff responding in ~1 ms).
+Maintenance: run `mcp-code-mode --doctor` to check environment and detect skill drift, and `mcp-code-mode --install-skill commandcode --force` to update this skill after upgrades.
 
 ## Rules
 

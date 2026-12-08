@@ -1,29 +1,82 @@
 name: Publish
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v0.9.2)'
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
   id-token: write
+
+concurrency:
+  group: publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         run: |
           node -v
           npm -v
           node -e "const [maj,min,pat] = process.argv[1].split('-')[0].split('.').map(Number); if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) process.exit(1);" "$(npm -v)" || npm install -g npm@latest
           npm -v
-      - name: Run test suite
-        run: npm test
+
+      - name: Verify tag matches package.json
+        env:
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          PKG_VER=$(node -e "const fs = require('node:fs'); console.log(JSON.parse(fs.readFileSync('package.json','utf8')).version);")
+          TAG_VER="${TARGET_TAG#v}"
+          if [ "$TARGET_TAG" = "$TAG_VER" ] || [ "$PKG_VER" != "$TAG_VER" ]; then
+            echo "Version mismatch: tag=${TARGET_TAG} package.json=${PKG_VER}" >&2
+            exit 1
+          fi
+
+      - name: Check npm version does not already exist
+        id: npm_check
+        run: |
+          PKG_NAME=$(node -e "const fs = require('node:fs'); console.log(JSON.parse(fs.readFileSync('package.json','utf8')).name);")
+          PKG_VER=$(node -e "const fs = require('node:fs'); console.log(JSON.parse(fs.readFileSync('package.json','utf8')).version);")
+          if npm view "${PKG_NAME}@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "Already published on npm: ${PKG_NAME}@${PKG_VER}"
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run test suite and verify tarball
+        if: steps.npm_check.outputs.already_published != 'true'
+        run: |
+          npm test
+          npm pack --dry-run
+
       - name: Publish with provenance
+        if: steps.npm_check.outputs.already_published != 'true'
         run: npm publish --provenance --access public
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release view "$TARGET_TAG" >/dev/null 2>&1 || \
+            gh release create "$TARGET_TAG" --generate-notes
