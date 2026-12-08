@@ -13,8 +13,20 @@ process. No Node.js, no sidecar, no `mcp-config`. Use it.
 1. **One script instead of N tool calls.** Everything the session can call is on `tools`:
    `tools.bash({ command })`, `tools.read({ path })`, `tools.edit({...})`,
    `tools.mcp__<server>__<tool>({...})` (double underscore).
-2. **Fan out with `Promise.allSettled([...])`.** There is no `mapBounded` here. Do it only for
-   read-only calls; writes and anything with an external effect stay in their own visible tool call.
+2. **Fan out with `Promise.allSettled([...])`** (or a small bounded-concurrency helper when fanning out many `tools.bash` calls). Do it only for read-only calls; writes and anything with an external effect stay in their own visible tool call.
+
+   ```js
+   async function mapBounded(items, limit, fn) {
+     const out = new Array(items.length);
+     let next = 0;
+     const n = Math.min(Math.max(1, limit), items.length);
+     await Promise.all(Array.from({ length: n }, async () => {
+       while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+     }));
+     return out;
+   }
+   ```
+
 3. **Return a summary, never a payload.** Counts, statuses, short excerpts. The model sees the
    script's output, not the tool results.
 4. **Cap the output** when it can be large, on the first line of the script:
@@ -28,7 +40,7 @@ process. No Node.js, no sidecar, no `mcp-config`. Use it.
 
 ## Do not
 
-- Do not install or invoke the Node runner (`node .../mcp-code-mode/src/run.mjs`) by habit.
+- Do not install or invoke the Node runner (`mcp-code-mode` / `npx @sontoriyama/mcp-code-mode`) by habit.
   It exists for harnesses without native code mode.
 - Do not use the script for 1–2 queries; a direct tool call is clearer and cheaper.
 - Do not use it for writes, pushes, comments or deletes. The script is sandboxed, but `tools.bash`
@@ -37,12 +49,15 @@ process. No Node.js, no sidecar, no `mcp-config`. Use it.
 
 ## The only cases where the Node runner is still right
 
-`node <repo>/src/run.mjs` — for PiG sessions, only when:
+Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG only when:
 
+**Structural (permanent):**
 1. the program needs Node APIs (`fs`, `net`, `crypto`, `timers`, `node_modules`);
-2. you need a declarative `--manifest` with typed validation instead of a shell command string;
-3. the spill must live at a stable path inside the repo (`.agent/out/`) instead of a temp file;
-4. the same `.mjs` program must run unchanged in Claude Code, Codex or Command Code;
+2. the same `.mjs` program must run unchanged across harnesses (Claude Code, Codex, Command Code, CI).
+
+**Version-dependent (verified against PiG 1.7.0):**
+3. you need a declarative `--manifest` with typed validation instead of a shell command string;
+4. the spill must live at a stable path inside the repo via `CODEMODE_OUT_DIR=.agent/out` (by default `mcp-code-mode` spills to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`);
 5. you need `--list-tools` as a committed, diffable catalog.
 
 Full comparison and verification recipe: `docs/pig.md` in that repository.

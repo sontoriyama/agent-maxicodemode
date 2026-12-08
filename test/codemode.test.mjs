@@ -1258,5 +1258,17 @@ test('all packaged SKILL.md files have valid frontmatter and only reference exis
         `${file} references nonexistent plugin method tools.${ns}.${method} (valid: ${[...validPlugins[ns]].join(', ')})`,
       );
     }
+
+    assert.doesNotMatch(
+      text,
+      /node\s+(?:<repo>|\.\.\.\/[^\s]+)\/src\/run\.mjs/,
+      `${file} must instruct users to run mcp-code-mode / npx, not a placeholder repo src/run.mjs path`,
+    );
+    if (text.includes('.agent/out')) {
+      assert.ok(
+        text.includes('CODEMODE_OUT_DIR'),
+        `${file} mentions .agent/out without explaining CODEMODE_OUT_DIR (default spill dir is in tmpdir)`,
+      );
+    }
   }
 });

@@ -37,7 +37,7 @@ Same job, different runtime. The differences that bite when you port a script:
 | `--list-tools [filter]` | `searchTools(q)`, `describeTool(name)`, `describeNamespace(ns)`, `ALL_TOOLS` |
 | `--manifest tools.json` | no equivalent — see *Where the runner still wins* |
 | `CODEMODE_MAX_OUTPUT_CHARS` (32000) | `// @options: {"max_output_tokens": N}` (default 10000) |
-| `spill.read()` on `.agent/out/` | the tool result names a temp file; `tools.read({ path })` it |
+| `spill.read()` on `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (or `CODEMODE_OUT_DIR`) | the tool result names a temp file; `tools.read({ path })` it |
 | `jsonArgs` argument | `args` is not a thing; inline the data in the script or `load(key)` it |
 | (none) | `store(key, value)` / `load(key)` between calls |
 | (none) | `models.classify()` / `models.generateImages()` |
@@ -84,20 +84,41 @@ Two traps the recipe deliberately avoids, both found the hard way:
 - **Record only output you produced.** A doctored "observed" line, even for a cosmetic edit, is
   the one thing this page cannot afford.
 
+## Before falling back: bounded concurrency in native QuickJS
+
+PiG's `codemode` has no built-in `mapBounded` helper, so `Promise.all` over 50 `tools.bash` calls would spawn 50 processes at once. You do not need to pay a Node sidecar startup just for concurrency capping — drop this compact QuickJS-safe helper into the script:
+
+```js
+async function mapBounded(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const n = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: n }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
+}
+```
+
 ## Where the runner still wins
 
-Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `node src/run.mjs` from a
-clone) only when one of these applies:
+Be specific, keep it short. Inside PiG, reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) only when one of these applies:
+
+### Structural (permanent — outside QuickJS sandbox scope)
 
 1. **The program needs Node APIs.** `fs`, `net`, `crypto`, `timers`, `process`, a local socket, a
    library from `node_modules`. `codemode` forbids all of it.
-2. **You want declarative CLI manifests.** `--manifest` gives typed argument validation and
+2. **One script shared across harnesses.** A `.mjs` program that Claude Code, Codex, Command Code,
+   and CI run unchanged has value that an in-session script does not.
+
+### Version-dependent (verified against PiG 1.7.0)
+
+3. **You want declarative CLI manifests.** `--manifest` gives typed argument validation and
    `execFile` without a shell, which is what keeps flag injection and context blowups out. PiG's
    `codemode` has no manifest layer.
-3. **You want the spill inside the repo.** `.agent/out/` is a stable, `.gitignore`-able path you
-   own; PiG writes to its own temp files with generated names.
-4. **One script shared across harnesses.** A `.mjs` program that Claude Code, Codex and Command
-   Code run unchanged has value that an in-session script does not.
+4. **You want the spill at a stable repo-local path.** By default `mcp-code-mode` spills to
+   `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/`, but setting `CODEMODE_OUT_DIR=.agent/out` gives you
+   a predictable, `.gitignore`-able directory you own instead of PiG's generated temp files.
 5. **A stable tool catalog as an artifact.** `--list-tools` prints compacted JSON you can commit,
    diff, or use in CI. `codemode`'s discovery lives inside the session.
 

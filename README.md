@@ -13,7 +13,7 @@ Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossles
 
 > **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, agents that already lazy-load MCP schemas (e.g. **Antigravity**) needing 1-turn batched external CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and CI/cron scripts that need a zero-dep stdio MCP batch client.
 >
-> **When NOT to use it:** If your harness already ships full native Code Mode with deferred MCP catalogs (`pi`, `pig`), use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
+> **When NOT to use it:** If your harness already runs JS/TS in a built-in native Code Mode runtime with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with built-in `codemode`) and you do not need Node APIs or portable `.mjs` scripts across harnesses, use its built-in tool. Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
 >
 > **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24).
 
@@ -126,7 +126,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.8.0",
+  "version": "0.8.5",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -172,7 +172,7 @@ node src/run.mjs --manifest examples/codemode.tools.json --list-tools
 | **Shell-only coding harnesses** (e.g. Command Code, or any agent with shell access and no native Code Mode) | **Yes (CLI)** | Collapses multi-step MCP/CLI fan-outs into 1 shell turn with bounded stdout. |
 | **Non-agentic automation** (CI, cron, local scripts) | **Yes (CLI)** | Deterministic, zero-dep CLI to query stdio MCP servers and emit compact JSON with spill. |
 | **Harnesses with parallel native file tools & lazy MCP loading** (e.g. Antigravity) | **Partial (CLI batching)** | Keep local file reads/searches/edits on native tools (and note that lazy-loading harnesses do not suffer eager MCP schema bloat). Use `mcp-code-mode` in CLI mode for: (1) batching `>= 4` external CLI (`gh`, `engram`), API, or stdio MCP queries into 1 turn via `mapBounded`, and (2) filtering large payloads in Node with bounded stdout + lossless `spill.read()`. |
-| **PiG (`pig`)** | **No (use native)** | PiG ships an in-process QuickJS `codemode` tool. See [`docs/pig.md`](./docs/pig.md) for the 5 fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
+| **Harnesses with full native Code Mode & deferred MCP catalogs** (e.g. PiG / `pi`) | **No (use native)** | Already runs JS in-process with deferred MCP catalogs. See [`docs/pig.md`](./docs/pig.md) for the structural vs. version-dependent fallback cases and [`skills/pig`](./skills/pig/SKILL.md) for the PiG skill. |
 
 ---
 

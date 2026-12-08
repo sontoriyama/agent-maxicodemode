@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5] - 2026-12-08
+
+Strictly additive patch release fixing stale CLI/spill paths in the packaged `pig` skill (`--print-skill pig`), adding a QuickJS-safe `mapBounded` pattern to avoid unnecessary fallbacks, reinforcing universal-first README framing, and adding CI drift guardrails for packaged skills.
+
+### Fixed
+
+- **Stale invocation & spill paths in `--print-skill pig` (`skills/pig/SKILL.md`, `docs/pig.md`):** Replaced nonexistent `node <repo>/src/run.mjs` / `node .../mcp-code-mode/src/run.mjs` references with the published `mcp-code-mode` / `npx @sontoriyama/mcp-code-mode` binary, and updated the spill path from `.agent/out/` to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` (clarifying that repo-local `.agent/out/` requires `CODEMODE_OUT_DIR=.agent/out`).
+
+### Improved
+
+- **Native bounded-concurrency pattern & fallback split (`skills/pig/SKILL.md`, `docs/pig.md`):** Added a compact QuickJS-safe `mapBounded` helper so native-codemode harnesses do not need to fall back to Node just for concurrency capping, and split the 5 fallback cases into **Structural (permanent)** vs. **Version-dependent (verified against PiG 1.7.0)**.
+- **Universal-first positioning (`README.md`):** Framed *When NOT to use it* and the native-runtime row in *Harness Fit* by harness archetype first (with `pi` / `pig` 1.7+ as reference instances) while keeping `--print-skill pig` and `docs/pig.md` intact under the `0.7.x+` additive stability promise, and updated the sample envelope `"version"` to `"0.8.5"`.
+- **Packaged skill drift guardrail (`test/codemode.test.mjs`):** Extended packaged `SKILL.md` validation to fail if any skill instructs placeholder `src/run.mjs` paths or references `.agent/out` without `CODEMODE_OUT_DIR`.
+
 ## [0.8.4] - 2026-12-08
 
 Patch release fixing child-process orphan leaks on `run_code` timeout, adding automatic spill retention/GC, and fixing broken `gh` plugin examples and Windows PowerShell skill installation docs.
