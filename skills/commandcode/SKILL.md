@@ -38,6 +38,7 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
 Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.
+Program modes: `-e` and `stdin` (`-`) run an async JS body in strict mode (top-level `return` works; declare variables with `const`/`let`). File programs (`<program.mjs>`) — and `-e`/`stdin` snippets using `import`/`export` — run as ESM modules and must export `export default async function run({ tools, args, ... })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 Envelope: `ok`, `version`, `result`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` when stdout is truncated.
 Exit codes: `0` ok, `1` program/syntax error (or `--doctor` drift / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
 Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000 ms; in `--serve-mcp`, failed upstreams enter a 10 s backoff responding in ~1 ms).
@@ -45,7 +46,7 @@ Maintenance: run `mcp-code-mode --doctor` to check environment and detect skill 
 
 ## Rules
 
-1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline — pipe multiline snippets via `stdin` (`-`).
+1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe multiline snippets via `stdin` (`-`) or use a `<program.mjs>` ESM file instead.
 2. Pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` into every tool call
    so one failure cancels the in-flight work.
 3. Return compact summaries (counts, statuses, 80-char excerpts), never raw unedited payloads.

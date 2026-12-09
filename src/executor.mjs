@@ -200,6 +200,8 @@ function formatLogPart(part) {
 }
 
 const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
+const ILLEGAL_RETURN_RE = /illegal return statement/i;
+const NOT_DEFINED_RE = /^([A-Za-z_$][\w$]*) is not defined$/;
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -211,7 +213,34 @@ function matchesDirectNamespaceRead(source, ns, escapedProp) {
   return new RegExp(`${nsRef}\\s*${deref}`).test(source);
 }
 
-function enrichDisabledNamespaceError(err, normalized, { source, registry } = {}) {
+function matchesUndeclaredAssignment(source, ident) {
+  const escaped = escapeRegex(ident);
+  return new RegExp(`(?:^|[;\\n\\r{}])\\s*${escaped}\\s*=(?![=>])`).test(source);
+}
+
+function appendHint(normalized, hint) {
+  return {
+    ...normalized,
+    message: `${normalized.message} (Hint: ${hint})`,
+  };
+}
+
+function enrichExecutionError(err, normalized, { mode, source, registry } = {}) {
+  if (err instanceof SyntaxError && ILLEGAL_RETURN_RE.test(err.message)) {
+    const hint = mode === 'file'
+      ? 'file programs are ESM modules; export "export default async function run({ tools, args }) { ... }" (top-level return is only valid in -e / stdin body mode)'
+      : 'ESM modules cannot use top-level return; export "export default async function run({ tools, args }) { ... }" (or remove import/export to use async body mode)';
+    return appendHint(normalized, hint);
+  }
+  if (err instanceof ReferenceError && mode !== 'file' && typeof source === 'string') {
+    const notDef = NOT_DEFINED_RE.exec(err.message);
+    if (notDef && matchesUndeclaredAssignment(source, notDef[1])) {
+      return appendHint(
+        normalized,
+        `strict mode is enabled; use "return ..." or declare "const ${notDef[1]} = ..."`,
+      );
+    }
+  }
   if (!(err instanceof TypeError) || typeof source !== 'string' || !registry || typeof registry !== 'object') {
     return normalized;
   }
@@ -228,10 +257,7 @@ function enrichDisabledNamespaceError(err, normalized, { source, registry } = {}
     hints.push('no MCP upstreams configured; pass --mcp-config or --mcp');
   }
   if (hints.length === 0) return normalized;
-  return {
-    ...normalized,
-    message: `${normalized.message} (Hint: ${hints.join('; ')})`,
-  };
+  return appendHint(normalized, hints.join('; '));
 }
 
 export function normalizeError(err) {
@@ -444,12 +470,13 @@ export function validateProgram({
       return { ok: true, valid: true, syntax: 'module' };
     }
   } catch (err) {
+    const baseError = err instanceof SyntaxError
+      ? { kind: 'syntax', message: err.message }
+      : normalizeError(err);
     return {
       ok: false,
       valid: false,
-      error: err instanceof SyntaxError
-        ? { kind: 'syntax', message: err.message }
-        : normalizeError(err),
+      error: enrichExecutionError(err, baseError, { mode, source }),
     };
   }
 }
@@ -693,10 +720,10 @@ export async function executeProgram({
     const effectiveError = controller.signal.aborted && controller.signal.reason instanceof ExecutionTimeoutError
       ? controller.signal.reason
       : e;
-    errorPayload = enrichDisabledNamespaceError(
+    errorPayload = enrichExecutionError(
       effectiveError,
       normalizeError(effectiveError),
-      { source, registry },
+      { mode, source, registry },
     );
   } finally {
     ctx.finished = true;

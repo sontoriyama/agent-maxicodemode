@@ -1,6 +1,6 @@
 {
   "name": "@sontoriyama/mcp-code-mode",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens: batch N stdio MCP or CLI calls in 1 turn, or collapse upstream MCP servers into run_code + read_spill via --serve-mcp.",
   "type": "module",
   "license": "MIT",
@@ -42,7 +42,7 @@
     "./plugins/engram": "./src/plugins/engram.mjs"
   },
   "scripts": {
-    "test": "node --test test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs",
+    "test": "node --test --test-concurrency=2 test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "demo": "node examples/serve-mcp-demo.mjs",
     "prepublishOnly": "npm test"

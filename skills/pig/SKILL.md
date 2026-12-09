@@ -54,7 +54,7 @@ Reach for `mcp-code-mode` (or `npx @sontoriyama/mcp-code-mode`) inside PiG when 
 
 **Structural (permanent):**
 1. the program needs Node APIs (`fs`, `net`, `crypto`, `timers`, `node_modules`);
-2. the same `.mjs` program must run unchanged across harnesses (Claude Code, Codex, Command Code, CI).
+2. the same `.mjs` program must run unchanged across harnesses (Claude Code, Codex, Command Code, CI) — note that `.mjs` files are ESM modules and must export `export default async function run({ tools, args })` (top-level `return` is only valid in `-e` / `stdin` body mode).
 
 **Version-dependent (verified against PiG 1.7.0):**
 3. you need a declarative `--manifest` with typed validation instead of a shell command string;

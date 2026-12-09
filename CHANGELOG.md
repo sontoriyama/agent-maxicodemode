@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-09
+
+UX & protocol hardening release adding actionable error hints for strict-mode undeclared assignments and ESM top-level `return`, allowing metadata-free `server/discover` calls in stateless `2026-07-28` mode, stabilizing Windows test concurrency, and keeping release metadata in sync.
+
+### Fixed
+
+- **Stateless `server/discover` without `params._meta` (`src/mcp-server.mjs`, `docs/recipes.md`, `test/mcp-server.test.mjs`):** Made `params._meta` optional on `server/discover` so stateless `2026-07-28` clients can discover the server's supported protocol version before knowing it; when `_meta` is supplied, it is still validated normally.
+- **Actionable hints for ESM top-level `return` & strict-mode assignments (`src/executor.mjs`, `test/v093.test.mjs`):** Added targeted `Hint:` guidance when file programs or inline ESM modules hit `SyntaxError: Illegal return statement` (pointing to `export default async function run({ tools, args })`) and when `-e`/`stdin` strict mode rejects an undeclared assignment (`ReferenceError`), while keeping non-assignment `ReferenceError` messages untouched. Both runtime execution and `--validate` emit the ESM hint.
+- **Windows test suite concurrency & release hygiene (`package.json`, `README.md`, `SKILL.md`, `skills/*/SKILL.md`, `test/v093.test.mjs`):** Set `--test-concurrency=2` in `npm test`, documented ESM `export default async function run` and Windows `.cmd` shim quoting across all packaged skills, updated the `README.md` tarball size badge (`~84 kB`) and example envelope version (`0.9.4`), and added a regression test asserting `README.md` envelope version parity with `package.json`.
+
 ## [0.9.3] - 2026-12-09
 
 UX polish & OSS readiness release fixing silent sloppy-mode footguns, adding actionable hints for disabled plugins / empty discovery, scoping `--doctor` skill checks for multi-harness and CI workflows, and adding contributor/issue templates.

@@ -569,7 +569,9 @@ export async function runMcpServer({
           if (rejectEra(id, params)) return undefined;
           return ok(id, { resultType: 'complete' });
         case 'server/discover': {
-          if (rejectEra(id, params)) return undefined;
+          // Discovery may precede knowing the server's supported protocolVersion,
+          // so params._meta is optional here; when supplied, validate it normally.
+          if (params._meta !== undefined && rejectEra(id, params)) return undefined;
           return ok(id, discoverResult());
         }
         case 'tools/list':

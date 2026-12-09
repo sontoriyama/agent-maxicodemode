@@ -3,7 +3,7 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~82 kB tarball](https://img.shields.io/badge/tarball-~82_kB-informational)
+![Size: ~84 kB tarball](https://img.shields.io/badge/tarball-~84_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens (local runner, NOT a security sandbox).**  
@@ -128,7 +128,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.9.2",
+  "version": "0.9.4",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",

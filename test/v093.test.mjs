@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -123,6 +123,20 @@ test('strict mode rejects undeclared assignment in -e and strict-mode syntax err
   const sloppyJson = JSON.parse(sloppyAssign.stdout);
   assert.equal(sloppyJson.ok, false);
   assert.match(sloppyJson.error.message, /result is not defined/);
+  assert.match(sloppyJson.error.message, /Hint: strict mode is enabled; use "return \.\.\." or declare "const result = \.\.\."/);
+
+  // Non-assignment ReferenceErrors (reads, comparisons, arrow functions) must NOT emit the undeclared-assignment hint.
+  for (const snippet of [
+    'return unknownIdent + 1',
+    'if (unknownIdent == 1) return 1;',
+    'unknownIdent => unknownIdent + 1; return unknownIdent;',
+  ]) {
+    const readRefErr = await runCli(['-e', snippet]);
+    assert.equal(readRefErr.code, EXIT_CODES.PROGRAM_ERROR);
+    const readRefJson = JSON.parse(readRefErr.stdout);
+    assert.match(readRefJson.error.message, /unknownIdent is not defined/);
+    assert.doesNotMatch(readRefJson.error.message, /Hint:/);
+  }
 
   const validReturn = await runCli(['-e', 'return 41 + 1']);
   assert.equal(validReturn.code, EXIT_CODES.OK);
@@ -233,4 +247,49 @@ test('CLI --list-tools includes additive hint only when empty with no tool sourc
   const filteredJson = JSON.parse(filteredEmpty.stdout);
   assert.deepEqual(filteredJson.tools, []);
   assert.equal(filteredJson.hint, undefined);
+});
+
+test('file and ESM module Illegal return statement emit actionable export default run hint', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-esm-hint-'));
+  try {
+    const badFile = join(dir, 'top-return.mjs');
+    writeFileSync(badFile, 'const x = 41 + 1;\nreturn x;\n', 'utf8');
+
+    const runRes = await runCli([badFile]);
+    assert.equal(runRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const runJson = JSON.parse(runRes.stdout);
+    assert.equal(runJson.ok, false);
+    assert.match(runJson.error.message, /Illegal return statement/i);
+    assert.match(runJson.error.message, /Hint: file programs are ESM modules; export "export default async function run/);
+
+    const valRes = await runCli(['--validate', badFile]);
+    assert.equal(valRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const valJson = JSON.parse(valRes.stdout);
+    assert.equal(valJson.ok, false);
+    assert.equal(valJson.valid, false);
+    assert.equal(valJson.error.kind, 'syntax');
+    assert.match(valJson.error.message, /Hint: file programs are ESM modules; export "export default async function run/);
+
+    const inlineEsmRes = await runCli(['-e', "import os from 'node:os'; return os.platform();"]);
+    assert.equal(inlineEsmRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const inlineEsmJson = JSON.parse(inlineEsmRes.stdout);
+    assert.equal(inlineEsmJson.ok, false);
+    assert.match(inlineEsmJson.error.message, /Illegal return statement/i);
+    assert.match(inlineEsmJson.error.message, /Hint: ESM modules cannot use top-level return; export "export default async function run/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release hygiene: README envelope version matches package.json and skills document ESM run export', () => {
+  const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
+  const readme = readFileSync(resolve('README.md'), 'utf8');
+  const envelopeVersionMatch = /"ok":\s*true,\s*\r?\n\s*"version":\s*"([^"]+)"/.exec(readme);
+  assert.ok(envelopeVersionMatch, 'README.md must include an example output envelope with "version"');
+  assert.equal(envelopeVersionMatch[1], pkg.version, 'README.md example envelope version drifted from package.json');
+
+  for (const target of ['default', 'commandcode', 'antigravity', 'pig']) {
+    const content = renderSkill(target);
+    assert.match(content, /export default async function run/, `skill "${target}" must document ESM export default async function run`);
+  }
 });

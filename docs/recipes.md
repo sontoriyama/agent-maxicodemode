@@ -181,7 +181,7 @@ cmd /c "mcp-code-mode --print-skill antigravity > %USERPROFILE%\.gemini\skills\m
 
 `--serve-mcp` is dual-era: it supports both legacy stateful handshakes (`initialize` with `2025-11-25` or `2024-11-05`) and the stateless `2026-07-28` protocol (`server/discover`).
 
-In stateless `2026-07-28` mode, after calling `server/discover`, **every** subsequent request (`tools/list`, `tools/call`, etc.) must include `params._meta` with both `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. Omitting `params._meta` without a prior legacy `initialize` handshake returns JSON-RPC error `-32602`:
+In stateless `2026-07-28` mode, `server/discover` accepts calls with or without `params._meta` (if supplied, `_meta` is validated normally); **every** subsequent request (`tools/list`, `tools/call`, `ping`, etc.) must include `params._meta` with both `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. Omitting `params._meta` on those requests without a prior legacy `initialize` handshake returns JSON-RPC error `-32602`:
 
 ```json
 {

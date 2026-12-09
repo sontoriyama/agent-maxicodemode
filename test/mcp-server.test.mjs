@@ -130,6 +130,27 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
     assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'mcp-code-mode');
     assert.match(discover.result.instructions, /run_code/);
 
+    // Discovery without _meta (empty params, omitted params, or null params) also succeeds
+    // and returns the exact same payload; invalid/unsupported _meta is still rejected.
+    const discoverNoMeta = await srv.call('server/discover', {}).promise;
+    assert.deepEqual(discoverNoMeta.result, discover.result);
+
+    const discoverOmittedParams = await srv.call('server/discover', undefined).promise;
+    assert.deepEqual(discoverOmittedParams.result, discover.result);
+
+    const discoverNullParams = await srv.call('server/discover', null).promise;
+    assert.deepEqual(discoverNullParams.result, discover.result);
+
+    const discoverBadVersion = await srv.call('server/discover', { _meta: meta('1999-01-01') }).promise;
+    assert.equal(discoverBadVersion.error.code, -32022);
+    assert.deepEqual(discoverBadVersion.error.data, { supported: ['2026-07-28'], requested: '1999-01-01' });
+
+    const discoverPartialMeta = await srv.call('server/discover', {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+    }).promise;
+    assert.equal(discoverPartialMeta.error.code, -32602);
+    assert.match(discoverPartialMeta.error.message, /params\._meta requires/);
+
     const listed = await srv.call('tools/list', { _meta: meta() }).promise;
     assert.deepEqual(listed.result.tools.map((t) => t.name), ['run_code', 'read_spill']);
     assert.match(listed.result.tools[0].description, /NOT a sandbox/);
