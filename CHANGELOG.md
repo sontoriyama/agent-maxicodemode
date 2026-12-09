@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] - 2026-12-09
+
+UX polish & OSS readiness release fixing silent sloppy-mode footguns, adding actionable hints for disabled plugins / empty discovery, scoping `--doctor` skill checks for multi-harness and CI workflows, and adding contributor/issue templates.
+
+### Added
+
+- **Scoped `--doctor` skill policy (`src/doctor.mjs`, `src/run.mjs`):** Added `--skills <error|warn|off>` (default `error` for full 0.9.2 exit-code compatibility), additive `skillsPolicy` and per-entry `blocking` fields in the doctor report, automatic non-blocking downgrade for unrelated harness skills when `--skill-path <file>` is passed explicitly, and actionable `hint` text on outdated/unreadable auto-discovered skills.
+- **Additive empty `--list-tools` hint (`src/run.mjs`):** When `--list-tools` returns `tools: []` and no tool sources (`--plugins`, `--mcp-config`, `--mcp`, `--manifest`) were configured, the JSON payload now includes an additive `hint` field without touching `stderr` or exit code `0`.
+- **OSS contributor ergonomics (`CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`):** Added a concise contributor guide and structured bug report form requesting Node version, OS, harness, and `--doctor` output.
+
+### Fixed
+
+- **Sloppy-mode global leaks in inline snippets (`src/executor.mjs`):** Enabled `"use strict";` at the top of `AsyncFunction` bodies in both `executeSourceCode` and `validateProgram` so undeclared assignments (e.g. `-e "result = 41 + 1"`) fail with `ReferenceError` (exit `1`) instead of leaking onto `globalThis` and returning silent `{ ok: true, result: null }`, and strict-mode syntax errors are caught by `--validate`.
+- **Actionable hints for disabled plugins & unconfigured MCP (`src/tools.mjs`, `src/executor.mjs`):** Kept `tools.gh`/`tools.engram`/`tools.mcp` as `undefined` when inactive (preserving `if (tools.gh)`, `typeof`, `?.`, and `Object.keys`), while enriching `tools.call(...)` errors deterministically and adding a contextual `Hint:` at the execution boundary when a `TypeError` reads a property off an inactive `tools.<ns>`.
+- **Tarball size badge (`README.md`):** Updated packed size badge to match `npm pack --dry-run` tarball output.
+
 ## [0.9.2] - 2026-12-08
 
 Operational & OSS adoption release unifying `unavailable` upstream reporting across CLI and MCP envelopes, adding `--doctor` (local diagnostics + SHA-256 skill drift check) and `--install-skill` (one-command atomic UTF-8 onboarding), hardening hung cold-start child cleanup, and automating tag-driven npm + GitHub Release publishing.

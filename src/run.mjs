@@ -11,7 +11,7 @@ import { basename, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
-import { installSkill, runDoctor, SKILL_FILES } from './doctor.mjs';
+import { installSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
@@ -99,6 +99,7 @@ export function parseCliArgs(argv, env = process.env) {
     listFilter: null,
     skillTarget: 'default',
     skillPath: null,
+    skillsPolicy: 'error',
     force: false,
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
@@ -208,6 +209,21 @@ export function parseCliArgs(argv, env = process.env) {
       if (opts.skillPath.trim() === '' || opts.skillPath.startsWith('-')) {
         throw new Error('--skill-path requires a non-empty file path');
       }
+    } else if (arg === '--skills') {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
+        throw new Error(`--skills requires a policy (${VALID_SKILLS_POLICIES.join(', ')})`);
+      }
+      const policy = argv[++i];
+      if (!VALID_SKILLS_POLICIES.includes(policy)) {
+        throw new Error(`invalid --skills policy: ${policy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
+      }
+      opts.skillsPolicy = policy;
+    } else if (arg.startsWith('--skills=')) {
+      const policy = arg.slice('--skills='.length);
+      if (!VALID_SKILLS_POLICIES.includes(policy)) {
+        throw new Error(`invalid --skills policy: ${policy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
+      }
+      opts.skillsPolicy = policy;
     } else if (arg === '--force') {
       opts.force = true;
     } else if (arg === '--version' || arg === '-v') {
@@ -348,7 +364,7 @@ function usageText() {
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>]',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <error|warn|off>]',
     `  mcp-code-mode --install-skill <${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
@@ -440,6 +456,7 @@ async function main() {
       outDir: resolveOutDirConfig(),
       mcpConfigPath: opts.mcpConfigPath,
       skillPath: opts.skillPath,
+      skillsPolicy: opts.skillsPolicy,
     });
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
@@ -544,9 +561,13 @@ async function main() {
       const visible = [...staticTools, ...mcpResult.tools]
         .filter((entry) => isAllowed(entry.name))
         .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
+      const hasSources = opts.plugins.length > 0 || Boolean(opts.manifestPath) || Boolean(mcpBridge);
       const payload = {
         tools: visible,
         ...(mcpResult.unavailable.length > 0 ? { unavailable: mcpResult.unavailable } : {}),
+        ...(visible.length === 0 && !hasSources && mcpResult.unavailable.length === 0
+          ? { hint: 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>' }
+          : {}),
       };
       console.log(safeJsonStringify(payload, 2));
       if (mcpResult.queriedCount > 0 && mcpResult.unavailable.length === mcpResult.queriedCount && visible.length === 0) {

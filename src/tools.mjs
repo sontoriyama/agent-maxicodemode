@@ -24,6 +24,8 @@ const BUILTIN_PLUGINS = {
   engram: { namespace: 'engram', api: engram, catalog: engramCatalog },
 };
 
+export const BUILTIN_PLUGIN_NAMES = Object.freeze(Object.keys(BUILTIN_PLUGINS));
+
 function setNested(root, dottedName, fn) {
   const parts = dottedName.split('.');
   let cursor = root;
@@ -110,7 +112,32 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
         return mcpBridge.getClient(alias).callTool(rawTool, input, opts ?? undefined);
       }
     }
-    throw new ToolCallError(String(toolName), `unknown tool: ${toolName}`);
+    const rawName = String(toolName);
+    const dot = rawName.indexOf('.');
+    const prefix = dot > 0 ? rawName.slice(0, dot) : rawName;
+    if (Object.hasOwn(BUILTIN_PLUGINS, prefix) && !Object.hasOwn(registry, prefix)) {
+      throw new ToolCallError(
+        rawName,
+        `unknown tool: ${rawName} (built-in plugin "${prefix}" is disabled; pass --plugins ${prefix} or set CODEMODE_PLUGINS=${prefix})`,
+      );
+    }
+    if (prefix === 'mcp' && !mcpBridge) {
+      throw new ToolCallError(
+        rawName,
+        `unknown tool: ${rawName} (no MCP upstreams configured; pass --mcp-config or --mcp)`,
+      );
+    }
+    const activeNamespaces = Object.keys(registry).filter((k) => k !== 'describe' && k !== 'call');
+    if (activeNamespaces.length > 0) {
+      throw new ToolCallError(
+        rawName,
+        `unknown tool: ${rawName} (available namespaces: ${activeNamespaces.join(', ')})`,
+      );
+    }
+    throw new ToolCallError(
+      rawName,
+      `unknown tool: ${rawName} (no tools loaded; pass --plugins, --mcp-config, --mcp, or --manifest)`,
+    );
   };
 
   return deepFreeze(registry);
@@ -177,7 +204,8 @@ export function createScopedTools(registry, { signal, isAllowed = () => true } =
       ownKeys() {
         return Reflect.ownKeys(source).filter((key) => typeof key === 'string');
       },
-      getOwnPropertyDescriptor() {
+      getOwnPropertyDescriptor(_target, prop) {
+        if (typeof prop !== 'string' || source[prop] === undefined) return undefined;
         return { enumerable: true, configurable: true };
       },
     });

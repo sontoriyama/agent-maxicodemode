@@ -8,6 +8,8 @@ import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
+export const VALID_SKILLS_POLICIES = Object.freeze(['error', 'warn', 'off']);
+
 export const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
   default: new URL('../SKILL.md', import.meta.url),
   pig: new URL('../skills/pig/SKILL.md', import.meta.url),
@@ -278,9 +280,13 @@ export function runDoctor({
   mcpConfigPath = null,
   skillPath = null,
   skillTarget = null,
+  skillsPolicy = 'error',
   homeDir = homedir(),
   env = process.env,
 } = {}) {
+  if (!VALID_SKILLS_POLICIES.includes(skillsPolicy)) {
+    throw new Error(`invalid --skills policy: ${skillsPolicy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
+  }
   const major = Number(process.versions.node.split('.')[0]);
   const nodeCheck = {
     version: process.version,
@@ -335,33 +341,50 @@ export function runDoctor({
   const normalizeKey = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
   const resolvedExplicitPath = skillPath ? resolve(skillPath) : null;
   const explicitKey = resolvedExplicitPath ? normalizeKey(resolvedExplicitPath) : null;
+  const hasExplicitSkill = Boolean(resolvedExplicitPath);
 
-  let matchedKnown = false;
-  const skills = KNOWN_SKILL_LOCATIONS.map(({ target, relPath }) => {
-    const fullPath = resolve(join(homeDir, relPath));
-    const isExplicitMatch = explicitKey !== null && normalizeKey(fullPath) === explicitKey;
-    if (isExplicitMatch) matchedKnown = true;
-    return checkSkillFile({
-      target: isExplicitMatch && skillTarget && Object.hasOwn(SKILL_FILES, skillTarget) ? skillTarget : target,
-      filePath: fullPath,
-      explicit: isExplicitMatch,
+  let skills = [];
+  let skillsOk = true;
+  if (skillsPolicy !== 'off') {
+    let matchedKnown = false;
+    const rawSkills = KNOWN_SKILL_LOCATIONS.map(({ target, relPath }) => {
+      const fullPath = resolve(join(homeDir, relPath));
+      const isExplicitMatch = explicitKey !== null && normalizeKey(fullPath) === explicitKey;
+      if (isExplicitMatch) matchedKnown = true;
+      return checkSkillFile({
+        target: isExplicitMatch && skillTarget && Object.hasOwn(SKILL_FILES, skillTarget) ? skillTarget : target,
+        filePath: fullPath,
+        explicit: isExplicitMatch,
+      });
     });
-  });
 
-  if (resolvedExplicitPath && !matchedKnown) {
-    const hasExplicitTarget = Boolean(skillTarget && Object.hasOwn(SKILL_FILES, skillTarget));
-    const target = hasExplicitTarget ? skillTarget : 'default';
-    skills.push(checkSkillFile({
-      target,
-      filePath: resolvedExplicitPath,
-      explicit: true,
-      inferTarget: !hasExplicitTarget,
-    }));
+    if (resolvedExplicitPath && !matchedKnown) {
+      const hasExplicitTarget = Boolean(skillTarget && Object.hasOwn(SKILL_FILES, skillTarget));
+      const target = hasExplicitTarget ? skillTarget : 'default';
+      rawSkills.push(checkSkillFile({
+        target,
+        filePath: resolvedExplicitPath,
+        explicit: true,
+        inferTarget: !hasExplicitTarget,
+      }));
+    }
+
+    skills = rawSkills.map((entry) => {
+      const isFailingStatus = entry.status !== 'ok' && !(entry.status === 'missing' && !entry.explicit);
+      const inBlockingScope = skillsPolicy === 'error' && (!hasExplicitSkill || Boolean(entry.explicit));
+      const blocking = Boolean(isFailingStatus && inBlockingScope);
+      const hint = blocking && !hasExplicitSkill && !entry.explicit && (entry.status === 'outdated' || entry.status === 'unreadable')
+        ? 'pass --skills warn to ignore other harnesses, or --skill-path <path> to check one'
+        : undefined;
+      return {
+        ...entry,
+        blocking,
+        ...(hint ? { hint } : {}),
+      };
+    });
+
+    skillsOk = skills.every((s) => !s.blocking);
   }
-
-  const skillsOk = skills.every((s) => (
-    s.status === 'ok' || (s.status === 'missing' && !s.explicit)
-  ));
 
   const ok = Boolean(
     nodeCheck.ok
@@ -377,6 +400,7 @@ export function runDoctor({
     catalogTimeoutMs,
     outDir: outDirCheck,
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
+    skillsPolicy,
     skills,
   };
 }

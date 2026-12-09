@@ -18,7 +18,7 @@ import {
   resolveSpillTarget,
   SpillSecurityError,
 } from './spill.mjs';
-import { execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
+import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
 export { ensureOutDir, resolveOutDirConfig, SpillSecurityError };
 
@@ -199,6 +199,41 @@ function formatLogPart(part) {
   }
 }
 
+const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesDirectNamespaceRead(source, ns, escapedProp) {
+  const nsRef = `\\btools\\s*(?:\\.\\s*${ns}|\\[\\s*['"]${ns}['"]\\s*\\])`;
+  const deref = `(?:\\.\\s*${escapedProp}\\b|\\[)`;
+  return new RegExp(`${nsRef}\\s*${deref}`).test(source);
+}
+
+function enrichDisabledNamespaceError(err, normalized, { source, registry } = {}) {
+  if (!(err instanceof TypeError) || typeof source !== 'string' || !registry || typeof registry !== 'object') {
+    return normalized;
+  }
+  const match = UNDEFINED_PROP_READ_RE.exec(err.message);
+  if (!match) return normalized;
+  const escapedProp = escapeRegex(match[1]);
+  const hints = [];
+  for (const pluginName of BUILTIN_PLUGIN_NAMES) {
+    if (matchesDirectNamespaceRead(source, pluginName, escapedProp) && !(pluginName in registry)) {
+      hints.push(`built-in plugin "${pluginName}" is disabled; pass --plugins ${pluginName} or set CODEMODE_PLUGINS=${pluginName}`);
+    }
+  }
+  if (matchesDirectNamespaceRead(source, 'mcp', escapedProp) && !('mcp' in registry)) {
+    hints.push('no MCP upstreams configured; pass --mcp-config or --mcp');
+  }
+  if (hints.length === 0) return normalized;
+  return {
+    ...normalized,
+    message: `${normalized.message} (Hint: ${hints.join('; ')})`,
+  };
+}
+
 export function normalizeError(err) {
   if (err instanceof ToolCallError) {
     return { kind: 'tool-call', toolName: err.toolName, message: err.message };
@@ -334,7 +369,7 @@ async function executeSourceCode(code, scope) {
       'listTools',
       'callTool',
       'console',
-      code,
+      `"use strict"; ${code}`,
     );
   } catch (err) {
     if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
@@ -400,7 +435,7 @@ export function validateProgram({
         'listTools',
         'callTool',
         'console',
-        source,
+        `"use strict"; ${source}`,
       );
       return { ok: true, valid: true, syntax: 'body' };
     } catch (err) {
@@ -658,7 +693,11 @@ export async function executeProgram({
     const effectiveError = controller.signal.aborted && controller.signal.reason instanceof ExecutionTimeoutError
       ? controller.signal.reason
       : e;
-    errorPayload = normalizeError(effectiveError);
+    errorPayload = enrichDisabledNamespaceError(
+      effectiveError,
+      normalizeError(effectiveError),
+      { source, registry },
+    );
   } finally {
     ctx.finished = true;
     if (timer) clearTimeout(timer);
