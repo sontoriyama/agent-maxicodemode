@@ -118,18 +118,33 @@ test('tools.call() returns deterministic hints for disabled plugins, missing MCP
 });
 
 test('strict mode rejects undeclared assignment in -e and strict-mode syntax errors in --validate', async () => {
-  const sloppyAssign = await runCli(['-e', 'result = 41 + 1']);
-  assert.equal(sloppyAssign.code, EXIT_CODES.PROGRAM_ERROR);
-  const sloppyJson = JSON.parse(sloppyAssign.stdout);
-  assert.equal(sloppyJson.ok, false);
-  assert.match(sloppyJson.error.message, /result is not defined/);
-  assert.match(sloppyJson.error.message, /Hint: strict mode is enabled; use "return \.\.\." or declare "const result = \.\.\."/);
+  for (const [snippet, ident] of [
+    ['result = 41 + 1', 'result'],
+    ['for (i = 0; i < 1; i++) {}', 'i'],
+    ['if (true) x = 1', 'x'],
+    ['if (false) {} else x = 1', 'x'],
+  ]) {
+    const sloppyAssign = await runCli(['-e', snippet]);
+    assert.equal(sloppyAssign.code, EXIT_CODES.PROGRAM_ERROR);
+    const sloppyJson = JSON.parse(sloppyAssign.stdout);
+    assert.equal(sloppyJson.ok, false);
+    assert.match(sloppyJson.error.message, new RegExp(`${ident} is not defined`));
+    assert.match(
+      sloppyJson.error.message,
+      new RegExp(`Hint: strict mode is enabled; use "return \\.\\.\\." or declare "const ${ident} = \\.\\.\\."`),
+    );
+  }
 
-  // Non-assignment ReferenceErrors (reads, comparisons, arrow functions) must NOT emit the undeclared-assignment hint.
+  // Non-assignment ReferenceErrors (reads, comparisons, arrow/destructuring defaults) must NOT emit the undeclared-assignment hint.
   for (const snippet of [
     'return unknownIdent + 1',
     'if (unknownIdent == 1) return 1;',
     'unknownIdent => unknownIdent + 1; return unknownIdent;',
+    '(unknownIdent = 1) => unknownIdent; return unknownIdent;',
+    '(\n  unknownIdent = 1\n) => unknownIdent; return unknownIdent;',
+    '({ unknownIdent = 1 }) => unknownIdent; return unknownIdent;',
+    '({\n  unknownIdent = 1\n}) => unknownIdent; return unknownIdent;',
+    '({\n  a,\n  unknownIdent = 1\n}) => a + unknownIdent; return unknownIdent;',
   ]) {
     const readRefErr = await runCli(['-e', snippet]);
     assert.equal(readRefErr.code, EXIT_CODES.PROGRAM_ERROR);
@@ -276,6 +291,28 @@ test('file and ESM module Illegal return statement emit actionable export defaul
     assert.equal(inlineEsmJson.ok, false);
     assert.match(inlineEsmJson.error.message, /Illegal return statement/i);
     assert.match(inlineEsmJson.error.message, /Hint: ESM modules cannot use top-level return; export "export default async function run/);
+
+    const inlineEsmValRes = await runCli(['--validate', '-e', "import os from 'node:os'; return os.platform();"]);
+    assert.equal(inlineEsmValRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const inlineEsmValJson = JSON.parse(inlineEsmValRes.stdout);
+    assert.equal(inlineEsmValJson.ok, false);
+    assert.equal(inlineEsmValJson.valid, false);
+    assert.equal(inlineEsmValJson.error.kind, 'syntax');
+    assert.match(inlineEsmValJson.error.message, /Illegal return statement/i);
+    assert.match(inlineEsmValJson.error.message, /Hint: ESM modules cannot use top-level return; export "export default async function run/);
+
+    // Body-mode Illegal return inside a class static block must NOT emit the ESM module hint.
+    for (const cliArgs of [
+      ['-e', 'class A { static { return 1; } }'],
+      ['--validate', '-e', 'class A { static { return 1; } }'],
+    ]) {
+      const staticBlockRes = await runCli(cliArgs);
+      assert.equal(staticBlockRes.code, EXIT_CODES.PROGRAM_ERROR);
+      const staticBlockJson = JSON.parse(staticBlockRes.stdout);
+      assert.equal(staticBlockJson.ok, false);
+      assert.match(staticBlockJson.error.message, /Illegal return statement/i);
+      assert.doesNotMatch(staticBlockJson.error.message, /Hint:/);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -215,7 +215,22 @@ function matchesDirectNamespaceRead(source, ns, escapedProp) {
 
 function matchesUndeclaredAssignment(source, ident) {
   const escaped = escapeRegex(ident);
-  return new RegExp(`(?:^|[;\\n\\r{}])\\s*${escaped}\\s*=(?![=>])`).test(source);
+  const assignRe = new RegExp(
+    `(?:(^|[;})]|\\b(?:else|do)\\b|\\bfor\\s*\\(|\\{)\\s*|([\\n\\r])[ \\t]*)${escaped}\\s*=(?![=>])`,
+    'g',
+  );
+  for (const match of source.matchAll(assignRe)) {
+    const prefix = match[1] ?? match[2];
+    if (prefix === '{') {
+      const beforeBrace = source.slice(0, match.index).trimEnd();
+      if (beforeBrace.length > 0 && /[(,:=\[]$/.test(beforeBrace)) continue;
+    } else if (prefix === '\n' || prefix === '\r') {
+      const beforeLine = source.slice(0, match.index).trimEnd();
+      if (beforeLine.length > 0 && /[(,]$/.test(beforeLine)) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function appendHint(normalized, hint) {
@@ -225,8 +240,8 @@ function appendHint(normalized, hint) {
   };
 }
 
-function enrichExecutionError(err, normalized, { mode, source, registry } = {}) {
-  if (err instanceof SyntaxError && ILLEGAL_RETURN_RE.test(err.message)) {
+function enrichExecutionError(err, normalized, { mode, source, registry, isModuleSyntax = mode === 'file' } = {}) {
+  if (err instanceof SyntaxError && ILLEGAL_RETURN_RE.test(err.message) && isModuleSyntax) {
     const hint = mode === 'file'
       ? 'file programs are ESM modules; export "export default async function run({ tools, args }) { ... }" (top-level return is only valid in -e / stdin body mode)'
       : 'ESM modules cannot use top-level return; export "export default async function run({ tools, args }) { ... }" (or remove import/export to use async body mode)';
@@ -382,7 +397,7 @@ async function importModuleSource(code, scope) {
   return run(scope);
 }
 
-async function executeSourceCode(code, scope) {
+async function executeSourceCode(code, scope, meta = null) {
   let fn;
   try {
     fn = new AsyncFunction(
@@ -399,6 +414,7 @@ async function executeSourceCode(code, scope) {
     );
   } catch (err) {
     if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
+    if (meta) meta.isModuleSyntax = true;
     return importModuleSource(code, scope);
   }
   return fn(
@@ -439,6 +455,7 @@ export function validateProgram({
   emptySourceMessage,
   sourceError,
 } = {}) {
+  let isModuleSyntax = mode === 'file';
   try {
     if (sourceError) throw sourceError;
     if (mode === 'file') {
@@ -466,6 +483,7 @@ export function validateProgram({
       return { ok: true, valid: true, syntax: 'body' };
     } catch (err) {
       if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
+      isModuleSyntax = true;
       checkModuleSyntaxWithNode(['--check', '--input-type=module'], source);
       return { ok: true, valid: true, syntax: 'module' };
     }
@@ -476,7 +494,7 @@ export function validateProgram({
     return {
       ok: false,
       valid: false,
-      error: enrichExecutionError(err, baseError, { mode, source }),
+      error: enrichExecutionError(err, baseError, { mode, source, isModuleSyntax }),
     };
   }
 }
@@ -650,6 +668,7 @@ export async function executeProgram({
   let timer = null;
   let hooksAcquired = false;
   let listenerAttached = false;
+  const execMeta = { isModuleSyntax: mode === 'file' };
 
   try {
     const originals = acquireGlobalHooks(ctx.isolateProcess);
@@ -698,7 +717,7 @@ export async function executeProgram({
           }
           return run(scope);
         }
-        return executeSourceCode(source, scope);
+        return executeSourceCode(source, scope, execMeta);
       })();
 
       const aborted = new Promise((_resolve, reject) => {
@@ -723,7 +742,7 @@ export async function executeProgram({
     errorPayload = enrichExecutionError(
       effectiveError,
       normalizeError(effectiveError),
-      { mode, source, registry },
+      { mode, source, registry, isModuleSyntax: execMeta.isModuleSyntax },
     );
   } finally {
     ctx.finished = true;

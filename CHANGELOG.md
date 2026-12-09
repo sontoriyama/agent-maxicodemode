@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.5] - 2026-12-09
+
+Focused maintenance release refining strict-mode and ESM error hint heuristics, aligning `engines.node` with `--test-concurrency=2`, and expanding hint/validation regression coverage.
+
+### Fixed
+
+- **ESM top-level `return` hint scoping (`src/executor.mjs`, `test/v093.test.mjs`):** Propagated `isModuleSyntax` from `executeSourceCode` and `validateProgram` into `enrichExecutionError` so `SyntaxError: Illegal return statement` inside a body-mode `class A { static { return 1; } }` block no longer emits a misleading ESM module hint, while keeping the hint for file programs and inline ESM modules (including `--validate -e`).
+- **Strict-mode undeclared assignment hint heuristics (`src/executor.mjs`, `test/v093.test.mjs`):** Hardened `matchesUndeclaredAssignment` to avoid false positives on destructuring and parameter defaults (single-line and multiline), cover control-flow headers (`for (i = 0; ...)`, `if (cond) x = 1`, `else x = 1`), and avoid quadratic regex backtracking on repeated newlines.
+- **Node engine floor alignment (`package.json`):** Updated `engines.node` from `>=20.0.0` to `>=20.10.0` to match the minimum Node.js 20 release that supports `--test-concurrency=2`.
+
 ## [0.9.4] - 2026-12-09
 
 UX & protocol hardening release adding actionable error hints for strict-mode undeclared assignments and ESM top-level `return`, allowing metadata-free `server/discover` calls in stateless `2026-07-28` mode, stabilizing Windows test concurrency, and keeping release metadata in sync.
