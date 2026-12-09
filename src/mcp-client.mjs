@@ -7,6 +7,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
+import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
+
+export { McpHttpClient };
 
 const SAFE_ALIAS_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const RESERVED_ALIASES = new Set(['__proto__', 'prototype', 'constructor', 'describe', 'call', 'close', 'list']);
@@ -86,15 +89,38 @@ function tokenizeCommand(raw) {
 
 export function parseMcpInlineSpec(spec) {
   if (typeof spec !== 'string' || !spec.includes('=')) {
-    throw new Error(`--mcp expects "alias=command [args...]", got: ${spec}`);
+    throw new Error(`--mcp expects "alias=command [args...]" or "alias=https://...", got: ${spec}`);
   }
   const eq = spec.indexOf('=');
   const alias = validateMcpAlias(spec.slice(0, eq).trim());
-  const parts = tokenizeCommand(spec.slice(eq + 1).trim());
+  const rhs = spec.slice(eq + 1).trim();
+  if (/^https?:\/\//i.test(rhs) && !/\s/.test(rhs)) {
+    return { alias, config: { url: validateHttpUrl(rhs, `--mcp "${alias}"`), transport: 'auto' } };
+  }
+  const parts = tokenizeCommand(rhs);
   if (parts.length === 0) {
-    throw new Error(`--mcp "${alias}" requires a non-empty command`);
+    throw new Error(`--mcp "${alias}" requires a non-empty command or URL`);
+  }
+  if (parts.length === 1 && /^https?:\/\//i.test(parts[0])) {
+    return { alias, config: { url: validateHttpUrl(parts[0], `--mcp "${alias}"`), transport: 'auto' } };
+  }
+  if (parts.length > 1 && /^https?:\/\//i.test(parts[0])) {
+    throw new Error(`--mcp "${alias}" HTTP/SSE URL does not accept extra CLI arguments: ${parts.slice(1).join(' ')}`);
   }
   return { alias, config: { command: parts[0], args: parts.slice(1) } };
+}
+
+const VALID_HTTP_TRANSPORTS = new Set(['auto', 'http', 'sse']);
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function normalizeHttpTransport(raw, alias) {
+  if (raw === undefined || raw === null || raw === '') return 'auto';
+  const norm = String(raw).trim().toLowerCase();
+  if (norm === 'streamable-http' || norm === 'streamable_http' || norm === 'streamablehttp') return 'http';
+  if (!VALID_HTTP_TRANSPORTS.has(norm)) {
+    throw new Error(`MCP server "${alias}" invalid transport: ${raw} (supported: auto, http, sse)`);
+  }
+  return norm;
 }
 
 export function loadMcpConfig(configPath) {
@@ -107,8 +133,45 @@ export function loadMcpConfig(configPath) {
   const servers = Object.create(null);
   for (const [alias, cfg] of Object.entries(rawServers)) {
     validateMcpAlias(alias);
-    if (!cfg || typeof cfg.command !== 'string' || cfg.command.trim().length === 0) {
-      throw new Error(`MCP server "${alias}" must specify a non-empty "command"`);
+    if (!cfg || typeof cfg !== 'object') {
+      throw new Error(`MCP server "${alias}" must be an object`);
+    }
+    const hasUrl = typeof cfg.url === 'string' && cfg.url.trim().length > 0;
+    const hasCommand = typeof cfg.command === 'string' && cfg.command.trim().length > 0;
+    if (hasUrl && hasCommand) {
+      throw new Error(`MCP server "${alias}" cannot specify both "command" and "url"`);
+    }
+    if (hasUrl) {
+      let headers;
+      if (cfg.headers !== undefined) {
+        if (!cfg.headers || typeof cfg.headers !== 'object' || Array.isArray(cfg.headers)) {
+          throw new Error(`MCP server "${alias}" "headers" must be a plain object`);
+        }
+        headers = Object.create(null);
+        for (const [k, v] of Object.entries(cfg.headers)) {
+          if (!HEADER_NAME_RE.test(k)) {
+            throw new Error(`MCP server "${alias}" invalid HTTP header name: ${k}`);
+          }
+          if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
+            throw new Error(`MCP server "${alias}" headers.${k} must be a primitive`);
+          }
+          const val = String(v);
+          if (/[\x00-\x1f\x7f]/.test(val)) {
+            throw new Error(`MCP server "${alias}" header "${k}" contains forbidden control characters`);
+          }
+          headers[k] = val;
+        }
+      }
+      servers[alias] = {
+        url: validateHttpUrl(cfg.url, `MCP server "${alias}" url`),
+        transport: normalizeHttpTransport(cfg.transport ?? cfg.type, alias),
+        headers,
+        timeout: Number.isInteger(cfg.timeout) && cfg.timeout > 0 ? cfg.timeout : DEFAULT_TIMEOUT_MS,
+      };
+      continue;
+    }
+    if (!hasCommand) {
+      throw new Error(`MCP server "${alias}" must specify a non-empty "command" or "url"`);
     }
     if (cfg.args !== undefined && !Array.isArray(cfg.args)) {
       throw new Error(`MCP server "${alias}" "args" must be an array`);
@@ -837,7 +900,16 @@ export function createMcpBridge(servers = {}, opts) {
       throw new ToolCallError(`mcp.${alias}`, `unknown MCP server: ${alias}`);
     }
     if (!clients.has(alias)) {
-      clients.set(alias, new McpStdioClient(alias, configs[alias], opts));
+      const cfg = configs[alias];
+      if (cfg && typeof cfg.url === 'string' && cfg.url.trim().length > 0) {
+        clients.set(alias, new McpHttpClient(alias, cfg, {
+          ...opts,
+          compactInputSchema,
+          unwrapMcpResult,
+        }));
+      } else {
+        clients.set(alias, new McpStdioClient(alias, cfg, opts));
+      }
     }
     return clients.get(alias);
   }

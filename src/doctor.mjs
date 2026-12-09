@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
@@ -34,6 +35,44 @@ export function normalizeSkillContent(text) {
 
 export function sha256Skill(text) {
   return createHash('sha256').update(normalizeSkillContent(text), 'utf8').digest('hex');
+}
+
+export function parseSkillVersion(text) {
+  const normalized = String(text ?? '').replace(/\r\n/g, '\n');
+  if (/^---\n---(?:\n|$)/.test(normalized)) return null;
+  const fmMatch = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(normalized);
+  if (!fmMatch) return null;
+  const frontmatter = fmMatch[1];
+  const match = /^\s*(?:skill_version|skillVersion)\s*:\s*["']?([^"'\r\n#]+?)["']?\s*(?:#.*)?$/im.exec(frontmatter);
+  return match ? match[1].trim() || null : null;
+}
+
+export function redactUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const hasAuth = Boolean(u.username || u.password);
+    u.username = '';
+    u.password = '';
+    const keys = [...u.searchParams.keys()];
+    if (keys.length > 0) {
+      const redactedParams = keys.map((k) => `${encodeURIComponent(k)}=[REDACTED]`).join('&');
+      return `${u.origin}${u.pathname}?${redactedParams}${hasAuth ? ' (auth redacted)' : ''}`;
+    }
+    return `${u.origin}${u.pathname}${hasAuth ? ' (auth redacted)' : ''}`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+export function getEntrypointInfo() {
+  const script = resolve(fileURLToPath(new URL('./run.mjs', import.meta.url)));
+  const directCommand = `${quoteFixPath(process.execPath)} ${quoteFixPath(script)}`;
+  return {
+    node: process.execPath,
+    script,
+    directCommand,
+    ...(process.platform === 'win32' ? { powershellCommand: `& ${directCommand}` } : {}),
+  };
 }
 
 export function renderSkill(target = 'default') {
@@ -197,6 +236,7 @@ function resolveExecutable(command, env = process.env, cwd = undefined) {
 function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
   const expectedContent = renderSkill(target);
   const expectedSha256 = sha256Skill(expectedContent);
+  const expectedSkillVersion = parseSkillVersion(expectedContent);
   const fixFlag = explicit ? ` --skill-path ${quoteFixPath(filePath)}` : '';
   let lstat;
   try {
@@ -208,6 +248,7 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
       status: 'unreadable',
       ...(explicit ? { explicit: true } : {}),
       expectedSha256,
+      ...(expectedSkillVersion ? { expectedSkillVersion } : {}),
       error: e instanceof Error ? e.message : String(e),
     };
   }
@@ -218,6 +259,7 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
       status: 'missing',
       ...(explicit ? { explicit: true } : {}),
       expectedSha256,
+      ...(expectedSkillVersion ? { expectedSkillVersion } : {}),
       ...(explicit ? { fix: `mcp-code-mode --install-skill ${target}${fixFlag}` } : {}),
     };
   }
@@ -233,10 +275,12 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
       ...(explicit ? { explicit: true } : {}),
       ...(isSymlink ? { isSymlink: true } : {}),
       expectedSha256,
+      ...(expectedSkillVersion ? { expectedSkillVersion } : {}),
       error: e instanceof Error ? e.message : String(e),
     };
   }
   const actualSha256 = sha256Skill(raw);
+  const actualSkillVersion = parseSkillVersion(raw);
   if (actualSha256 === expectedSha256) {
     return {
       target,
@@ -244,6 +288,7 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
       status: 'ok',
       ...(explicit ? { explicit: true } : {}),
       ...(isSymlink ? { isSymlink: true } : {}),
+      ...(actualSkillVersion ? { skillVersion: actualSkillVersion } : {}),
       sha256: actualSha256,
     };
   }
@@ -257,10 +302,24 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
           status: 'ok',
           ...(explicit ? { explicit: true } : {}),
           ...(isSymlink ? { isSymlink: true } : {}),
+          ...(actualSkillVersion ? { skillVersion: actualSkillVersion } : {}),
           sha256: actualSha256,
         };
       }
     }
+  }
+  if (expectedSkillVersion && actualSkillVersion && actualSkillVersion === expectedSkillVersion) {
+    return {
+      target,
+      path: filePath,
+      status: 'ok',
+      ...(explicit ? { explicit: true } : {}),
+      ...(isSymlink ? { isSymlink: true } : {}),
+      skillVersion: actualSkillVersion,
+      contentDrift: true,
+      actualSha256,
+      expectedSha256,
+    };
   }
   return {
     target,
@@ -268,6 +327,8 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
     status: 'outdated',
     ...(explicit ? { explicit: true } : {}),
     ...(isSymlink ? { isSymlink: true } : {}),
+    ...(actualSkillVersion ? { skillVersion: actualSkillVersion } : {}),
+    ...(expectedSkillVersion ? { expectedSkillVersion } : {}),
     actualSha256,
     expectedSha256,
     ...(isSymlink ? {} : { fix: `mcp-code-mode --install-skill ${target}${fixFlag} --force` }),
@@ -280,7 +341,7 @@ export function runDoctor({
   mcpConfigPath = null,
   skillPath = null,
   skillTarget = null,
-  skillsPolicy = 'error',
+  skillsPolicy = skillPath ? 'error' : 'warn',
   homeDir = homedir(),
   env = process.env,
 } = {}) {
@@ -315,10 +376,19 @@ export function runDoctor({
     try {
       const servers = loadMcpConfig(resolvedConfig);
       const serverChecks = Object.entries(servers).map(([alias, cfg]) => {
+        if (cfg.url) {
+          return {
+            alias,
+            transport: cfg.transport || 'http',
+            url: redactUrl(cfg.url),
+            found: true,
+          };
+        }
         const mergedEnv = cfg.inheritEnv === false ? (cfg.env ?? {}) : { ...env, ...(cfg.env ?? {}) };
         const foundPath = resolveExecutable(cfg.command, mergedEnv, cfg.cwd);
         return {
           alias,
+          transport: 'stdio',
           command: cfg.command,
           found: Boolean(foundPath),
           ...(foundPath ? { resolvedPath: foundPath } : { error: `command not found in PATH: ${cfg.command}` }),
@@ -397,6 +467,7 @@ export function runDoctor({
     ok,
     version,
     node: nodeCheck,
+    entrypoint: getEntrypointInfo(),
     catalogTimeoutMs,
     outDir: outDirCheck,
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),

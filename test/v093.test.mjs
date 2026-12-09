@@ -177,11 +177,19 @@ test('--doctor supports --skills <error|warn|off> and scopes blocking when --ski
     writeFileSync(ccPath, renderSkill('commandcode'), 'utf8');
     writeFileSync(agPath, '# stale antigravity skill\n', 'utf8');
 
-    // 1. Default (skillsPolicy=error, no --skill-path): outdated auto-discovered skill blocks with hint.
-    const defaultReport = runDoctor({ version: '0.9.3', homeDir: fakeHome });
-    assert.equal(defaultReport.ok, false);
-    assert.equal(defaultReport.skillsPolicy, 'error');
-    const agEntry = defaultReport.skills.find((s) => s.target === 'antigravity');
+    // 1. Default (skillsPolicy=warn, no --skill-path): outdated auto-discovered skill is reported non-blocking (ok: true).
+    const defaultReport = runDoctor({ version: '0.10.0', homeDir: fakeHome });
+    assert.equal(defaultReport.ok, true);
+    assert.equal(defaultReport.skillsPolicy, 'warn');
+    const agDefault = defaultReport.skills.find((s) => s.target === 'antigravity');
+    assert.equal(agDefault.status, 'outdated');
+    assert.equal(agDefault.blocking, false);
+
+    // 1b. Explicit skillsPolicy=error: outdated auto-discovered skill blocks with hint.
+    const errorReport = runDoctor({ version: '0.10.0', homeDir: fakeHome, skillsPolicy: 'error' });
+    assert.equal(errorReport.ok, false);
+    assert.equal(errorReport.skillsPolicy, 'error');
+    const agEntry = errorReport.skills.find((s) => s.target === 'antigravity');
     assert.equal(agEntry.status, 'outdated');
     assert.equal(agEntry.blocking, true);
     assert.match(agEntry.hint, /--skills warn/);
@@ -222,11 +230,17 @@ test('--doctor supports --skills <error|warn|off> and scopes blocking when --ski
     const badCli = await runCli(['--doctor', '--skills', 'bogus']);
     assert.equal(badCli.code, EXIT_CODES.USAGE_ERROR);
 
-    // 7. End-to-end CLI wiring for --doctor --skills warn and --doctor --skill-path with isolated HOME.
+    // 7. End-to-end CLI wiring for --doctor (default warn), --skills error, and --skill-path with isolated HOME.
     const isoEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
     const cliDefault = await runCli(['--doctor'], isoEnv);
-    assert.equal(cliDefault.code, EXIT_CODES.PROGRAM_ERROR);
-    assert.equal(JSON.parse(cliDefault.stdout).ok, false);
+    assert.equal(cliDefault.code, EXIT_CODES.OK, cliDefault.stderr);
+    const cliDefaultJson = JSON.parse(cliDefault.stdout);
+    assert.equal(cliDefaultJson.ok, true);
+    assert.equal(cliDefaultJson.skillsPolicy, 'warn');
+
+    const cliStrict = await runCli(['--doctor', '--skills', 'error'], isoEnv);
+    assert.equal(cliStrict.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.equal(JSON.parse(cliStrict.stdout).ok, false);
 
     const cliWarn = await runCli(['--doctor', '--skills', 'warn'], isoEnv);
     assert.equal(cliWarn.code, EXIT_CODES.OK, cliWarn.stderr);

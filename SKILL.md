@@ -1,6 +1,7 @@
 ---
 name: mcp-code-mode
-description: Batch 4+ homogeneous read-only MCP or CLI queries into one tool call via inline/stdin/file JS execution with lazy stdio MCP bridge, progressive tool discovery, bounded output, and disk spill.
+skill_version: "2"
+description: Batch 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries into one tool call via inline/stdin/file JS execution with lazy MCP bridge, progressive tool discovery, bounded output, and disk spill.
 ---
 
 # mcp-code-mode
@@ -15,12 +16,12 @@ mcp-code-mode --doctor                      # verify env & detect skill drift
 npx @sontoriyama/mcp-code-mode --version    # on demand, no install
 ```
 
-From a clone, replace `mcp-code-mode` with `node src/run.mjs`. Node `>= 20`, zero dependencies.
+From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you can bypass the npm `.cmd` shim (~100 ms faster, no multiline `-e` truncation) by invoking `entrypoint.directCommand` from `mcp-code-mode --doctor` (i.e. `node "<npm-root>/@sontoriyama/mcp-code-mode/src/run.mjs"`). Node `>= 20`, zero dependencies.
 
 ## When to use
 
 - **Use `mcp-code-mode`** for:
-  - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
+  - Multi-step MCP workflows (`--mcp-config .mcp.json` or `--mcp "alias=cmd args"` / `--mcp "alias=https://..."`) where you need to chain calls, filter/paginate in RAM, or fan out concurrently with `mapBounded`.
   - >= 4 homogeneous CLI read queries (`--manifest` or built-in `gh`/`engram` plugins).
   - Filtering a previous large spill (or `--always-spill` run) via `spill.read()` without re-running tools.
 - **Do NOT use it** for:

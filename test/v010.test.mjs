@@ -1,0 +1,511 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
+import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
+import { EXIT_CODES } from '../src/run.mjs';
+
+const RUNNER = resolve('src/run.mjs');
+const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
+const REAL_CATALOG = resolve('test/fixtures/real-catalog-mcp-server.mjs');
+
+function runCli(args, env = {}) {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdin.end();
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+function startMcpServer(extraArgs = [], env = {}) {
+  const child = spawn(process.execPath, [RUNNER, '--serve-mcp', ...extraArgs], {
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const pending = new Map();
+  let nextId = 1;
+  let closed = false;
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    const entry = pending.get(msg.id);
+    if (entry) {
+      pending.delete(msg.id);
+      entry.resolve(msg);
+    }
+  });
+  child.on('close', () => { closed = true; });
+  return {
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolveReq) => {
+        pending.set(id, { resolve: resolveReq });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    },
+    async close() {
+      if (closed) return;
+      try { child.stdin.end(); } catch {}
+      await new Promise((r) => {
+        if (closed) return r();
+        const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} r(); }, 2000);
+        child.once('close', () => { clearTimeout(t); r(); });
+      });
+    },
+  };
+}
+
+function listen(server) {
+  return new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolveListen({ url: `http://127.0.0.1:${addr.port}`, port: addr.port });
+    });
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolveClose) => server.close(() => resolveClose()));
+}
+
+test('opt-in error.stack via --include-stack, CODEMODE_INCLUDE_STACK=1, and MCP run_code({ includeStack })', async () => {
+  // Default: error.stack is omitted
+  const defaultErr = await runCli(['-e', 'throw new TypeError("boom")'], { CODEMODE_INCLUDE_STACK: '' });
+  assert.equal(defaultErr.code, EXIT_CODES.PROGRAM_ERROR);
+  const defJson = JSON.parse(defaultErr.stdout);
+  assert.equal(defJson.error.name, 'TypeError');
+  assert.equal('stack' in defJson.error, false);
+
+  // CLI --include-stack: includes stack
+  const flagErr = await runCli(['--include-stack', '-e', 'throw new TypeError("boom")'], { CODEMODE_INCLUDE_STACK: '' });
+  assert.equal(flagErr.code, EXIT_CODES.PROGRAM_ERROR);
+  const flagJson = JSON.parse(flagErr.stdout);
+  assert.equal(flagJson.error.name, 'TypeError');
+  assert.equal(typeof flagJson.error.stack, 'string');
+  assert.match(flagJson.error.stack, /TypeError: boom/);
+
+  // Env CODEMODE_INCLUDE_STACK=1: includes stack in both runtime and --validate
+  const envErr = await runCli(['-e', 'throw new RangeError("oor")'], { CODEMODE_INCLUDE_STACK: '1' });
+  assert.equal(envErr.code, EXIT_CODES.PROGRAM_ERROR);
+  const envJson = JSON.parse(envErr.stdout);
+  assert.match(envJson.error.stack, /RangeError: oor/);
+
+  const valErr = await runCli(['--validate', '--include-stack', '-e', 'const = ;']);
+  assert.equal(valErr.code, EXIT_CODES.PROGRAM_ERROR);
+  const valJson = JSON.parse(valErr.stdout);
+  assert.equal(valJson.error.name, 'SyntaxError');
+  assert.equal(typeof valJson.error.stack, 'string');
+
+  // Non-Error throw omits stack even with --include-stack
+  const primErr = await runCli(['--include-stack', '-e', 'throw "plain"']);
+  assert.equal(primErr.code, EXIT_CODES.PROGRAM_ERROR);
+  assert.equal('stack' in JSON.parse(primErr.stdout).error, false);
+
+  // MCP run_code({ includeStack: true }) includes stack while default omits it
+  const srv = startMcpServer(['--catalog-limit', '0'], { CODEMODE_INCLUDE_STACK: '' });
+  try {
+    await srv.request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+    const r1 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'throw new Error("no-stack")' } });
+    const e1 = JSON.parse(r1.result.content[0].text);
+    assert.equal('stack' in e1.error, false);
+
+    const r2 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'throw new Error("with-stack")', includeStack: true } });
+    const e2 = JSON.parse(r2.result.content[0].text);
+    assert.match(e2.error.stack, /Error: with-stack/);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative session stats in --serve-mcp', async () => {
+  const mockSpec = `mock="${process.execPath}" "${MOCK}"`;
+
+  // 0 tool calls => toolCalls: 0, turnsSaved: 0
+  const zero = await runCli(['-e', 'return 42']);
+  assert.equal(zero.code, EXIT_CODES.OK);
+  const zeroEnv = JSON.parse(zero.stdout);
+  assert.equal(zeroEnv.stats.toolCalls, 0);
+  assert.equal(zeroEnv.stats.turnsSaved, 0);
+  assert.equal(typeof zeroEnv.stats.durationMs, 'number');
+
+  // 5 batched MCP calls => toolCalls: 5, turnsSaved: 4
+  const batch = await runCli([
+    '--mcp', mockSpec,
+    '-e', 'const out = await mapBounded([1,2,3,4,5], 3, (id, _i, signal) => tools.mcp.mock.echo_item({ id }, { signal })); return out.length;',
+  ]);
+  assert.equal(batch.code, EXIT_CODES.OK, batch.stderr);
+  const batchEnv = JSON.parse(batch.stdout);
+  assert.equal(batchEnv.result, 5);
+  assert.equal(batchEnv.stats.toolCalls, 5);
+  assert.equal(batchEnv.stats.turnsSaved, 4);
+
+  // --serve-mcp tracks per-run and cumulative session stats across runs
+  const srv = startMcpServer(['--catalog-limit', '0', '--mcp', mockSpec]);
+  try {
+    await srv.request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+    const r1 = await srv.request('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'return await mapBounded([1,2,3], 3, (id) => tools.mcp.mock.echo_item({ id }));' },
+    });
+    const env1 = JSON.parse(r1.result.content[0].text);
+    assert.equal(env1.stats.toolCalls, 3);
+    assert.equal(env1.stats.turnsSaved, 2);
+    assert.deepEqual(env1.stats.session, { runs: 1, toolCalls: 3, turnsSaved: 2 });
+
+    const r2 = await srv.request('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'return await callTool("mcp.mock.echo_item", { id: 9 });' },
+    });
+    const env2 = JSON.parse(r2.result.content[0].text);
+    assert.equal(env2.stats.toolCalls, 1);
+    assert.equal(env2.stats.turnsSaved, 0);
+    assert.deepEqual(env2.stats.session, { runs: 2, toolCalls: 4, turnsSaved: 2 });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
+  assert.equal(parseSkillVersion(renderSkill('default')), '2');
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '2');
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), '2');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '2');
+
+  const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
+  try {
+    const ccDir = join(fakeHome, '.commandcode', 'skills', 'mcp-code-mode');
+    mkdirSync(ccDir, { recursive: true });
+    const ccPath = join(ccDir, 'SKILL.md');
+    // Same skill_version: "2", slightly edited body => ok with contentDrift: true (not outdated!)
+    writeFileSync(ccPath, `${renderSkill('commandcode')}\n<!-- local user note -->\n`, 'utf8');
+
+    const report = runDoctor({ version: '0.10.0', homeDir: fakeHome, skillsPolicy: 'error' });
+    assert.equal(report.ok, true);
+    assert.equal(typeof report.entrypoint?.script, 'string');
+    assert.match(report.entrypoint.script, /run\.mjs$/);
+    assert.match(report.entrypoint.directCommand, /run\.mjs/);
+    const ccEntry = report.skills.find((s) => s.target === 'commandcode');
+    assert.equal(ccEntry.status, 'ok');
+    assert.equal(ccEntry.skillVersion, '2');
+    assert.equal(ccEntry.contentDrift, true);
+    assert.equal(ccEntry.blocking, false);
+
+    // Older skill_version: "1" => outdated
+    writeFileSync(ccPath, '---\nname: mcp-code-mode\nskill_version: "1"\ndescription: old\n---\n# old\n', 'utf8');
+    const oldReport = runDoctor({ version: '0.10.0', homeDir: fakeHome, skillsPolicy: 'error' });
+    assert.equal(oldReport.ok, false);
+    const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
+    assert.equal(oldEntry.status, 'outdated');
+    assert.equal(oldEntry.skillVersion, '1');
+    assert.equal(oldEntry.expectedSkillVersion, '2');
+    assert.equal(oldEntry.blocking, true);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('McpHttpClient supports Streamable HTTP (JSON + SSE responses), session headers, DELETE close, and CLI --mcp URL', async () => {
+  let sawAuth = null;
+  let sawSessionOnCall = null;
+  let sawDelete = false;
+  const server = createServer((req, res) => {
+    if (req.method === 'DELETE') {
+      sawDelete = req.headers['mcp-session-id'] === 'sess-42';
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      sawAuth = req.headers.authorization || sawAuth;
+      const msg = JSON.parse(body);
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'not found' } }));
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sess-42' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'http-mock', version: '1.0.0' } },
+        }));
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            tools: [
+              {
+                name: 'echo_http',
+                description: 'Echo over Streamable HTTP',
+                inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+              },
+              {
+                name: 'echo_sse',
+                description: 'Echo via SSE response body',
+                inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+              },
+            ],
+          },
+        }));
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        sawSessionOnCall = req.headers['mcp-session-id'];
+        if (msg.params?.name === 'echo_sse') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': keepalive\n\n');
+          res.write(`event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ via: 'sse', value: msg.params.arguments.value }) }] },
+          })}\n\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ via: 'json', value: msg.params.arguments.value }) }] },
+        }));
+      }
+    });
+  });
+
+  const { url } = await listen(server);
+  const mcpUrl = `${url}/mcp`;
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v010-http-'));
+  const cfgPath = join(dir, 'mcp.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    mcpServers: {
+      remote: { url: mcpUrl, headers: { Authorization: 'Bearer secret-token' } },
+    },
+  }), 'utf8');
+
+  try {
+    // Config + doctor check
+    const loaded = loadMcpConfig(cfgPath);
+    assert.equal(loaded.remote.url, mcpUrl);
+    assert.equal(loaded.remote.transport, 'auto');
+    const doc = runDoctor({ version: '0.10.0', mcpConfigPath: cfgPath, skillsPolicy: 'off' });
+    assert.equal(doc.ok, true);
+    assert.equal(doc.mcpConfig.servers[0].transport, 'auto');
+    assert.equal(doc.mcpConfig.servers[0].found, true);
+
+    // Bridge direct calls (both JSON and SSE response bodies)
+    const bridge = createMcpBridge(loaded);
+    const listed = await bridge.listAll();
+    assert.equal(listed.length, 2);
+    const rJson = await bridge.namespace.remote.echo_http({ value: 'hello' });
+    assert.deepEqual(rJson, { via: 'json', value: 'hello' });
+    const rSse = await bridge.namespace.remote.echo_sse({ value: 'streamed' });
+    assert.deepEqual(rSse, { via: 'sse', value: 'streamed' });
+    assert.equal(sawAuth, 'Bearer secret-token');
+    assert.equal(sawSessionOnCall, 'sess-42');
+    await bridge.closeAll();
+    assert.equal(sawDelete, true);
+
+    // Inline CLI --mcp "remote=http://..."
+    const parsedInline = parseMcpInlineSpec(`remote=${mcpUrl}`);
+    assert.equal(parsedInline.config.url, mcpUrl);
+    const cliRun = await runCli([
+      '--mcp', `remote=${mcpUrl}`,
+      '-e', 'return await tools.mcp.remote.echo_http({ value: "from-cli" });',
+    ]);
+    assert.equal(cliRun.code, EXIT_CODES.OK, cliRun.stderr);
+    const cliJson = JSON.parse(cliRun.stdout);
+    assert.deepEqual(cliJson.result, { via: 'json', value: 'from-cli' });
+    assert.equal(cliJson.stats.toolCalls, 1);
+  } finally {
+    await closeServer(server);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('McpHttpClient falls back automatically to legacy HTTP+SSE when POST returns 405', async () => {
+  const sseClients = new Set();
+  const server = createServer((req, res) => {
+    if (req.url === '/sse' && req.method === 'POST') {
+      res.writeHead(405, { Allow: 'GET' });
+      res.end('Method Not Allowed');
+      return;
+    }
+    if (req.url === '/sse' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      sseClients.add(res);
+      res.write('event: endpoint\ndata: /messages\n\n');
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+    if (req.url === '/messages' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => { body += c.toString('utf8'); });
+      req.on('end', () => {
+        const msg = JSON.parse(body);
+        res.writeHead(202);
+        res.end();
+        if (msg.id === undefined) return;
+        let result = {};
+        if (msg.method === 'initialize') {
+          result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'legacy-sse', version: '1.0.0' } };
+        } else if (msg.method === 'tools/list') {
+          result = { tools: [{ name: 'ping_sse', description: 'Legacy SSE tool', inputSchema: { type: 'object', properties: {} } }] };
+        } else if (msg.method === 'tools/call') {
+          result = { content: [{ type: 'text', text: JSON.stringify({ pong: true, name: msg.params.name }) }] };
+        }
+        const frame = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n\n`;
+        for (const client of sseClients) client.write(frame);
+      });
+    }
+  });
+
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ legacy: { url: `${url}/sse`, transport: 'auto' } });
+  try {
+    const tools = await bridge.listAll();
+    assert.equal(tools.length, 1);
+    assert.equal(tools[0].name, 'mcp.legacy.ping_sse');
+    const out = await bridge.namespace.legacy.ping_sse({});
+    assert.deepEqual(out, { pong: true, name: 'ping_sse' });
+  } finally {
+    await bridge.closeAll();
+    for (const c of sseClients) c.end();
+    await closeServer(server);
+  }
+});
+
+test('real GitHub+Filesystem catalog fixture exposes 42 authentic tools and collapses cleanly', async () => {
+  const listRes = await runCli(['--mcp', `prod="${process.execPath}" "${REAL_CATALOG}"`, '--list-tools']);
+  assert.equal(listRes.code, EXIT_CODES.OK, listRes.stderr);
+  const payload = JSON.parse(listRes.stdout);
+  assert.equal(payload.tools.length, 42);
+  assert.ok(payload.tools.some((t) => t.name === 'mcp.prod.github_create_pull_request_review'));
+  assert.ok(payload.tools.some((t) => t.name === 'mcp.prod.fs_edit_file'));
+});
+
+test('security and edge-case hardening: empty frontmatter, URL redaction, inline URL extra args, cross-origin redirect/SSE refusal', async () => {
+  // Empty frontmatter must not scan into markdown body
+  assert.equal(parseSkillVersion('---\n---\nskill_version: "2"\n---\n'), null);
+
+  // URL redaction strips credentials and query values
+  assert.equal(
+    redactUrl('https://user:pass@api.example.com/mcp?api_key=secret123&mode=read'),
+    'https://api.example.com/mcp?api_key=[REDACTED]&mode=[REDACTED] (auth redacted)',
+  );
+
+  // Inline --mcp URL rejects trailing CLI arguments instead of treating URL as stdio binary
+  assert.throws(
+    () => parseMcpInlineSpec('api=https://example.com/mcp --extra'),
+    /does not accept extra CLI arguments/,
+  );
+
+  // loadMcpConfig accepts camelCase streamableHttp and rejects invalid header names
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v010-sec-'));
+  try {
+    const validCfg = join(dir, 'ok.json');
+    writeFileSync(validCfg, JSON.stringify({
+      mcpServers: { remote: { url: 'https://example.com/mcp?token=abc', type: 'streamableHttp' } },
+    }), 'utf8');
+    const loaded = loadMcpConfig(validCfg);
+    assert.equal(loaded.remote.transport, 'http');
+    const doc = runDoctor({ version: '0.10.0', mcpConfigPath: validCfg, skillsPolicy: 'off' });
+    assert.equal(doc.mcpConfig.servers[0].url, 'https://example.com/mcp?token=[REDACTED]');
+    if (process.platform === 'win32') {
+      assert.match(doc.entrypoint.powershellCommand, /^& /);
+    }
+
+    const badHeaderCfg = join(dir, 'bad-header.json');
+    writeFileSync(badHeaderCfg, JSON.stringify({
+      mcpServers: { remote: { url: 'https://example.com/mcp', headers: { 'Bad Header': 'x' } } },
+    }), 'utf8');
+    assert.throws(() => loadMcpConfig(badHeaderCfg), /invalid HTTP header name/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Cross-origin 302 redirect on Streamable HTTP is refused
+  const redirectSrv = createServer((_req, res) => {
+    res.writeHead(302, { Location: 'http://evil.invalid/steal' });
+    res.end();
+  });
+  const { url: redirUrl } = await listen(redirectSrv);
+  const redirBridge = createMcpBridge({ redir: { url: `${redirUrl}/mcp`, transport: 'http' } });
+  try {
+    await assert.rejects(() => redirBridge.getClient('redir').listTools(), /refusing cross-origin HTTP redirect/);
+  } finally {
+    await redirBridge.closeAll();
+    await closeServer(redirectSrv);
+  }
+
+  // Cross-origin SSE event: endpoint followed by another event in the SAME chunk is refused immediately without dispatching the trailing event
+  const evilSseSrv = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(
+      'event: endpoint\ndata: http://evil.invalid/messages\n\n'
+      + 'event: message\ndata: {"jsonrpc":"2.0","id":999,"result":{"hijacked":true}}\n\n',
+    );
+  });
+  const { url: evilSseUrl } = await listen(evilSseSrv);
+  const evilSseBridge = createMcpBridge({ evil: { url: `${evilSseUrl}/sse`, transport: 'sse' } });
+  try {
+    const evilClient = evilSseBridge.getClient('evil');
+    let trailingDispatched = false;
+    evilClient.pending.set(999, {
+      toolName: 'mcp.evil.probe',
+      resolve: () => { trailingDispatched = true; },
+      reject: () => {},
+      cleanup: () => {},
+    });
+    await assert.rejects(() => evilClient.listTools(), /refusing cross-origin SSE endpoint/);
+    assert.equal(trailingDispatched, false);
+  } finally {
+    await evilSseBridge.closeAll();
+    await closeServer(evilSseSrv);
+  }
+
+  // _initializeLegacy microtask guard: recycleIfNotReady() / close() aborting on the same tick as initialize resolves must not mark era='legacy'
+  const raceBridge = createMcpBridge({ race: { url: 'http://127.0.0.1:1/mcp', transport: 'http' } });
+  try {
+    const raceClient = raceBridge.getClient('race');
+    const ctrl = new AbortController();
+    raceClient._request = async () => {
+      ctrl.abort(new Error('recycled'));
+      return { protocolVersion: '2025-11-25', serverInfo: { name: 'late', version: '1.0.0' } };
+    };
+    await assert.rejects(() => raceClient._initializeLegacy('mcp.race', { signal: ctrl.signal }), /aborted/);
+    assert.equal(raceClient.era, null);
+    assert.equal(raceClient.protocolVersion, null);
+    assert.equal(raceClient.serverInfo, null);
+  } finally {
+    await raceBridge.closeAll();
+  }
+});

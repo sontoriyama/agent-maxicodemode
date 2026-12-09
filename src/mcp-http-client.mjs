@@ -1,0 +1,950 @@
+// Zero-dependency MCP Streamable HTTP + legacy HTTP/SSE client using Node built-in fetch.
+// Supports dual-era negotiation (modern server/discover + legacy initialize),
+// Mcp-Session-Id tracking, SSE response parsing, AbortSignal cancellation,
+// paginated tools/list, and clean DELETE/abort shutdown.
+import { createRequire } from 'node:module';
+import { mergeSignals, ToolCallError } from './core.mjs';
+
+const DEFAULT_TIMEOUT_MS = 60000;
+const MAX_LIST_PAGES = 20;
+const MAX_BUFFER_CHARS = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_CHARS = 1024;
+const MODERN_PROTOCOL_VERSION = '2026-07-28';
+const LEGACY_PROTOCOL_VERSION = '2025-11-25';
+const LEGACY_FALLBACK_VERSIONS = [LEGACY_PROTOCOL_VERSION, '2024-11-05'];
+const MODERN_PROBE_TIMEOUT_MS = 3000;
+
+const PKG = createRequire(import.meta.url)('../package.json');
+const CLIENT_INFO = Object.freeze({ name: PKG.name, version: PKG.version });
+
+function isModernVersion(version) {
+  return typeof version === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(version) && version >= MODERN_PROTOCOL_VERSION;
+}
+
+function buildModernMeta(protocolVersion = MODERN_PROTOCOL_VERSION) {
+  return {
+    'io.modelcontextprotocol/protocolVersion': protocolVersion,
+    'io.modelcontextprotocol/clientInfo': { ...CLIENT_INFO },
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+}
+
+export function validateHttpUrl(rawUrl, label = 'MCP URL') {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty http(s) URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`invalid ${label}: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use http: or https: protocol, got: ${parsed.protocol}`);
+  }
+  return parsed.href;
+}
+
+export function parseSseEvents(text, onEvent) {
+  let eventName = 'message';
+  let dataLines = [];
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (line === '') {
+      if (dataLines.length > 0) {
+        onEvent({ event: eventName, data: dataLines.join('\n') });
+        dataLines = [];
+      }
+      eventName = 'message';
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value || 'message';
+    else if (field === 'data') dataLines.push(value);
+  }
+}
+
+async function readBoundedText(body, maxChars = MAX_BUFFER_CHARS, { truncate = false } = {}) {
+  if (!body || typeof body.getReader !== 'function') return '';
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let out = '';
+  let finished = false;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      out += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (out.length > maxChars) {
+        finished = true;
+        await reader.cancel().catch(() => {});
+        if (truncate) return out.slice(0, maxChars);
+        throw new Error('MCP HTTP response exceeded buffer limit');
+      }
+      if (done) {
+        finished = true;
+        break;
+      }
+    }
+    return out;
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
+async function readSseStream(body, onEvent, { signal, stopWhen } = {}) {
+  if (!body || typeof body.getReader !== 'function') return;
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let eventName = 'message';
+  let dataLines = [];
+  let eventChars = 0;
+  let stopped = false;
+  let reachedDone = false;
+
+  const onAbort = () => {
+    stopped = true;
+    reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      stopped = true;
+      await reader.cancel().catch(() => {});
+      try { reader.releaseLock(); } catch {}
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (stopped) break;
+      if (done) {
+        reachedDone = true;
+        buffer += decoder.decode();
+      } else {
+        buffer += decoder.decode(value, { stream: true });
+      }
+      if (buffer.length + eventChars > MAX_BUFFER_CHARS) {
+        throw new Error('MCP SSE response exceeded buffer limit');
+      }
+
+      let idx;
+      while (!stopped && (idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        if (line === '') {
+          if (dataLines.length > 0) {
+            onEvent({ event: eventName, data: dataLines.join('\n') });
+            dataLines = [];
+            eventChars = 0;
+            eventName = 'message';
+            if (stopped || stopWhen?.()) {
+              stopped = true;
+              await reader.cancel().catch(() => {});
+              return;
+            }
+          } else {
+            eventName = 'message';
+          }
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon === -1 ? line : line.slice(0, colon);
+        let fieldValue = colon === -1 ? '' : line.slice(colon + 1);
+        if (fieldValue.startsWith(' ')) fieldValue = fieldValue.slice(1);
+        if (field === 'event') eventName = fieldValue || 'message';
+        else if (field === 'data') {
+          eventChars += fieldValue.length + 1;
+          if (eventChars > MAX_BUFFER_CHARS) {
+            throw new Error('MCP SSE response exceeded buffer limit');
+          }
+          dataLines.push(fieldValue);
+        }
+      }
+
+      if (done || stopped) break;
+    }
+    if (!stopped && dataLines.length > 0) {
+      onEvent({ event: eventName, data: dataLines.join('\n') });
+    }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    if (!reachedDone && !stopped) await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch {}
+  }
+}
+
+function raceWithAbort(promise, toolName, { signal, timeout } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new ToolCallError(toolName, 'aborted'));
+  }
+  if (!signal && !(Number.isInteger(timeout) && timeout > 0)) {
+    return promise;
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new ToolCallError(toolName, 'aborted while waiting for MCP HTTP initialization'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    if (Number.isInteger(timeout) && timeout > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = new ToolCallError(toolName, `MCP HTTP initialization timed out after ${timeout}ms`);
+        err.timedOut = true;
+        rejectPromise(err);
+      }, timeout);
+      timer.unref?.();
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
+function makeTimeoutSignal(timeoutMs, outerSignal) {
+  const controller = new AbortController();
+  let timer = null;
+  let timedOut = false;
+  if (Number.isInteger(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+  }
+  const merged = mergeSignals(outerSignal, controller.signal);
+  return {
+    signal: merged,
+    wasTimedOut: () => timedOut,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+export class McpHttpClient {
+  constructor(alias, config, opts = {}) {
+    this.alias = alias;
+    this.url = validateHttpUrl(config.url, `MCP server "${alias}" url`);
+    this.config = config;
+    this.transport = config.transport || 'auto'; // 'auto' | 'http' | 'sse'
+    this.headers = config.headers ? { ...config.headers } : {};
+    this.verbose = Boolean(opts?.verbose) || process.env.CODEMODE_MCP_VERBOSE === '1';
+    this.compactInputSchema = opts?.compactInputSchema;
+    this.unwrapMcpResult = opts?.unwrapMcpResult;
+
+    this.nextId = 1;
+    this.era = null;
+    this.protocolVersion = null;
+    this.sessionId = null;
+    this.serverInfo = null;
+    this.instructions = undefined;
+    this.readyPromise = null;
+    this.negotiateController = null;
+    this.closed = false;
+    this.closePromise = null;
+
+    // Legacy SSE state
+    this.mode = this.transport === 'sse' ? 'sse' : 'http';
+    this.sseEndpoint = null;
+    this.sseController = null;
+    this.sseConnectPromise = null;
+    this.sseLoopPromise = null;
+    this.pending = new Map();
+  }
+
+  _baseHeaders({ accept = 'application/json, text/event-stream', contentType = 'application/json' } = {}) {
+    const h = new Headers();
+    for (const [k, v] of Object.entries(this.headers)) {
+      h.set(k, v);
+    }
+    if (contentType) h.set('Content-Type', contentType);
+    if (accept) h.set('Accept', accept);
+    if (this.sessionId) h.set('Mcp-Session-Id', this.sessionId);
+    if (this.protocolVersion) h.set('MCP-Protocol-Version', this.protocolVersion);
+    return h;
+  }
+
+  _withRequestMeta(method, params) {
+    if (this.era !== 'modern' || method === 'server/discover' || method === 'initialize') {
+      return params;
+    }
+    return {
+      ...(params && typeof params === 'object' ? params : {}),
+      _meta: buildModernMeta(this.protocolVersion ?? MODERN_PROTOCOL_VERSION),
+    };
+  }
+
+  _failAll(err) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      entry.cleanup();
+      entry.reject(err);
+    }
+  }
+
+  async _connectLegacySse(toolName, opts = {}) {
+    if (this.closed) {
+      throw new ToolCallError(toolName, 'MCP client is closed');
+    }
+    if (opts?.signal?.aborted) {
+      throw new ToolCallError(toolName, 'aborted');
+    }
+    if (this.sseEndpoint && this.sseController && !this.sseController.signal.aborted) {
+      return;
+    }
+    if (!this.sseConnectPromise) {
+      const p = this._openLegacySse(toolName).finally(() => {
+        if (this.sseConnectPromise === p) this.sseConnectPromise = null;
+      });
+      p.catch(() => {});
+      this.sseConnectPromise = p;
+    }
+    await raceWithAbort(this.sseConnectPromise, toolName, opts);
+  }
+
+  async _openLegacySse(toolName) {
+    const timeout = this.config.timeout ?? DEFAULT_TIMEOUT_MS;
+    const sseCtrl = new AbortController();
+    this.sseController = sseCtrl;
+
+    const baseOrigin = new URL(this.url).origin;
+    const connectGuard = makeTimeoutSignal(timeout);
+    let endpointResolved = false;
+    let resolveEndpoint;
+    let rejectEndpoint;
+    const endpointReady = new Promise((resFn, rejFn) => {
+      resolveEndpoint = resFn;
+      rejectEndpoint = rejFn;
+    });
+    endpointReady.catch(() => {});
+
+    const onGuardAbort = () => {
+      if (endpointResolved) return;
+      sseCtrl.abort(connectGuard.signal?.reason);
+      const err = new ToolCallError(
+        toolName,
+        connectGuard.wasTimedOut()
+          ? `MCP SSE endpoint handshake timed out after ${timeout}ms`
+          : 'MCP SSE endpoint handshake aborted',
+      );
+      if (connectGuard.wasTimedOut()) err.timedOut = true;
+      rejectEndpoint(err);
+    };
+    if (connectGuard.signal?.aborted) {
+      connectGuard.cleanup();
+      if (this.sseController === sseCtrl) this.sseController = null;
+      throw new ToolCallError(toolName, 'MCP SSE endpoint handshake aborted');
+    }
+    connectGuard.signal?.addEventListener('abort', onGuardAbort, { once: true });
+
+    let res;
+    try {
+      res = await this._fetchSameOrigin(this.url, {
+        method: 'GET',
+        headers: this._baseHeaders({ accept: 'text/event-stream', contentType: null }),
+        signal: sseCtrl.signal,
+      }, toolName);
+    } catch (err) {
+      connectGuard.signal?.removeEventListener('abort', onGuardAbort);
+      connectGuard.cleanup();
+      if (this.sseController === sseCtrl) this.sseController = null;
+      if (err instanceof ToolCallError) throw err;
+      const isTo = connectGuard.wasTimedOut();
+      const msg = isTo
+        ? `MCP SSE connect timed out after ${timeout}ms`
+        : `MCP SSE connect failed: ${err instanceof Error ? err.message : String(err)}`;
+      const tErr = new ToolCallError(toolName, msg);
+      if (isTo) tErr.timedOut = true;
+      throw tErr;
+    }
+
+    if (!res.ok) {
+      let snippet = '';
+      try {
+        snippet = await readBoundedText(res.body, MAX_ERROR_BODY_CHARS, { truncate: true });
+      } catch {
+        // ignore abort/timeout while reading error body
+      } finally {
+        connectGuard.signal?.removeEventListener('abort', onGuardAbort);
+        connectGuard.cleanup();
+        if (this.sseController === sseCtrl) this.sseController = null;
+      }
+      throw new ToolCallError(toolName, `MCP SSE HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`);
+    }
+
+    this.sseLoopPromise = readSseStream(
+      res.body,
+      ({ event, data }) => {
+        if (event === 'endpoint' && !endpointResolved) {
+          if (this.sseController !== sseCtrl || this.closed) return;
+          try {
+            const resolved = new URL(data.trim(), this.url);
+            if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+              throw new Error(`unsupported endpoint protocol: ${resolved.protocol}`);
+            }
+            if (resolved.origin !== baseOrigin) {
+              throw new Error(`refusing cross-origin SSE endpoint: ${resolved.origin} !== ${baseOrigin}`);
+            }
+            endpointResolved = true;
+            this.sseEndpoint = resolved.href;
+            resolveEndpoint(this.sseEndpoint);
+          } catch (e) {
+            sseCtrl.abort(e);
+            rejectEndpoint(new ToolCallError(toolName, `invalid SSE endpoint: ${e instanceof Error ? e.message : String(e)}`));
+          }
+          return;
+        }
+        if (event === 'message' && data) {
+          let msg;
+          try { msg = JSON.parse(data); } catch { return; }
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.id !== undefined && this.pending.has(msg.id)) {
+            const entry = this.pending.get(msg.id);
+            this.pending.delete(msg.id);
+            entry.cleanup();
+            if (msg.error !== undefined && msg.error !== null) {
+              const errMsg = msg.error.message || JSON.stringify(msg.error);
+              const err = new ToolCallError(entry.toolName, errMsg);
+              if (msg.error.code !== undefined) err.code = msg.error.code;
+              if (msg.error.data !== undefined) err.data = msg.error.data;
+              entry.reject(err);
+            } else {
+              entry.resolve(msg.result);
+            }
+          }
+        }
+      },
+      { signal: sseCtrl.signal },
+    ).catch((err) => {
+      if (!this.closed && this.verbose) {
+        process.stderr.write(`[mcp:${this.alias}:sse-error] ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }).finally(() => {
+      if (this.sseController === sseCtrl) {
+        this.sseController = null;
+        this.sseEndpoint = null;
+        if (!this.closed) {
+          this.readyPromise = null;
+          this.era = null;
+          this.protocolVersion = null;
+          this.sessionId = null;
+          this._failAll(new ToolCallError(`mcp.${this.alias}`, 'MCP SSE stream closed unexpectedly'));
+        }
+      }
+      if (!endpointResolved) {
+        rejectEndpoint(new ToolCallError(toolName, 'MCP SSE stream closed before endpoint event'));
+      }
+    });
+
+    try {
+      await endpointReady;
+    } catch (err) {
+      sseCtrl.abort(err);
+      if (this.sseController === sseCtrl) {
+        this.sseController = null;
+        this.sseEndpoint = null;
+      }
+      throw err;
+    } finally {
+      connectGuard.signal?.removeEventListener('abort', onGuardAbort);
+      connectGuard.cleanup();
+    }
+  }
+
+  async _fetchSameOrigin(initialUrl, init, toolName, maxRedirects = 3) {
+    let currentUrl = initialUrl;
+    const baseOrigin = new URL(initialUrl).origin;
+    for (let hops = 0; hops <= maxRedirects; hops++) {
+      const res = await fetch(currentUrl, { ...init, redirect: 'manual' });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        try { await res.body?.cancel(); } catch {}
+        if (!loc) {
+          throw new ToolCallError(toolName, `MCP HTTP redirect ${res.status} without Location header`);
+        }
+        const nextUrl = new URL(loc, currentUrl);
+        if (nextUrl.origin !== baseOrigin) {
+          throw new ToolCallError(toolName, `refusing cross-origin HTTP redirect from ${baseOrigin} to ${nextUrl.origin}`);
+        }
+        if (hops === maxRedirects) {
+          throw new ToolCallError(toolName, `too many HTTP redirects (max ${maxRedirects})`);
+        }
+        currentUrl = nextUrl.href;
+        continue;
+      }
+      return res;
+    }
+    throw new ToolCallError(toolName, 'unexpected redirect loop');
+  }
+
+  async _postJsonRpc(targetUrl, payload, { toolName, isNotification = false, timeout, signal } = {}) {
+    const ms = Number.isInteger(timeout) && timeout > 0
+      ? timeout
+      : (this.config.timeout ?? DEFAULT_TIMEOUT_MS);
+    const guard = makeTimeoutSignal(ms, signal);
+    const throwIfCancelled = () => {
+      if (guard.wasTimedOut()) {
+        if (!isNotification && payload.id !== undefined) {
+          void this._notify(toolName, 'notifications/cancelled', { requestId: payload.id, reason: 'timeout' });
+        }
+        const tErr = new ToolCallError(toolName, `MCP HTTP request "${payload.method}" timed out after ${ms}ms`);
+        tErr.timedOut = true;
+        throw tErr;
+      }
+      if (signal?.aborted) {
+        if (!isNotification && payload.id !== undefined) {
+          void this._notify(toolName, 'notifications/cancelled', { requestId: payload.id, reason: 'aborted' });
+        }
+        throw new ToolCallError(toolName, `MCP HTTP request "${payload.method}" aborted`);
+      }
+    };
+
+    let res;
+    try {
+      res = await this._fetchSameOrigin(targetUrl, {
+        method: 'POST',
+        headers: this._baseHeaders(),
+        body: JSON.stringify(payload),
+        signal: guard.signal,
+      }, toolName);
+    } catch (err) {
+      guard.cleanup();
+      if (err instanceof ToolCallError) throw err;
+      throwIfCancelled();
+      throw new ToolCallError(toolName, `MCP HTTP request failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    const sid = res.headers.get('mcp-session-id');
+    if (sid) this.sessionId = sid;
+
+    if (res.status === 202 || res.status === 204) {
+      guard.cleanup();
+      try { await res.body?.cancel(); } catch {}
+      return { status: res.status, message: null };
+    }
+
+    if (!res.ok) {
+      let snippet = '';
+      try { snippet = await readBoundedText(res.body, MAX_ERROR_BODY_CHARS, { truncate: true }); } catch {}
+      guard.cleanup();
+      const err = new ToolCallError(
+        toolName,
+        `MCP HTTP ${res.status} for "${payload.method}"${snippet ? `: ${snippet}` : ''}`,
+      );
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    if (isNotification) {
+      guard.cleanup();
+      try { await res.body?.cancel(); } catch {}
+      return { status: res.status, message: null };
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    try {
+      if (contentType.includes('text/event-stream')) {
+        let matched = null;
+        await readSseStream(
+          res.body,
+          ({ data }) => {
+            if (!data) return;
+            let parsed;
+            try { parsed = JSON.parse(data); } catch { return; }
+            const items = Array.isArray(parsed) ? parsed : [parsed];
+            for (const item of items) {
+              if (item && typeof item === 'object' && item.id === payload.id) {
+                matched = item;
+                break;
+              }
+            }
+          },
+          { signal: guard.signal, stopWhen: () => matched !== null },
+        );
+        if (matched === null) throwIfCancelled();
+        return { status: res.status, message: matched };
+      }
+
+      const rawText = await readBoundedText(res.body, MAX_BUFFER_CHARS);
+      if (!rawText.trim()) {
+        throwIfCancelled();
+        return { status: res.status, message: null };
+      }
+      const parsed = JSON.parse(rawText);
+      if (Array.isArray(parsed)) {
+        const matched = parsed.find((m) => m && typeof m === 'object' && m.id === payload.id) ?? null;
+        return { status: res.status, message: matched };
+      }
+      return { status: res.status, message: parsed };
+    } catch (err) {
+      if (err instanceof ToolCallError) throw err;
+      throwIfCancelled();
+      throw new ToolCallError(toolName, `MCP HTTP response parse error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      guard.cleanup();
+    }
+  }
+
+  async _request(toolName, method, params, opts = {}) {
+    if (this.closed) {
+      throw new ToolCallError(toolName, 'MCP client is closed');
+    }
+    if (opts?.signal?.aborted) {
+      throw new ToolCallError(toolName, 'aborted');
+    }
+
+    const id = this.nextId++;
+    const payloadParams = this._withRequestMeta(method, params);
+    const payload = { jsonrpc: '2.0', id, method, params: payloadParams };
+
+    if (this.mode === 'sse') {
+      await this._connectLegacySse(toolName, opts);
+      const endpoint = this.sseEndpoint;
+      if (!endpoint) {
+        throw new ToolCallError(toolName, 'MCP SSE endpoint is not available');
+      }
+      const ms = Number.isInteger(opts?.timeout) && opts.timeout > 0
+        ? opts.timeout
+        : (this.config.timeout ?? DEFAULT_TIMEOUT_MS);
+
+      const responsePromise = new Promise((resolvePromise, rejectPromise) => {
+        const timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          cleanup();
+          void this._notify(toolName, 'notifications/cancelled', { requestId: id, reason: 'timeout' });
+          const tErr = new ToolCallError(toolName, `MCP SSE request "${method}" timed out after ${ms}ms`);
+          tErr.timedOut = true;
+          rejectPromise(tErr);
+        }, ms);
+        timer.unref?.();
+
+        const onAbort = () => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          cleanup();
+          void this._notify(toolName, 'notifications/cancelled', { requestId: id, reason: 'aborted' });
+          rejectPromise(new ToolCallError(toolName, `MCP SSE request "${method}" aborted`));
+        };
+
+        const cleanup = () => {
+          clearTimeout(timer);
+          if (opts?.signal) opts.signal.removeEventListener('abort', onAbort);
+        };
+
+        if (opts?.signal) opts.signal.addEventListener('abort', onAbort, { once: true });
+        this.pending.set(id, { toolName, resolve: resolvePromise, reject: rejectPromise, cleanup });
+      });
+      // Prevent UnhandledPromiseRejection if responsePromise rejects while POST is in-flight.
+      responsePromise.catch(() => {});
+
+      try {
+        await this._postJsonRpc(endpoint, payload, {
+          toolName,
+          isNotification: true,
+          timeout: ms,
+          signal: opts?.signal,
+        });
+      } catch (err) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          entry.cleanup();
+        }
+        throw err;
+      }
+      return responsePromise;
+    }
+
+    const { message } = await this._postJsonRpc(this.url, payload, {
+      toolName,
+      timeout: opts?.timeout,
+      signal: opts?.signal,
+    });
+    if (!message || typeof message !== 'object') {
+      throw new ToolCallError(toolName, `MCP HTTP server returned empty response for "${method}"`);
+    }
+    if (message.error !== undefined && message.error !== null) {
+      const errMsg = message.error.message || JSON.stringify(message.error);
+      const err = new ToolCallError(toolName, errMsg);
+      if (message.error.code !== undefined) err.code = message.error.code;
+      if (message.error.data !== undefined) err.data = message.error.data;
+      throw err;
+    }
+    return message.result;
+  }
+
+  async _notify(toolName, method, params, opts = {}) {
+    const targetUrl = this.mode === 'sse' ? this.sseEndpoint : this.url;
+    if (!targetUrl) return;
+    const payload = { jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) };
+    try {
+      await this._postJsonRpc(targetUrl, payload, {
+        toolName,
+        isNotification: true,
+        timeout: Math.min(opts?.timeout ?? 5000, 5000),
+        signal: opts?.signal,
+      });
+    } catch {
+      // Best-effort notification delivery
+    }
+  }
+
+  async ensureReady(opts = {}) {
+    const toolName = `mcp.${this.alias}`;
+    if (this.closed) {
+      throw new ToolCallError(toolName, 'MCP client is closed');
+    }
+    if (opts?.signal?.aborted) {
+      throw new ToolCallError(toolName, 'aborted');
+    }
+    if (!this.readyPromise) {
+      const negCtrl = new AbortController();
+      this.negotiateController = negCtrl;
+      const p = this._negotiate(toolName, negCtrl.signal).catch((err) => {
+        if (this.readyPromise === p) {
+          this.readyPromise = null;
+          this.era = null;
+          this.protocolVersion = null;
+        }
+        throw err;
+      }).finally(() => {
+        if (this.negotiateController === negCtrl) this.negotiateController = null;
+      });
+      p.catch(() => {});
+      this.readyPromise = p;
+    }
+    await raceWithAbort(this.readyPromise, toolName, opts);
+  }
+
+  async _negotiate(toolName, signal) {
+    if (this.mode === 'sse') {
+      await this._connectLegacySse(toolName, { signal });
+      await this._initializeLegacy(toolName, { signal });
+      return;
+    }
+
+    const effectiveTimeout = this.config.timeout ?? DEFAULT_TIMEOUT_MS;
+    const probeTimeout = Math.min(effectiveTimeout, MODERN_PROBE_TIMEOUT_MS);
+
+    try {
+      const res = await this._request(
+        toolName,
+        'server/discover',
+        { _meta: buildModernMeta(MODERN_PROTOCOL_VERSION) },
+        { timeout: probeTimeout, signal },
+      );
+      if (this.closed || signal?.aborted) {
+        throw new ToolCallError(toolName, this.closed ? 'MCP client is closed' : 'aborted');
+      }
+      this.era = 'modern';
+      this.protocolVersion = MODERN_PROTOCOL_VERSION;
+      const info = res?._meta?.['io.modelcontextprotocol/serverInfo'];
+      if (info && typeof info === 'object') this.serverInfo = info;
+      if (typeof res?.instructions === 'string') this.instructions = res.instructions;
+      return;
+    } catch (err) {
+      if (this.closed || signal?.aborted) throw err;
+      if (err?.httpStatus === 401 || err?.httpStatus === 403) throw err;
+      if (err?.timedOut && effectiveTimeout <= MODERN_PROBE_TIMEOUT_MS) {
+        throw err;
+      }
+      if (err?.httpStatus === 405 && this.transport === 'auto') {
+        this.mode = 'sse';
+        await this._connectLegacySse(toolName, { signal });
+        await this._initializeLegacy(toolName, { signal });
+        return;
+      }
+      if (err?.code === -32022 && Array.isArray(err?.data?.supported)) {
+        const chosen = err.data.supported.find((v) => isModernVersion(v));
+        if (chosen) {
+          const res = await this._request(
+            toolName,
+            'server/discover',
+            { _meta: buildModernMeta(chosen) },
+            { timeout: probeTimeout, signal },
+          );
+          if (this.closed || signal?.aborted) {
+            throw new ToolCallError(toolName, this.closed ? 'MCP client is closed' : 'aborted');
+          }
+          this.era = 'modern';
+          this.protocolVersion = chosen;
+          const info = res?._meta?.['io.modelcontextprotocol/serverInfo'];
+          if (info && typeof info === 'object') this.serverInfo = info;
+          if (typeof res?.instructions === 'string') this.instructions = res.instructions;
+          return;
+        }
+      } else if (err?.code === -32020 || err?.code === -32021) {
+        this.era = 'modern';
+        this.protocolVersion = MODERN_PROTOCOL_VERSION;
+        return;
+      }
+    }
+
+    try {
+      await this._initializeLegacy(toolName, { signal });
+    } catch (err) {
+      if (this.closed || signal?.aborted) throw err;
+      if (err?.httpStatus === 405 && this.transport === 'auto' && this.mode === 'http') {
+        this.mode = 'sse';
+        await this._connectLegacySse(toolName, { signal });
+        await this._initializeLegacy(toolName, { signal });
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async _initializeLegacy(toolName, opts = {}) {
+    let lastError;
+    for (const version of LEGACY_FALLBACK_VERSIONS) {
+      if (this.closed || opts?.signal?.aborted) {
+        throw new ToolCallError(toolName, this.closed ? 'MCP client is closed' : 'aborted');
+      }
+      try {
+        const res = await this._request(toolName, 'initialize', {
+          protocolVersion: version,
+          capabilities: {},
+          clientInfo: { ...CLIENT_INFO },
+        }, opts);
+        if (this.closed || opts?.signal?.aborted) {
+          throw new ToolCallError(toolName, this.closed ? 'MCP client is closed' : 'aborted');
+        }
+        this.era = 'legacy';
+        this.protocolVersion = typeof res?.protocolVersion === 'string' ? res.protocolVersion : version;
+        if (res?.serverInfo && typeof res.serverInfo === 'object') this.serverInfo = res.serverInfo;
+        if (typeof res?.instructions === 'string') this.instructions = res.instructions;
+        await this._notify(toolName, 'notifications/initialized', undefined, opts);
+        return;
+      } catch (err) {
+        if (this.closed || opts?.signal?.aborted) throw err;
+        lastError = err;
+        const rejectedVersion = err?.code === -32602 && /protocol/i.test(String(err?.message ?? ''));
+        if (!rejectedVersion) break;
+      }
+    }
+    throw lastError ?? new ToolCallError(toolName, 'MCP HTTP initialization failed');
+  }
+
+  async listTools(opts) {
+    await this.ensureReady(opts);
+    const items = [];
+    let cursor;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const res = await this._request(
+        `mcp.${this.alias}`,
+        'tools/list',
+        cursor ? { cursor } : {},
+        opts,
+      );
+      if (Array.isArray(res?.tools)) {
+        for (const t of res.tools) {
+          if (!t || typeof t.name !== 'string') continue;
+          items.push({
+            name: `mcp.${this.alias}.${t.name}`,
+            rawName: t.name,
+            source: `mcp:${this.alias}`,
+            description: typeof t.description === 'string' ? t.description.trim().slice(0, 140) : '',
+            params: typeof this.compactInputSchema === 'function' ? this.compactInputSchema(t.inputSchema) : {},
+            parse: 'mcp',
+          });
+        }
+      }
+      if (!res?.nextCursor || res.nextCursor === cursor) break;
+      cursor = res.nextCursor;
+    }
+    return items;
+  }
+
+  async callTool(rawToolName, args = {}, opts) {
+    await this.ensureReady(opts);
+    const fullName = `mcp.${this.alias}.${rawToolName}`;
+    const res = await this._request(fullName, 'tools/call', {
+      name: rawToolName,
+      arguments: args && typeof args === 'object' ? args : {},
+    }, opts);
+    return typeof this.unwrapMcpResult === 'function' ? this.unwrapMcpResult(fullName, res) : res;
+  }
+
+  recycleIfNotReady() {
+    if (this.closed || this.era !== null) return false;
+    this.readyPromise = null;
+    this.sseConnectPromise = null;
+    if (this.negotiateController) {
+      try { this.negotiateController.abort(new Error('recycled')); } catch {}
+      this.negotiateController = null;
+    }
+    if (this.sseController) {
+      try { this.sseController.abort(new Error('recycled')); } catch {}
+      this.sseController = null;
+      this.sseEndpoint = null;
+    }
+    return true;
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    this._failAll(new ToolCallError(`mcp.${this.alias}`, 'MCP client closed'));
+    if (this.negotiateController) {
+      try { this.negotiateController.abort(new Error('closed')); } catch {}
+      this.negotiateController = null;
+    }
+    if (this.sseController) {
+      try { this.sseController.abort(new Error('closed')); } catch {}
+      this.sseController = null;
+      this.sseEndpoint = null;
+    }
+    const sid = this.sessionId;
+    this.sessionId = null;
+    if (sid && this.mode === 'http') {
+      const guard = makeTimeoutSignal(1000);
+      const delHeaders = new Headers();
+      for (const [k, v] of Object.entries(this.headers)) delHeaders.set(k, v);
+      delHeaders.set('Mcp-Session-Id', sid);
+      this.closePromise = fetch(this.url, {
+        method: 'DELETE',
+        headers: delHeaders,
+        redirect: 'manual',
+        signal: guard.signal,
+      })
+        .then((res) => res.body?.cancel().catch(() => {}))
+        .catch(() => {})
+        .finally(() => guard.cleanup());
+      return this.closePromise;
+    }
+    this.closePromise = Promise.resolve();
+    return this.closePromise;
+  }
+}

@@ -22,8 +22,56 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNNER = resolve(HERE, '../src/run.mjs');
 const MOCK_SERVER = resolve(HERE, '../test/fixtures/mock-mcp-server.mjs');
 const BIG_CATALOG_SERVER = resolve(HERE, '../test/fixtures/big-catalog-mcp-server.mjs');
+const REAL_CATALOG_SERVER = resolve(HERE, '../test/fixtures/real-catalog-mcp-server.mjs');
 const estTokens = (chars) => Math.ceil(chars / 4);
 const AS_MARKDOWN = process.argv.includes('--markdown');
+
+function parseProviderFlag(argv) {
+  const idx = argv.findIndex((a) => a === '--provider' || a.startsWith('--provider='));
+  if (idx === -1) return null;
+  const val = argv[idx].startsWith('--provider=') ? argv[idx].slice('--provider='.length) : argv[idx + 1];
+  const norm = String(val || '').trim().toLowerCase();
+  if (!['anthropic', 'gemini'].includes(norm)) {
+    throw new Error(`unsupported --provider: ${val} (supported: anthropic, gemini)`);
+  }
+  return norm;
+}
+
+const TOKEN_PROVIDER = parseProviderFlag(process.argv.slice(2));
+
+async function countProviderTokens(text) {
+  if (!TOKEN_PROVIDER) return estTokens(text.length);
+  if (TOKEN_PROVIDER === 'anthropic') {
+    const key = process.env.ANTHROPIC_API_KEY;
+    if (!key) throw new Error('--provider anthropic requires ANTHROPIC_API_KEY');
+    const res = await fetch('https://api.anthropic.com/v1/messages/count_tokens', {
+      method: 'POST',
+      headers: {
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: process.env.BENCH_ANTHROPIC_MODEL || 'claude-sonnet-4-20250514',
+        messages: [{ role: 'user', content: text }],
+      }),
+    });
+    if (!res.ok) throw new Error(`Anthropic count_tokens HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const data = await res.json();
+    return Number(data.input_tokens);
+  }
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) throw new Error('--provider gemini requires GEMINI_API_KEY');
+  const model = process.env.BENCH_GEMINI_MODEL || 'gemini-2.5-flash';
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:countTokens`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ contents: [{ parts: [{ text }] }] }),
+  });
+  if (!res.ok) throw new Error(`Gemini countTokens HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  return Number(data.totalTokens);
+}
 
 function cleanBenchEnv(outDir, extra = {}) {
   return {
@@ -134,9 +182,10 @@ function measureToolsListWire(command, args, env = {}) {
           finish(new Error(`tools/list returned non-array result: ${JSON.stringify(msg.result)}`));
           return;
         }
-        const chars = JSON.stringify(tools).length;
+        const wireJson = JSON.stringify(tools);
+        const chars = wireJson.length;
         const ms = Math.round(performance.now() - t0);
-        finish(null, { count: tools.length, chars, tokens: estTokens(chars), ms });
+        finish(null, { count: tools.length, chars, wireJson, tokens: estTokens(chars), ms });
       }
     });
 
@@ -159,11 +208,17 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-bench-'));
   const outDir = join(dir, 'out');
   const mcpConfigPath = join(dir, 'mcp.json');
+  const realCatalogConfigPath = join(dir, 'real-catalog.mcp.json');
   const midCatalogConfigPath = join(dir, 'mid-catalog.mcp.json');
   const bigCatalogConfigPath = join(dir, 'big-catalog.mcp.json');
   writeFileSync(
     mcpConfigPath,
     JSON.stringify({ mcpServers: { mock: { command: process.execPath, args: [MOCK_SERVER] } } }),
+    'utf8',
+  );
+  writeFileSync(
+    realCatalogConfigPath,
+    JSON.stringify({ mcpServers: { prod: { command: process.execPath, args: [REAL_CATALOG_SERVER] } } }),
     'utf8',
   );
   writeFileSync(
@@ -178,7 +233,29 @@ async function main() {
   );
 
   try {
-    // Scenario 1a: Tool-bloat collapse (--serve-mcp default 6000 vs --catalog-limit 0 on 120 tools)
+    // Scenario 1a: Real-world GitHub (28) + Filesystem (14) = 42 authentic MCP tool schemas
+    const directRealCatalog = await measureToolsListWire(process.execPath, [REAL_CATALOG_SERVER]);
+    const lazyRealCatalog = await measureToolsListWire(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', realCatalogConfigPath],
+      cleanBenchEnv(outDir),
+    );
+    const wrappedRealCatalog = await measureToolsListWire(
+      process.execPath,
+      [RUNNER, '--serve-mcp', '--mcp-config', realCatalogConfigPath],
+      cleanBenchEnv(outDir),
+    );
+    if (TOKEN_PROVIDER) {
+      directRealCatalog.tokens = await countProviderTokens(directRealCatalog.wireJson);
+      lazyRealCatalog.tokens = await countProviderTokens(lazyRealCatalog.wireJson);
+      wrappedRealCatalog.tokens = await countProviderTokens(wrappedRealCatalog.wireJson);
+    }
+    const realLazyReductionPct =
+      directRealCatalog.tokens > 0 ? Math.round((1 - lazyRealCatalog.tokens / directRealCatalog.tokens) * 100) : 0;
+    const realWrappedReductionPct =
+      directRealCatalog.tokens > 0 ? Math.round((1 - wrappedRealCatalog.tokens / directRealCatalog.tokens) * 100) : 0;
+
+    // Scenario 1b/1c: Synthetic 120-tool stress test (--serve-mcp default 6000 vs --catalog-limit 0)
     const directCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '120']);
     const wrappedCatalog = await measureToolsListWire(
       process.execPath,
@@ -190,20 +267,29 @@ async function main() {
       [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', bigCatalogConfigPath],
       cleanBenchEnv(outDir),
     );
+    if (TOKEN_PROVIDER) {
+      directCatalog.tokens = await countProviderTokens(directCatalog.wireJson);
+      wrappedCatalog.tokens = await countProviderTokens(wrappedCatalog.wireJson);
+      lazyBigCatalog.tokens = await countProviderTokens(lazyBigCatalog.wireJson);
+    }
     const catalogReductionPct =
-      directCatalog.chars > 0 ? Math.round((1 - wrappedCatalog.chars / directCatalog.chars) * 100) : 0;
+      directCatalog.tokens > 0 ? Math.round((1 - wrappedCatalog.tokens / directCatalog.tokens) * 100) : 0;
     const lazyBigReductionPct =
-      directCatalog.chars > 0 ? Math.round((1 - lazyBigCatalog.chars / directCatalog.chars) * 100) : 0;
+      directCatalog.tokens > 0 ? Math.round((1 - lazyBigCatalog.tokens / directCatalog.tokens) * 100) : 0;
 
-    // Scenario 1c: 20-tool catalog (1-2 typical MCP servers) with --catalog-limit 0
+    // Scenario 1d: 20-tool catalog (1-2 typical MCP servers) with --catalog-limit 0
     const directMidCatalog = await measureToolsListWire(process.execPath, [BIG_CATALOG_SERVER, '20']);
     const lazyMidCatalog = await measureToolsListWire(
       process.execPath,
       [RUNNER, '--serve-mcp', '--catalog-limit', '0', '--mcp-config', midCatalogConfigPath],
       cleanBenchEnv(outDir),
     );
+    if (TOKEN_PROVIDER) {
+      directMidCatalog.tokens = await countProviderTokens(directMidCatalog.wireJson);
+      lazyMidCatalog.tokens = await countProviderTokens(lazyMidCatalog.wireJson);
+    }
     const lazyMidReductionPct =
-      directMidCatalog.chars > 0 ? Math.round((1 - lazyMidCatalog.chars / directMidCatalog.chars) * 100) : 0;
+      directMidCatalog.tokens > 0 ? Math.round((1 - lazyMidCatalog.tokens / directMidCatalog.tokens) * 100) : 0;
 
     // Scenario 2 (output row 2): 10 realistic ~4 KB MCP payloads (e.g. GitHub issues/PRs) + filter/project
     const bridgeLarge = createMcpBridge({ mock: { command: process.execPath, args: [MOCK_SERVER] } });
@@ -288,25 +374,39 @@ async function main() {
       outDir,
     );
 
+    const tokPrefix = TOKEN_PROVIDER ? '' : '~';
+    const tokMode = TOKEN_PROVIDER ? `1a-1e: ${TOKEN_PROVIDER} count_tokens; 2-5: est. chars/4` : 'est. chars/4';
     const payloadSavingsPct =
       directCharsLarge > 0 ? ((1 - cmLarge.chars / directCharsLarge) * 100).toFixed(1) : '0.0';
     const rows = [
       {
-        scenario: '1a. 120-tool MCP catalog (default 6000)',
-        direct: `${directCatalog.count} tools · ~${directCatalog.tokens.toLocaleString('en-US')} schema tok`,
-        codemode: `${wrappedCatalog.count} tools · ~${wrappedCatalog.tokens.toLocaleString('en-US')} schema tok`,
-        winner: `mcp-code-mode (-${catalogReductionPct}% tool-schema tok every turn)`,
+        scenario: '1a. Real GitHub+FS MCP (42 tools, --catalog-limit 0)',
+        direct: `${directRealCatalog.count} tools · ${tokPrefix}${directRealCatalog.tokens.toLocaleString('en-US')} tok (${(directRealCatalog.chars / 1024).toFixed(1)} KB)`,
+        codemode: `${lazyRealCatalog.count} tools · ${tokPrefix}${lazyRealCatalog.tokens.toLocaleString('en-US')} tok (${(lazyRealCatalog.chars / 1024).toFixed(1)} KB)`,
+        winner: `mcp-code-mode (-${realLazyReductionPct}% real-schema tok, 0 upstream spawn)`,
       },
       {
-        scenario: '1b. 120-tool MCP catalog (--catalog-limit 0)',
-        direct: `${directCatalog.count} tools · ~${directCatalog.tokens.toLocaleString('en-US')} schema tok`,
-        codemode: `${lazyBigCatalog.count} tools · ~${lazyBigCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        scenario: '1b. Real GitHub+FS MCP (42 tools, default 6000)',
+        direct: `${directRealCatalog.count} tools · ${tokPrefix}${directRealCatalog.tokens.toLocaleString('en-US')} tok (${(directRealCatalog.chars / 1024).toFixed(1)} KB)`,
+        codemode: `${wrappedRealCatalog.count} tools · ${tokPrefix}${wrappedRealCatalog.tokens.toLocaleString('en-US')} tok`,
+        winner: `mcp-code-mode (-${realWrappedReductionPct}% real-schema tok every turn)`,
+      },
+      {
+        scenario: '1c. 120-tool synthetic catalog (--catalog-limit 0)',
+        direct: `${directCatalog.count} tools · ${tokPrefix}${directCatalog.tokens.toLocaleString('en-US')} tok`,
+        codemode: `${lazyBigCatalog.count} tools · ${tokPrefix}${lazyBigCatalog.tokens.toLocaleString('en-US')} tok`,
         winner: `mcp-code-mode (-${lazyBigReductionPct}% tool-schema tok, 0 upstream spawn)`,
       },
       {
-        scenario: '1c. 20-tool MCP catalog (--catalog-limit 0)',
-        direct: `${directMidCatalog.count} tools · ~${directMidCatalog.tokens.toLocaleString('en-US')} schema tok`,
-        codemode: `${lazyMidCatalog.count} tools · ~${lazyMidCatalog.tokens.toLocaleString('en-US')} schema tok`,
+        scenario: '1d. 120-tool synthetic catalog (default 6000)',
+        direct: `${directCatalog.count} tools · ${tokPrefix}${directCatalog.tokens.toLocaleString('en-US')} tok`,
+        codemode: `${wrappedCatalog.count} tools · ${tokPrefix}${wrappedCatalog.tokens.toLocaleString('en-US')} tok`,
+        winner: `mcp-code-mode (-${catalogReductionPct}% tool-schema tok every turn)`,
+      },
+      {
+        scenario: '1e. 20-tool synthetic catalog (--catalog-limit 0)',
+        direct: `${directMidCatalog.count} tools · ${tokPrefix}${directMidCatalog.tokens.toLocaleString('en-US')} tok`,
+        codemode: `${lazyMidCatalog.count} tools · ${tokPrefix}${lazyMidCatalog.tokens.toLocaleString('en-US')} tok`,
         winner: `mcp-code-mode (-${lazyMidReductionPct}% tool-schema tok; wins from ~9-10 tools)`,
       },
       {
@@ -335,7 +435,7 @@ async function main() {
       },
     ];
 
-    const header = `mcp-code-mode benchmark | Node ${process.version} | ${process.platform}/${process.arch} | ${new Date().toISOString().slice(0, 10)}`;
+    const header = `mcp-code-mode benchmark | Node ${process.version} | ${process.platform}/${process.arch} | tokens: ${tokMode} | ${new Date().toISOString().slice(0, 10)}`;
     console.log(header);
     if (AS_MARKDOWN) {
       console.log('');

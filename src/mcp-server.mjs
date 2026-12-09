@@ -4,7 +4,7 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
-import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
@@ -60,6 +60,7 @@ function schemaRunCode() {
       },
       args: { type: 'object', description: 'Value exposed as `args` inside the program.' },
       timeoutMs: { type: 'integer', minimum: 1, description: 'Hard timeout for this execution.' },
+      includeStack: { type: 'boolean', description: 'Include error.stack in error envelopes (opt-in).' },
     },
     required: ['code'],
     additionalProperties: false,
@@ -93,6 +94,7 @@ export async function runMcpServer({
   mcpBridge = null,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
+  includeStack = parseIncludeStackEnv(),
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
@@ -130,6 +132,7 @@ export async function runMcpServer({
   let queueTail = Promise.resolve();
   let writeChain = Promise.resolve();
   let readline = null;
+  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0 };
 
   function send(payload) {
     if (shuttingDown) return writeChain;
@@ -420,7 +423,13 @@ export async function runMcpServer({
         }, runTimeoutMs);
         timeoutTimer.unref?.();
         try {
-          const scopeTools = createScopedTools(registry, { signal: controller.signal, isAllowed });
+          let runToolCalls = 0;
+          const runIncludeStack = typeof args?.includeStack === 'boolean' ? args.includeStack : Boolean(includeStack);
+          const scopeTools = createScopedTools(registry, {
+            signal: controller.signal,
+            isAllowed,
+            onToolCall: () => { runToolCalls += 1; },
+          });
           const runUnavailable = new Set();
           return await executeProgram({
             mode: 'code',
@@ -430,6 +439,7 @@ export async function runMcpServer({
             spill,
             outDir,
             alwaysSpill,
+            includeStack: runIncludeStack,
             label: 'run_code',
             spillStem: 'run_code',
             version,
@@ -438,6 +448,13 @@ export async function runMcpServer({
             signal: controller.signal,
             isolateProcess: true,
             getUnavailable: () => [...runUnavailable],
+            getToolCallCount: () => runToolCalls,
+            getSessionStats: ({ toolCalls, turnsSaved }) => {
+              sessionStats.runs += 1;
+              sessionStats.toolCalls += toolCalls;
+              sessionStats.turnsSaved += turnsSaved;
+              return { ...sessionStats };
+            },
             listTools: async (filter) => {
               const entries = await ensureCatalog();
               const needle = filter ? String(filter).toLowerCase() : null;
@@ -467,6 +484,7 @@ export async function runMcpServer({
               if (!isAllowed(String(name))) {
                 throw new ToolCallError(String(name), `tool not allowed by --allow-tools: ${name}`);
               }
+              runToolCalls += 1;
               return registry.call(String(name), input ?? {}, {
                 ...(opts ?? {}),
                 signal: mergeSignals(controller.signal, opts?.signal),

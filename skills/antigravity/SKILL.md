@@ -1,6 +1,7 @@
 ---
 name: mcp-code-mode
-description: Use in Antigravity when a task needs 4+ homogeneous read-only external CLI or stdio MCP queries (gh, engram, APIs, external MCP servers) or multi-step chaining/filtering/pagination without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
+skill_version: "2"
+description: Use in Antigravity when a task needs 4+ homogeneous read-only external CLI or MCP (stdio or HTTP/SSE) queries (gh, engram, APIs, external MCP servers) or multi-step chaining/filtering/pagination without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
 ---
 
 # mcp-code-mode (Antigravity)
@@ -50,9 +51,10 @@ Program modes & scope:
 - **Inline / stdin body (`-e`, `-`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
 - **File / ESM module (`<program.mjs>`, or `-e`/`stdin` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
-Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message }` on failure); carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` whenever output is spilled (truncated or `--always-spill`).  
+Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; opt-in via `--include-stack` / `CODEMODE_INCLUDE_STACK=1`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` whenever output is spilled (truncated or `--always-spill`).  
 Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.  
-Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).
+Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).  
+Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm `.cmd` shim overhead (~100 ms) and multiline `-e` truncation.
 
 ## Rules
 

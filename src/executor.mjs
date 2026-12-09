@@ -100,6 +100,20 @@ export function boundOutput(text, maxChars = parseMaxChars()) {
 
 const MAX_BOUNDED_ERROR_MESSAGE_CHARS = 400;
 const MAX_BOUNDED_TOOL_NAME_CHARS = 120;
+const MAX_ERROR_STACK_CHARS = 4000;
+
+export function parseIncludeStackEnv(raw = process.env.CODEMODE_INCLUDE_STACK) {
+  if (raw === undefined || raw === null) return false;
+  const norm = String(raw).trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
+function capStack(stack) {
+  if (typeof stack !== 'string' || !stack) return undefined;
+  return stack.length <= MAX_ERROR_STACK_CHARS
+    ? stack
+    : `${stack.slice(0, MAX_ERROR_STACK_CHARS - 1)}…`;
+}
 
 function summarizeErrorForBoundedEnvelope(error) {
   if (!error || typeof error !== 'object') return error;
@@ -127,6 +141,9 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const { envelope } = outcome;
   const unavailableField = Array.isArray(envelope.unavailable) && envelope.unavailable.length > 0
     ? { unavailable: envelope.unavailable }
+    : {};
+  const statsField = envelope.stats && typeof envelope.stats === 'object'
+    ? { stats: envelope.stats }
     : {};
   const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
   const bareError = outcome.ok ? undefined : {
@@ -160,6 +177,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...unavailableField,
+    ...statsField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -176,6 +194,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
     ...unavailableField,
+    ...statsField,
     truncated: true,
     totalChars: outcome.text.length,
     maxChars: outcome.maxChars,
@@ -281,18 +300,24 @@ function safeErrorName(err, fallback = 'Error') {
   return typeof err?.name === 'string' && err.name ? err.name : fallback;
 }
 
-export function normalizeError(err) {
+export function normalizeError(err, { includeStack = false } = {}) {
+  const stackField = includeStack && err instanceof Error
+    ? (() => {
+      const s = capStack(err.stack);
+      return s ? { stack: s } : {};
+    })()
+    : {};
   if (err instanceof ToolCallError) {
-    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, message: err.message };
+    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, message: err.message, ...stackField };
   }
   if (err instanceof ProcessExitBlockedError) {
-    return { kind: 'process-exit', name: safeErrorName(err, 'ProcessExitBlockedError'), exitCode: err.exitCode, message: err.message };
+    return { kind: 'process-exit', name: safeErrorName(err, 'ProcessExitBlockedError'), exitCode: err.exitCode, message: err.message, ...stackField };
   }
   if (err instanceof ExecutionTimeoutError) {
-    return { kind: 'timeout', name: safeErrorName(err, 'ExecutionTimeoutError'), timeoutMs: err.timeoutMs, message: err.message };
+    return { kind: 'timeout', name: safeErrorName(err, 'ExecutionTimeoutError'), timeoutMs: err.timeoutMs, message: err.message, ...stackField };
   }
   if (err instanceof Error) {
-    return { kind: 'exception', name: safeErrorName(err, 'Error'), message: err.message };
+    return { kind: 'exception', name: safeErrorName(err, 'Error'), message: err.message, ...stackField };
   }
   return { kind: 'exception', message: formatLogPart(err) };
 }
@@ -460,6 +485,7 @@ export function validateProgram({
   programPath,
   emptySourceMessage,
   sourceError,
+  includeStack = false,
 } = {}) {
   let isModuleSyntax = mode === 'file';
   try {
@@ -494,9 +520,10 @@ export function validateProgram({
       return { ok: true, valid: true, syntax: 'module' };
     }
   } catch (err) {
+    const stack = includeStack && err instanceof Error ? capStack(err.stack) : undefined;
     const baseError = err instanceof SyntaxError
-      ? { kind: 'syntax', name: safeErrorName(err, 'SyntaxError'), message: err.message }
-      : normalizeError(err);
+      ? { kind: 'syntax', name: safeErrorName(err, 'SyntaxError'), message: err.message, ...(stack ? { stack } : {}) }
+      : normalizeError(err, { includeStack });
     return {
       ok: false,
       valid: false,
@@ -615,6 +642,7 @@ export async function executeProgram({
   spill,
   outDir = resolveOutDirConfig(),
   alwaysSpill = false,
+  includeStack = false,
   label = 'inline',
   spillStem = label,
   version,
@@ -624,16 +652,20 @@ export async function executeProgram({
   listTools,
   callTool,
   getUnavailable,
+  getToolCallCount,
+  getSessionStats,
   isolateProcess = false,
   emptySourceMessage,
   sourceError,
   log = (line) => console.error(line),
 } = {}) {
   const logs = [];
-  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
   let result;
   let failed = false;
   let errorPayload;
+  let directExecCalls = 0;
 
   const ctx = {
     logs,
@@ -658,18 +690,24 @@ export async function executeProgram({
     fn,
     withRunSignal(opts),
   );
-  const scopedExecTool = (toolName, cmd, cmdArgs, opts) => execTool(
-    toolName,
-    cmd,
-    cmdArgs,
-    withRunSignal(opts),
-  );
-  const scopedExecJson = (toolName, cmd, cmdArgs, opts) => execJson(
-    toolName,
-    cmd,
-    cmdArgs,
-    withRunSignal(opts),
-  );
+  const scopedExecTool = (toolName, cmd, cmdArgs, opts) => {
+    directExecCalls += 1;
+    return execTool(
+      toolName,
+      cmd,
+      cmdArgs,
+      withRunSignal(opts),
+    );
+  };
+  const scopedExecJson = (toolName, cmd, cmdArgs, opts) => {
+    directExecCalls += 1;
+    return execJson(
+      toolName,
+      cmd,
+      cmdArgs,
+      withRunSignal(opts),
+    );
+  };
 
   let timer = null;
   let hooksAcquired = false;
@@ -747,7 +785,7 @@ export async function executeProgram({
       : e;
     errorPayload = enrichExecutionError(
       effectiveError,
-      normalizeError(effectiveError),
+      normalizeError(effectiveError, { includeStack: Boolean(includeStack) }),
       { mode, source, registry, isModuleSyntax: execMeta.isModuleSyntax },
     );
   } finally {
@@ -760,7 +798,19 @@ export async function executeProgram({
   const timedOut = failed && errorPayload?.kind === 'timeout';
   const exitBlocked = failed && errorPayload?.kind === 'process-exit';
 
-  const finishedAt = new Date().toISOString();
+  const finishedMs = Date.now();
+  const finishedAt = new Date(finishedMs).toISOString();
+  const durationMs = Math.max(0, finishedMs - startedMs);
+  const trackedCalls = typeof getToolCallCount === 'function' ? Number(getToolCallCount()) || 0 : 0;
+  const toolCalls = Math.max(0, trackedCalls + directExecCalls);
+  const turnsSaved = Math.max(0, toolCalls - 1);
+  const sessionStats = typeof getSessionStats === 'function' ? getSessionStats({ toolCalls, turnsSaved }) : null;
+  const stats = {
+    toolCalls,
+    turnsSaved,
+    durationMs,
+    ...(sessionStats ? { session: sessionStats } : {}),
+  };
   const stamp = startedAt.replace(/[:.]/g, '-');
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const outConfig = normalizeOutConfig(outDir);
@@ -782,12 +832,14 @@ export async function executeProgram({
       ...(failed ? { error: errorPayload } : { result: result ?? null }),
       ...(timedOut ? { timedOut: true } : {}),
       ...(unavailable.length > 0 ? { unavailable } : {}),
+      stats,
       ...(spillPath ? { spill: { path: spillPath } } : {}),
     };
     try {
       return { envelope, text: safeJsonStringify(envelope, 2) };
     } catch (e) {
       failed = true;
+      const fallbackStack = includeStack && e instanceof Error ? capStack(e.stack) : undefined;
       const fallback = {
         ok: false,
         version,
@@ -799,9 +851,11 @@ export async function executeProgram({
           kind: 'serialization',
           ...(e instanceof Error ? { name: safeErrorName(e, 'Error') } : {}),
           message: e instanceof Error ? e.message : String(e),
+          ...(fallbackStack ? { stack: fallbackStack } : {}),
         },
         ...(timedOut ? { timedOut: true } : {}),
         ...(unavailable.length > 0 ? { unavailable } : {}),
+        stats,
         ...(spillPath ? { spill: { path: spillPath } } : {}),
       };
       return { envelope: fallback, text: safeJsonStringify(fallback, 2) };

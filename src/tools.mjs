@@ -158,15 +158,17 @@ export function makeAllowMatcher(allowTools) {
   return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
 }
 
-export function createScopedTools(registry, { signal, isAllowed = () => true } = {}) {
+export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall } = {}) {
   const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
+  const track = typeof onToolCall === 'function' ? onToolCall : null;
   const withSignal = (opts) => {
     const mergedSignal = mergeSignals(signal, opts?.signal);
     if (!mergedSignal) return opts;
     return { ...(opts ?? {}), signal: mergedSignal };
   };
-  const bind = (name, fn) => (input = {}, opts) => {
+  const bind = (name, fn, { countable = true } = {}) => (input = {}, opts) => {
     if (!isAllowed(name)) throw denied(name);
+    if (countable && track) track(name);
     const nextOpts = withSignal(opts);
     return nextOpts === undefined ? fn(input) : fn(input, nextOpts);
   };
@@ -189,11 +191,14 @@ export function createScopedTools(registry, { signal, isAllowed = () => true } =
               const raw = String(toolName);
               const full = prefix ? `${prefix}.${raw}` : raw;
               if (!isAllowed(full)) throw denied(full);
+              if (track) track(full);
               const nextOpts = withSignal(opts);
               return nextOpts === undefined ? value(raw, input) : value(raw, input, nextOpts);
             };
           }
-          return bind(name, value);
+          const isMcpControl = (prefix === 'mcp' || prefix.startsWith('mcp.'))
+            && (prop === 'list' || prop === 'close' || prop === 'describe');
+          return bind(name, value, { countable: !isMcpControl });
         }
         if (value && typeof value === 'object') return walk(value, name);
         return value;

@@ -272,15 +272,23 @@ test('--doctor and --install-skill lifecycle with isolated HOME', async () => {
     const ccEntry = docOkJson.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'ok');
 
-    // 5. Modify installed skill => --doctor detects drift (outdated + fix, exit 1)
+    // 5. Modify installed skill => --doctor detects drift (outdated + fix; warn by default => exit 0, --skills error => exit 1)
     writeFileSync(inst1Json.path, '# stale skill\n', 'utf8');
     const docDrift = await runCli(['--doctor'], env);
-    assert.equal(docDrift.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.equal(docDrift.code, EXIT_CODES.OK);
     const docDriftJson = JSON.parse(docDrift.stdout);
-    assert.equal(docDriftJson.ok, false);
+    assert.equal(docDriftJson.ok, true);
+    assert.equal(docDriftJson.skillsPolicy, 'warn');
     const ccDrift = docDriftJson.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccDrift.status, 'outdated');
+    assert.equal(ccDrift.blocking, false);
     assert.match(ccDrift.fix, /--install-skill commandcode --force/);
+
+    const docDriftStrict = await runCli(['--doctor', '--skills', 'error'], env);
+    assert.equal(docDriftStrict.code, EXIT_CODES.PROGRAM_ERROR);
+    const docDriftStrictJson = JSON.parse(docDriftStrict.stdout);
+    assert.equal(docDriftStrictJson.ok, false);
+    assert.equal(docDriftStrictJson.skills.find((s) => s.target === 'commandcode').blocking, true);
 
     // 6. --install-skill without --force => conflict, exit 1, preserves user file
     const instConflict = await runCli(['--install-skill', 'commandcode'], env);

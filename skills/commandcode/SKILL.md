@@ -1,6 +1,7 @@
 ---
 name: mcp-code-mode
-description: Use when a task needs 4+ homogeneous read-only MCP or CLI queries (gh, engram, external APIs, several MCP servers) or multi-step chaining/filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Runs one JS program in one shell turn via the published @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.
+skill_version: "2"
+description: Use when a task needs 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries (gh, engram, external APIs, several MCP servers) or multi-step chaining/filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Runs one JS program in one shell turn via the published @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.
 ---
 
 # mcp-code-mode (Command Code)
@@ -41,10 +42,10 @@ Program modes & scope:
 - **Inline / stdin body (`-e`, `-`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
 - **File / ESM module (`<program.mjs>`, or `-e`/`stdin` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
-Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message }` on failure); carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` whenever output is spilled (truncated or `--always-spill`).
-Exit codes: `0` ok, `1` program/syntax error (or `--doctor` drift / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
-Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000 ms; in `--serve-mcp`, failed upstreams enter a 10 s backoff responding in ~1 ms).
-Maintenance: run `mcp-code-mode --doctor` to check environment and detect skill drift, and `mcp-code-mode --install-skill commandcode --force` to update this skill after upgrades.
+Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; pass `--include-stack` or `CODEMODE_INCLUDE_STACK=1` for `error.stack`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` whenever output is spilled (truncated or `--always-spill`).
+Exit codes: `0` ok, `1` program/syntax error (or `--doctor --skills error` drift / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
+Env: `CODEMODE_MAX_OUTPUT_CHARS` (32000), `CODEMODE_MAX_STDIN_BYTES` (1048576), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (50, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (604800000 / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (15000 ms; in `--serve-mcp`, failed upstreams enter a 10 s backoff responding in ~1 ms), `CODEMODE_INCLUDE_STACK` (`1` to opt into `error.stack`).
+Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also prints `entrypoint.directCommand` for direct `node` execution on Windows without `.cmd` shim overhead), and `mcp-code-mode --install-skill commandcode --force` to update this skill when `skill_version` advances.
 
 ## Rules
 

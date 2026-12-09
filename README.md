@@ -3,11 +3,11 @@
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~84 kB tarball](https://img.shields.io/badge/tarball-~84_kB-informational)
+![Size: ~93 kB tarball](https://img.shields.io/badge/tarball-~93_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Zero-dependency MCP Code Mode bridge to cut tool bloat and context tokens (local runner, NOT a security sandbox).**  
-Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream stdio MCP servers into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
+**Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE) to cut tool bloat and context tokens (local runner, NOT a security sandbox).**  
+Batch N stdio/HTTP/SSE MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream MCP servers (local stdio or remote HTTP/SSE) into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
@@ -19,19 +19,21 @@ Batch N stdio MCP or CLI calls into 1 shell turn with bounded stdout and lossles
 
 ## Measured Savings (`npm run bench`)
 
-Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-08`; includes the honest 1-step case where direct calling wins):
+Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-09`; includes a realistic 42-tool GitHub+Filesystem MCP catalog and the honest 1-step case where direct calling wins; pass `--provider anthropic` or `--provider gemini` with your API key to measure exact provider token counts via `count_tokens`):
 
 | Scenario | Direct MCP | `mcp-code-mode` | Winner |
 | :--- | :---: | :---: | :--- |
-| **1a. 120-tool MCP catalog (default `6000`)** | 120 tools · ~6,816 schema tok | **3 tools · ~1,887 schema tok** | **`mcp-code-mode`** (**-72%** tool-schema tok every turn) |
-| **1b. 120-tool MCP catalog (`--catalog-limit 0`)** | 120 tools · ~6,816 schema tok | **3 tools · ~502 schema tok** | **`mcp-code-mode`** (**-93%** tool-schema tok, 0 upstream spawn) |
-| **1c. 20-tool MCP catalog (`--catalog-limit 0`)** | 20 tools · ~1,131 schema tok | **3 tools · ~502 schema tok** | **`mcp-code-mode`** (**-56%** tool-schema tok; wins from ~9–10 tools) |
-| **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 91 ms · ~10,321 tok | **1 turn · 234 ms · ~102 tok** | **`mcp-code-mode`** (**-99.0%** payload tok, **10x** fewer turns) |
-| **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 366 ms · ~20 tok | **1 turn · 281 ms · ~49 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
-| **4. 10x small MCP fetch + aggregate** | 10 turns · 107 ms · ~56 tok | **1 turn · 236 ms · ~54 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
-| **5. Single 1-step MCP call** | **1 turn · 94 ms · ~6 tok** | 1 turn · 249 ms · ~54 tok | **Direct call** (lower overhead) |
+| **1a. Real GitHub+FS MCP (42 tools, `--catalog-limit 0`)** | 42 tools · ~5,618 tok (21.9 KB) | **3 tools · ~532 tok (2.1 KB)** | **`mcp-code-mode`** (**-91%** real-schema tok, 0 upstream spawn) |
+| **1b. Real GitHub+FS MCP (42 tools, default `6000`)** | 42 tools · ~5,618 tok (21.9 KB) | **3 tools · ~1,908 tok** | **`mcp-code-mode`** (**-66%** real-schema tok every turn) |
+| **1c. 120-tool synthetic catalog (`--catalog-limit 0`)** | 120 tools · ~6,816 tok | **3 tools · ~532 tok** | **`mcp-code-mode`** (**-92%** tool-schema tok, 0 upstream spawn) |
+| **1d. 120-tool synthetic catalog (default `6000`)** | 120 tools · ~6,816 tok | **3 tools · ~1,912 tok** | **`mcp-code-mode`** (**-72%** tool-schema tok every turn) |
+| **1e. 20-tool synthetic catalog (`--catalog-limit 0`)** | 20 tools · ~1,131 tok | **3 tools · ~532 tok** | **`mcp-code-mode`** (**-53%** tool-schema tok; wins from ~9–10 tools) |
+| **2. 10x ~4 KB MCP payloads + filter** | 10 turns · 97 ms · ~10,321 tok | **1 turn · 247 ms · ~123 tok** | **`mcp-code-mode`** (**-98.8%** payload tok, **10x** fewer turns) |
+| **3. 6x concurrent slow MCP ops (40 ms)** | 6 turns · 392 ms · ~20 tok | **1 turn · 266 ms · ~70 tok** | **`mcp-code-mode`** (parallel + **6x** fewer turns) |
+| **4. 10x small MCP fetch + aggregate** | 10 turns · 96 ms · ~56 tok | **1 turn · 229 ms · ~74 tok** | **`mcp-code-mode`** (**10x** fewer turns; tiny payloads) |
+| **5. Single 1-step MCP call** | **1 turn · 91 ms · ~6 tok** | 1 turn · 230 ms · ~74 tok | **Direct call** (lower overhead) |
 
-*Wall-clock times measure local Node + IPC only (including upstream server spawn; direct `node` CLI cold start without an upstream is ~140 ms, while invoking the npm `.cmd` shim on Windows adds shell/shim overhead: ~240 ms in PowerShell, ~421 ms in Git Bash). Token counts are estimated as `chars / 4` (scenarios 1a–1c measure wire-level `tools/list` JSON definitions; scenarios 2–5 include the runner's ~50-token JSON envelope). With the default `--catalog-limit 6000` (~1,887 tokens), `--serve-mcp` cuts schema tokens on catalogs of **~40+ upstream tools** with 0 discovery round-trips; with `--catalog-limit 0` (~502 constant tokens, invariant for prompt caching, 0 upstream spawns during `tools/list`), it wins from **~9–10 upstream tools** at the cost of one `list_tools` call on cold turns. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
+*Wall-clock times measure local Node + IPC only (including upstream server spawn; direct `node` CLI cold start without an upstream is ~140 ms, while invoking the npm `.cmd` shim on Windows adds ~100 ms in PowerShell — use `entrypoint.directCommand` from `mcp-code-mode --doctor` to invoke `node <pkg>/src/run.mjs` directly). Default offline runs estimate tokens as `chars / 4` alongside exact wire KB; pass `--provider anthropic` or `--provider gemini` to measure exact provider tokens via `count_tokens`. Run `node bench/benchmark.mjs --markdown` to reproduce on your machine.*
 
 ```bash
 # 1 turn, zero temp files — lazy-spawns only the touched MCP server from .mcp.json
@@ -52,7 +54,7 @@ Requires Node.js >= 20. Zero npm dependencies.
 npm install -g @sontoriyama/mcp-code-mode
 
 # Pin an exact version for deterministic CI / MCP host setups
-npm install -g @sontoriyama/mcp-code-mode@0.9.6
+npm install -g @sontoriyama/mcp-code-mode@0.10.0
 
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
@@ -97,14 +99,14 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 ### Explicit Limitations & Security Model
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
-- **stdio MCP only:** Supports local stdio JSON-RPC 2.0 MCP servers (`tools/list`, `tools/call`, `ping`, `notifications/cancelled`). No HTTP/SSE transport, no MCP `resources`/`prompts`, and no built-in OAuth/auth layer.
-- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries).
+- **MCP transports & scope:** Supports **local stdio** and **remote Streamable HTTP + legacy HTTP/SSE** MCP servers (`url`, optional `headers`, `transport: "auto" | "http" | "sse"`, or `--mcp "alias=https://..."`) for `tools/list`, `tools/call`, `ping`, and `notifications/cancelled`. No MCP `resources`/`prompts`, and no built-in interactive OAuth flow (pass static/bearer tokens via `headers`).
+- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter so doc-only releases do not trigger false `--doctor` drift.
 
 ---
 
 ## CLI Quick Start
 
-*Shell note: examples below use POSIX single quotes; on Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline — pipe multiline snippets via `stdin` (`-`, e.g. in PowerShell: `@' ... '@ | mcp-code-mode -`) or keep `-e` single-line.*
+*Shell note: examples below use POSIX single quotes; on Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and adds ~100 ms overhead — pipe multiline snippets via `stdin` (`-`, e.g. in PowerShell: `@' ... '@ | mcp-code-mode -`), or invoke `node` directly using `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node "<npm-root>/@sontoriyama/mcp-code-mode/src/run.mjs"`).*
 
 ```bash
 # 1. Batch async work with mapBounded (use --always-spill to persist small outputs for spill.read())
@@ -126,20 +128,25 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 
 > **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
-**Output envelope:** every run writes a valid JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
+**Output envelope:** every run writes a valid JSON envelope to `stdout`, including `stats: { toolCalls, turnsSaved, durationMs }` (plus cumulative `stats.session: { runs, toolCalls, turnsSaved }` in `--serve-mcp` mode). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message, stack? }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`, and `stack` is opt-in via `--include-stack`, `CODEMODE_INCLUDE_STACK=1`, or `run_code({ includeStack: true })`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
 
 ```json
 {
   "ok": true,
-  "version": "0.9.6",
+  "version": "0.10.0",
   "program": "inline",
-  "startedAt": "2026-12-07T21:00:00.000Z",
-  "finishedAt": "2026-12-07T21:00:00.002Z",
+  "startedAt": "2026-12-09T21:00:00.000Z",
+  "finishedAt": "2026-12-09T21:00:00.002Z",
   "logs": [],
   "result": [
     { "id": 2, "tag": "b" },
     { "id": 4, "tag": "b" }
-  ]
+  ],
+  "stats": {
+    "toolCalls": 4,
+    "turnsSaved": 3,
+    "durationMs": 2
+  }
 }
 ```
 

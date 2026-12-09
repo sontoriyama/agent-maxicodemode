@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-09
+
+Milestone release adding zero-dependency **Streamable HTTP + legacy HTTP/SSE** MCP client support, opt-in `error.stack` debugging, per-run and session `stats` counters (`toolCalls`, `turnsSaved`), semantic `skill_version` drift checks with non-blocking `--doctor` defaults, a realistic 42-tool GitHub+Filesystem benchmark with optional provider `count_tokens` measurement, and Windows direct-`node` entrypoint reporting.
+
+### Added
+
+- **Zero-dependency HTTP/SSE MCP client (`src/mcp-http-client.mjs`, `src/mcp-client.mjs`, `src/doctor.mjs`):** Added `McpHttpClient` using Node's built-in `fetch` supporting Streamable HTTP (`application/json` and `text/event-stream` responses, `Mcp-Session-Id`, `MCP-Protocol-Version`, `DELETE` cleanup) and automatic fallback to legacy HTTP+SSE (`event: endpoint` + `POST`). Configure via `.mcp.json` (`{ "url": "https://...", "headers": {...}, "transport": "auto"|"http"|"sse" }`) or inline CLI `--mcp "alias=https://..."`. `--doctor --mcp-config` now validates HTTP/SSE entries alongside stdio binaries.
+- **Opt-in `error.stack` (`src/executor.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** Added `--include-stack`, `CODEMODE_INCLUDE_STACK=1`, and MCP `run_code({ includeStack: true })` to include capped `error.stack` (max 4,000 chars) in runtime, `--validate`, and serialization error envelopes (off by default to keep envelopes compact and avoid leaking host paths).
+- **Visible savings counters in envelopes (`src/executor.mjs`, `src/tools.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** Every execution envelope now includes `stats: { toolCalls, turnsSaved, durationMs }`, and `--serve-mcp` additionally tracks cumulative `stats.session: { runs, toolCalls, turnsSaved }` across `run_code` calls.
+- **Semantic skill versioning (`skill_version`) & Windows direct entrypoint (`src/doctor.mjs`, `SKILL.md`, `skills/*/SKILL.md`):** Added `skill_version: "2"` frontmatter to all packaged skills; `--doctor` treats matching `skill_version` as `status: "ok"` (recording informational `contentDrift: true` when hashes differ) so doc-only releases no longer cause skill churn. `--doctor` also emits `entrypoint: { node, script, directCommand }` so Windows users can bypass npm `.cmd` shim overhead (~100 ms) and multiline `-e` truncation.
+- **Real-world 42-tool GitHub+Filesystem benchmark & provider token measurement (`test/fixtures/real-catalog-mcp-server.mjs`, `bench/benchmark.mjs`):** Added an authentic 42-tool GitHub MCP + Filesystem MCP catalog fixture (21.9 KB wire JSON -> 2.1 KB / -91% with `--catalog-limit 0`) and optional `--provider anthropic|gemini` support for exact provider `count_tokens` measurements.
+
+### Changed
+
+- **Non-blocking `--doctor` default for auto-discovered skills (`src/doctor.mjs`, `src/run.mjs`):** Changed default `--skills` policy from `error` to `warn` when `--skill-path` is not explicitly specified, preventing unrelated harness skills from failing CI with exit `1`. Passing `--skill-path <file>` still defaults to `error` for that explicit file, and `--skills error` preserves strict multi-harness checking.
+
 ## [0.9.6] - 2026-12-09
 
 UX & CI ergonomics polish release making `--always-spill` surface `spill.path` directly in the JSON envelope, preserving `error.name` across runtime/validation/bounded error envelopes, and clarifying ESM vs. inline program scope across packaged skills and docs.

@@ -21,6 +21,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  parseIncludeStackEnv,
   parseMaxChars,
   resolveOutDirConfig,
   safeJsonStringify,
@@ -96,10 +97,12 @@ export function parseCliArgs(argv, env = process.env) {
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
+    includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
     skillTarget: 'default',
     skillPath: null,
-    skillsPolicy: 'error',
+    skillsPolicy: 'warn',
+    skillsPolicyExplicit: false,
     force: false,
     allowTools: null,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
@@ -148,6 +151,8 @@ export function parseCliArgs(argv, env = process.env) {
       opts.deprecatedNoDefaultPlugins = true;
     } else if (arg === '--always-spill') {
       opts.alwaysSpill = true;
+    } else if (arg === '--include-stack') {
+      opts.includeStack = true;
     } else if (arg === '--validate' || arg === '--dry-run') {
       opts.validate = true;
     } else if (arg === '--serve-mcp') {
@@ -218,12 +223,14 @@ export function parseCliArgs(argv, env = process.env) {
         throw new Error(`invalid --skills policy: ${policy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
       }
       opts.skillsPolicy = policy;
+      opts.skillsPolicyExplicit = true;
     } else if (arg.startsWith('--skills=')) {
       const policy = arg.slice('--skills='.length);
       if (!VALID_SKILLS_POLICIES.includes(policy)) {
         throw new Error(`invalid --skills policy: ${policy} (supported: ${VALID_SKILLS_POLICIES.join(', ')})`);
       }
       opts.skillsPolicy = policy;
+      opts.skillsPolicyExplicit = true;
     } else if (arg === '--force') {
       opts.force = true;
     } else if (arg === '--version' || arg === '-v') {
@@ -358,13 +365,13 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--validate|--dry-run]',
-    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd args"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill] [--include-stack]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <error|warn|off>]',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|off>]',
     `  mcp-code-mode --install-skill <${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
@@ -451,12 +458,15 @@ async function main() {
   }
 
   if (opts.mode === 'doctor') {
+    const effectiveSkillsPolicy = opts.skillsPolicyExplicit
+      ? opts.skillsPolicy
+      : (opts.skillPath ? 'error' : 'warn');
     const report = runDoctor({
       version: VERSION,
       outDir: resolveOutDirConfig(),
       mcpConfigPath: opts.mcpConfigPath,
       skillPath: opts.skillPath,
-      skillsPolicy: opts.skillsPolicy,
+      skillsPolicy: effectiveSkillsPolicy,
     });
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
@@ -510,6 +520,7 @@ async function main() {
       programPath: opts.programPath,
       emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
       sourceError,
+      includeStack: opts.includeStack,
     });
     const envelope = {
       ok: check.ok,
@@ -542,6 +553,7 @@ async function main() {
       mcpBridge,
       outDir: resolveOutDirConfig(),
       alwaysSpill: opts.alwaysSpill,
+      includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
       catalogLimit: opts.catalogLimit,
@@ -637,7 +649,12 @@ async function main() {
   };
 
   const cliController = new AbortController();
-  const scopedRegistry = createScopedTools(registry, { signal: cliController.signal, isAllowed });
+  let cliToolCalls = 0;
+  const scopedRegistry = createScopedTools(registry, {
+    signal: cliController.signal,
+    isAllowed,
+    onToolCall: () => { cliToolCalls += 1; },
+  });
   const runUnavailable = new Set();
   const cliListTools = async (filter) => {
     const staticTools = registry.describe(filter);
@@ -657,6 +674,7 @@ async function main() {
     if (!isAllowed(toolName)) {
       throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
     }
+    cliToolCalls += 1;
     return registry.call(toolName, input ?? {}, {
       ...(callOpts ?? {}),
       signal: mergeSignals(cliController.signal, callOpts?.signal),
@@ -681,6 +699,7 @@ async function main() {
         spill: createSpillHelper(outConfig),
         outDir: outConfig,
         alwaysSpill: opts.alwaysSpill,
+        includeStack: opts.includeStack,
         label: programLabel,
         spillStem,
         version: VERSION,
@@ -690,6 +709,7 @@ async function main() {
         listTools: cliListTools,
         callTool: cliCallTool,
         getUnavailable: () => [...runUnavailable],
+        getToolCallCount: () => cliToolCalls,
         isolateProcess: true,
         emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
         sourceError,
