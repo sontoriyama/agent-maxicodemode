@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -328,5 +328,137 @@ test('release hygiene: README envelope version matches package.json and skills d
   for (const target of ['default', 'commandcode', 'antigravity', 'pig']) {
     const content = renderSkill(target);
     assert.match(content, /export default async function run/, `skill "${target}" must document ESM export default async function run`);
+  }
+});
+
+test('--always-spill includes additive spill.path in non-truncated envelopes and handles borderline maxChars', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-always-spill-'));
+  const realDir = realpathSync(dir);
+  try {
+    const res = await runCli(['--always-spill', '-e', 'return { n: 42 };'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(res.code, EXIT_CODES.OK, res.stderr);
+    const json = JSON.parse(res.stdout);
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.result, { n: 42 });
+    assert.equal(json.truncated, undefined);
+    assert.equal(typeof json.spill?.path, 'string');
+    assert.ok(json.spill.path.startsWith(realDir), `expected spill.path under ${realDir}, got ${json.spill.path}`);
+    assert.match(res.stderr, /full output:/);
+
+    const onDisk = JSON.parse(readFileSync(json.spill.path, 'utf8'));
+    assert.equal(onDisk.spill?.path, json.spill.path);
+    assert.deepEqual(onDisk.result, { n: 42 });
+
+    // Follow-up spill.read() using the envelope's spill.path works directly.
+    const followUp = await runCli(
+      ['-e', 'return spill.read(args.p).result;', JSON.stringify({ p: json.spill.path })],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    assert.equal(followUp.code, EXIT_CODES.OK, followUp.stderr);
+    assert.deepEqual(JSON.parse(followUp.stdout).result, { n: 42 });
+
+    // Borderline maxChars: measure baseline without --always-spill, then set maxChars just above it so
+    // adding spill.path deterministically triggers the non-truncated -> truncated transition.
+    const payloadCode = 'return "x".repeat(400);';
+    const baseline = await runCli(['-e', payloadCode], { CODEMODE_OUT_DIR: dir });
+    assert.equal(baseline.code, EXIT_CODES.OK, baseline.stderr);
+    const baseLen = baseline.stdout.trim().length;
+    const limit = baseLen + 10;
+
+    const noSpillAtLimit = await runCli(
+      ['-e', payloadCode],
+      { CODEMODE_OUT_DIR: dir, CODEMODE_MAX_OUTPUT_CHARS: String(limit) },
+    );
+    assert.equal(noSpillAtLimit.code, EXIT_CODES.OK, noSpillAtLimit.stderr);
+    assert.equal(JSON.parse(noSpillAtLimit.stdout).truncated, undefined);
+
+    const borderline = await runCli(
+      ['--always-spill', '-e', payloadCode],
+      { CODEMODE_OUT_DIR: dir, CODEMODE_MAX_OUTPUT_CHARS: String(limit) },
+    );
+    assert.equal(borderline.code, EXIT_CODES.OK, borderline.stderr);
+    const boundedJson = JSON.parse(borderline.stdout);
+    assert.equal(boundedJson.ok, true);
+    assert.equal(boundedJson.truncated, true);
+    assert.equal(typeof boundedJson.spill?.path, 'string');
+    assert.ok(borderline.stdout.trim().length <= limit);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('error envelopes include additive error.name for Error instances (runtime, validate, bounded) and omit for primitives', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-error-name-'));
+  try {
+    // 1. ReferenceError
+    const refRes = await runCli(['-e', 'return missingVar + 1;']);
+    assert.equal(refRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const refJson = JSON.parse(refRes.stdout);
+    assert.equal(refJson.error.kind, 'exception');
+    assert.equal(refJson.error.name, 'ReferenceError');
+
+    // 2. TypeError
+    const typeRes = await runCli(['-e', 'const x = null; return x.foo;']);
+    assert.equal(typeRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const typeJson = JSON.parse(typeRes.stdout);
+    assert.equal(typeJson.error.kind, 'exception');
+    assert.equal(typeJson.error.name, 'TypeError');
+
+    // 3. SyntaxError via --validate
+    const synRes = await runCli(['--validate', '-e', 'const = ;']);
+    assert.equal(synRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const synJson = JSON.parse(synRes.stdout);
+    assert.equal(synJson.error.kind, 'syntax');
+    assert.equal(synJson.error.name, 'SyntaxError');
+
+    // 4. ProcessExitBlockedError
+    const exitRes = await runCli(['-e', 'process.exit(0);']);
+    assert.equal(exitRes.code, EXIT_CODES.EXIT_BLOCKED);
+    const exitJson = JSON.parse(exitRes.stdout);
+    assert.equal(exitJson.error.kind, 'process-exit');
+    assert.equal(exitJson.error.name, 'ProcessExitBlockedError');
+
+    // 5. ExecutionTimeoutError
+    const timeoutRes = await runCli(['--timeout-ms', '80', '-e', 'await new Promise(() => {});']);
+    assert.equal(timeoutRes.code, EXIT_CODES.TIMEOUT);
+    const timeoutJson = JSON.parse(timeoutRes.stdout);
+    assert.equal(timeoutJson.error.kind, 'timeout');
+    assert.equal(timeoutJson.error.name, 'ExecutionTimeoutError');
+
+    // 6. ToolCallError
+    const toolRes = await runCli(['--allow-tools', '', '-e', 'return await callTool("gh.searchPRs", {});']);
+    assert.equal(toolRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const toolJson = JSON.parse(toolRes.stdout);
+    assert.equal(toolJson.error.kind, 'tool-call');
+    assert.equal(toolJson.error.name, 'ToolCallError');
+
+    // 7. Bounded/truncated error envelope preserves error.name
+    const bigErrRes = await runCli(
+      ['-e', 'throw new RangeError("R".repeat(800));'],
+      { CODEMODE_OUT_DIR: dir, CODEMODE_MAX_OUTPUT_CHARS: '500' },
+    );
+    assert.equal(bigErrRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const bigErrJson = JSON.parse(bigErrRes.stdout);
+    assert.equal(bigErrJson.truncated, true);
+    assert.equal(bigErrJson.error.kind, 'exception');
+    assert.equal(bigErrJson.error.name, 'RangeError');
+
+    // 8. Serialization error fallback preserves error.name
+    const serRes = await runCli(['-e', 'return { toJSON() { throw new TypeError("bad-json"); } };']);
+    assert.equal(serRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const serJson = JSON.parse(serRes.stdout);
+    assert.equal(serJson.error.kind, 'serialization');
+    assert.equal(serJson.error.name, 'TypeError');
+    assert.match(serJson.error.message, /bad-json/);
+
+    // 9. Thrown non-Error value omits error.name
+    const primRes = await runCli(['-e', 'throw "plain-string-error";']);
+    assert.equal(primRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const primJson = JSON.parse(primRes.stdout);
+    assert.equal(primJson.error.kind, 'exception');
+    assert.equal(primJson.error.name, undefined);
+    assert.equal(primJson.error.message, 'plain-string-error');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

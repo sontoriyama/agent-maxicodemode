@@ -51,6 +51,9 @@ Requires Node.js >= 20. Zero npm dependencies.
 # Install globally (recommended — ~140 ms cold start inside MCP hosts)
 npm install -g @sontoriyama/mcp-code-mode
 
+# Pin an exact version for deterministic CI / MCP host setups
+npm install -g @sontoriyama/mcp-code-mode@0.9.6
+
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
 
@@ -82,7 +85,7 @@ Move your upstream stdio MCP servers into one file (see [`examples/upstreams.exa
 **Claude Code:**
 
 ```bash
-claude mcp add codemode -- mcp-code-mode --serve-mcp --mcp-config /absolute/path/to/upstreams.json
+claude mcp add codemode -- mcp-code-mode --serve-mcp --catalog-limit 0 --mcp-config /absolute/path/to/upstreams.json
 ```
 
 See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, zero-install `npx` variants, Windows path tips, and `--allow-tools` hardening.
@@ -123,12 +126,12 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 
 > **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
-**Output envelope:** every run writes a valid JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` (or `--always-spill` is passed), the full JSON is spilled to disk (`0600`) and named on `stderr`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
+**Output envelope:** every run writes a valid JSON envelope to `stdout`. When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
 
 ```json
 {
   "ok": true,
-  "version": "0.9.5",
+  "version": "0.9.6",
   "program": "inline",
   "startedAt": "2026-12-07T21:00:00.000Z",
   "finishedAt": "2026-12-07T21:00:00.002Z",
@@ -209,14 +212,14 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 
 ### CLI Modes, Flags & Environment Variables
 
-- `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `run({ tools, args, mapBounded, spill, listTools, callTool })` or a default function (supports relative `./` imports).
-- `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson`, `spill`, `await listTools()`, `await callTool()` in scope).
+- `<program.mjs> [jsonArgs]`: execute a local ESM module exporting `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`; helpers are passed in the argument object, not as globals; supports relative `./` imports).
+- `--code <js>` / `-e <js>`: execute inline async JS body (`tools`, `args`, `mapBounded`, `execTool`, `execJson`, `spill`, `await listTools()`, `await callTool()` injected into scope).
 - `-` / `--stdin`: read inline JS body or ESM `export async function run` module from `stdin` (ESM snippets via `data:` URL do not support relative `./` imports; use `<program.mjs>` for local imports).
 - `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config.
 - `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
-- `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS`.
+- `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS` (includes `spill.path` in the JSON envelope).
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
 - `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable?, hint? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When zero tools are returned and no tool sources are configured, includes an additive `hint` field.
 - `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <error|warn|off>]`: fast, read-only local diagnostic (< 50 ms, never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution, and SHA-256 skill drift against installed skills (`ok` / `outdated` / `missing` / `unreadable`, with exact `fix` commands and `blocking` flags). Use `--skills warn` (or `--skills off`) to prevent stale skills from other harnesses from failing CI health checks; passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.

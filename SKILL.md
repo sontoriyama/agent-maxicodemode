@@ -47,8 +47,9 @@ mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me",
 mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
-Program scope: `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, `await callTool(name, args, opts)`.
-Program modes: `-e` and `stdin` (`-`) run an async JS body in strict mode (top-level `return` works; declare variables with `const`/`let`). File programs (`<program.mjs>`) — and `-e`/`stdin` snippets using `import`/`export` — run as ESM modules and must export `export default async function run({ tools, args, ... })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
+Program modes & scope:
+- **Inline / stdin body (`-e`, `-`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **File / ESM module (`<program.mjs>`, or `-e`/`stdin` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
 ## Hosts with MCP support
 

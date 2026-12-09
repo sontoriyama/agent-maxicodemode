@@ -110,6 +110,7 @@ function summarizeErrorForBoundedEnvelope(error) {
     : String(error.message ?? '');
   return {
     kind: typeof error.kind === 'string' ? error.kind.slice(0, 64) : 'exception',
+    ...(typeof error.name === 'string' && error.name ? { name: error.name.slice(0, 64) } : {}),
     ...(typeof error.toolName === 'string' ? { toolName: error.toolName.slice(0, MAX_BOUNDED_TOOL_NAME_CHARS) } : {}),
     message,
   };
@@ -130,6 +131,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
   const errorSummary = outcome.ok ? undefined : summarizeErrorForBoundedEnvelope(envelope.error);
   const bareError = outcome.ok ? undefined : {
     kind: errorSummary?.kind ?? 'exception',
+    ...(errorSummary?.name ? { name: errorSummary.name } : {}),
     ...(errorSummary?.toolName ? { toolName: errorSummary.toolName } : {}),
     message: 'Error truncated; see spill.path',
   };
@@ -275,18 +277,22 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
   return appendHint(normalized, hints.join('; '));
 }
 
+function safeErrorName(err, fallback = 'Error') {
+  return typeof err?.name === 'string' && err.name ? err.name : fallback;
+}
+
 export function normalizeError(err) {
   if (err instanceof ToolCallError) {
-    return { kind: 'tool-call', toolName: err.toolName, message: err.message };
+    return { kind: 'tool-call', name: safeErrorName(err, 'ToolCallError'), toolName: err.toolName, message: err.message };
   }
   if (err instanceof ProcessExitBlockedError) {
-    return { kind: 'process-exit', exitCode: err.exitCode, message: err.message };
+    return { kind: 'process-exit', name: safeErrorName(err, 'ProcessExitBlockedError'), exitCode: err.exitCode, message: err.message };
   }
   if (err instanceof ExecutionTimeoutError) {
-    return { kind: 'timeout', timeoutMs: err.timeoutMs, message: err.message };
+    return { kind: 'timeout', name: safeErrorName(err, 'ExecutionTimeoutError'), timeoutMs: err.timeoutMs, message: err.message };
   }
   if (err instanceof Error) {
-    return { kind: 'exception', message: err.message };
+    return { kind: 'exception', name: safeErrorName(err, 'Error'), message: err.message };
   }
   return { kind: 'exception', message: formatLogPart(err) };
 }
@@ -489,7 +495,7 @@ export function validateProgram({
     }
   } catch (err) {
     const baseError = err instanceof SyntaxError
-      ? { kind: 'syntax', message: err.message }
+      ? { kind: 'syntax', name: safeErrorName(err, 'SyntaxError'), message: err.message }
       : normalizeError(err);
     return {
       ok: false,
@@ -789,7 +795,11 @@ export async function executeProgram({
         startedAt,
         finishedAt,
         logs,
-        error: { kind: 'serialization', message: e instanceof Error ? e.message : String(e) },
+        error: {
+          kind: 'serialization',
+          ...(e instanceof Error ? { name: safeErrorName(e, 'Error') } : {}),
+          message: e instanceof Error ? e.message : String(e),
+        },
         ...(timedOut ? { timedOut: true } : {}),
         ...(unavailable.length > 0 ? { unavailable } : {}),
         ...(spillPath ? { spill: { path: spillPath } } : {}),
@@ -798,9 +808,10 @@ export async function executeProgram({
     }
   };
 
-  let serialized = serialize(null);
-  const truncated = serialized.text.length > maxChars;
-  const shouldSpill = truncated || Boolean(alwaysSpill);
+  const forceSpill = Boolean(alwaysSpill);
+  let serialized = forceSpill ? null : serialize(null);
+  let truncated = serialized ? serialized.text.length > maxChars : false;
+  const shouldSpill = forceSpill || truncated;
 
   let outPath = null;
   let spillError = null;
@@ -808,9 +819,8 @@ export async function executeProgram({
     try {
       const realOutDir = ensureOutDir(outConfig);
       outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
-      if (truncated) {
-        serialized = serialize(outPath);
-      }
+      serialized = serialize(outPath);
+      truncated = serialized.text.length > maxChars;
       writeFileSync(outPath, serialized.text, { mode: 0o600, flag: 'wx' });
       try {
         pruneSpillDir(outConfig, { keepPath: outPath });
@@ -823,6 +833,7 @@ export async function executeProgram({
       log(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);
       outPath = null;
       serialized = serialize(null);
+      truncated = serialized.text.length > maxChars;
     }
   }
 

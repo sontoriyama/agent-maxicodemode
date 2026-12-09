@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.6] - 2026-12-09
+
+UX & CI ergonomics polish release making `--always-spill` surface `spill.path` directly in the JSON envelope, preserving `error.name` across runtime/validation/bounded error envelopes, and clarifying ESM vs. inline program scope across packaged skills and docs.
+
+### Added
+
+- **Additive `spill.path` on `--always-spill` (`src/executor.mjs`, `test/v093.test.mjs`):** Non-truncated `--always-spill` runs now populate `envelope.spill.path` in the emitted JSON envelope (matching the file written to disk) rather than reporting the path only on `stderr`, and re-evaluate `truncated` if adding `spill.path` crosses `CODEMODE_MAX_OUTPUT_CHARS`.
+- **Additive `error.name` in error envelopes (`src/executor.mjs`, `test/v093.test.mjs`):** Preserved JS `Error` class names (`ReferenceError`, `TypeError`, `SyntaxError`, `ToolCallError`, `ProcessExitBlockedError`, `ExecutionTimeoutError`, etc.) in `error.name` across runtime errors, `--validate` syntax errors, serialization fallbacks, and bounded/truncated error envelopes (omitted for thrown non-`Error` values).
+
+### Documentation
+
+- **Clarified ESM vs. inline program scope (`SKILL.md`, `skills/antigravity/SKILL.md`, `skills/commandcode/SKILL.md`, `README.md`):** Explicitly separated `-e`/`stdin` injected locals from `<program.mjs>` / ESM module `run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` destructured arguments (not globals).
+- **Install & Windows guidance (`README.md`, `docs/recipes.md`):** Added version-pinning install example, `--catalog-limit 0` in the Claude Code setup command, and a Windows high-concurrency `0xC0000142` / `spawn UNKNOWN` troubleshooting note.
+
 ## [0.9.5] - 2026-12-09
 
 Focused maintenance release refining strict-mode and ESM error hint heuristics, aligning `engines.node` with `--test-concurrency=2`, and expanding hint/validation regression coverage.
