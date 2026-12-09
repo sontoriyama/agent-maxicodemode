@@ -12,7 +12,7 @@ import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs'
 export { createScopedTools, makeAllowMatcher };
 
 const MODERN_VERSION = '2026-07-28';
-const LEGACY_VERSIONS = ['2025-11-25', '2024-11-05'];
+const LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 export const DEFAULT_CATALOG_LIMIT_CHARS = 6000;
 export const MAX_CATALOG_LIMIT_CHARS = 1_000_000;

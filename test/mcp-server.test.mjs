@@ -125,7 +125,7 @@ test('serve-mcp exposes dual-era discovery and rejects era-less or version-less 
   const srv = startServer();
   try {
     const discover = await srv.call('server/discover', { _meta: meta() }).promise;
-    assert.deepEqual(discover.result.supportedVersions, ['2026-07-28', '2025-11-25', '2024-11-05']);
+    assert.deepEqual(discover.result.supportedVersions, ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']);
     assert.equal(discover.result.capabilities.tools !== undefined, true);
     assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'mcp-code-mode');
     assert.match(discover.result.instructions, /run_code/);
@@ -197,6 +197,29 @@ test('legacy initialize echoes the requested version and keeps the connection us
     assert.equal(envelope.ok, true);
     assert.deepEqual(envelope.logs, ['legacy']);
     assert.equal(envelope.result, 42);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('legacy initialize echoes each supported legacy protocol version and falls back to 2025-11-25 for unknown versions', async () => {
+  const srv = startServer();
+  try {
+    for (const requested of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']) {
+      const init = await srv.call('initialize', {
+        protocolVersion: requested,
+        capabilities: {},
+        clientInfo: { name: 'legacy-client', version: '0.0.0' },
+      }).promise;
+      assert.equal(init.result.protocolVersion, requested);
+    }
+
+    const fallback = await srv.call('initialize', {
+      protocolVersion: '2099-01-01',
+      capabilities: {},
+      clientInfo: { name: 'future-client', version: '0.0.0' },
+    }).promise;
+    assert.equal(fallback.result.protocolVersion, '2025-11-25');
   } finally {
     await srv.close();
   }

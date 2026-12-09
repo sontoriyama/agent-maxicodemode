@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.3] - 2026-12-09
+
+Patch release broadening legacy MCP protocol version negotiation for strict older SDK hosts and aligning README/package metadata with dual Node.js + Bun support.
+
+### Fixed
+
+- **Legacy MCP version negotiation (`src/mcp-server.mjs`, `src/mcp-client.mjs`, `src/mcp-http-client.mjs`, `test/mcp-server.test.mjs`):** Added `2025-06-18` and `2025-03-26` to `LEGACY_VERSIONS` in `--serve-mcp` so `initialize` echoes the client's requested version instead of replying with `2025-11-25` (which strict older SDKs may reject), aligned `LEGACY_FALLBACK_VERSIONS` in both stdio and HTTP/SSE clients, and added per-version echo + unknown-version fallback tests.
+
+### Documentation
+
+- **Dual-runtime & release metadata (`README.md`, `package.json`):** Highlighted Bun compatibility alongside Node.js (`>= 20`) in the README header, badges, Install section, and `package.json` description/keywords; updated the tarball size badge (`~100 kB`), pinned install version (`0.10.3`), example envelope version (`0.10.3`), and supported legacy MCP versions list.
+
 ## [0.10.2] - 2026-12-09
 
 Patch release adding full dual-runtime compatibility for **Bun** alongside Node.js (>=20.10.0) with CI coverage on Ubuntu and Windows.

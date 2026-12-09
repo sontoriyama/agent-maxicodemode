@@ -2,12 +2,13 @@
 
 [![CI](https://github.com/sontoriyama/mcp-code-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/sontoriyama/mcp-code-mode/actions)
 ![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933)
+![Bun compatible](https://img.shields.io/badge/bun-compatible-fbf0df)
 ![Dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)
-![Size: ~93 kB tarball](https://img.shields.io/badge/tarball-~93_kB-informational)
+![Size: ~100 kB tarball](https://img.shields.io/badge/tarball-~100_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Zero-dependency MCP Code Mode bridge (stdio + Streamable HTTP/SSE) to cut tool bloat and context tokens (local runner, NOT a security sandbox).**  
-Batch N stdio/HTTP/SSE MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream MCP servers (local stdio or remote HTTP/SSE) into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure Node.js (`>= 20`) ESM, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
+Batch N stdio/HTTP/SSE MCP or CLI calls into 1 shell turn with bounded stdout and lossless disk spill, or collapse dozens of upstream MCP servers (local stdio or remote HTTP/SSE) into 2–3 static tools (`run_code`, `read_spill`, and `list_tools` on demand) via `--serve-mcp`. Pure ESM for Node.js (`>= 20`) and Bun, ~140 ms direct `node` cold start (~240 ms via npm shim in Windows PowerShell), Windows + POSIX stdio process-tree cleanup, no Docker, no daemon, no cloud sandbox.
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
@@ -15,7 +16,7 @@ Batch N stdio/HTTP/SSE MCP or CLI calls into 1 shell turn with bounded stdout an
 >
 > **When NOT to use it:** If your harness already has a built-in native Code Mode runtime enabled with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts across harnesses, use its built-in tool. (If `codemode` is off — the PiG 1.7 default, or disabled via `-builtin:codemode` — this runner still works as a drop-in CLI and stdio MCP bridge.) Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
 >
-> **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24).
+> **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24, plus Bun on Ubuntu and Windows).
 
 ## Measured Savings (`npm run bench`)
 
@@ -47,14 +48,14 @@ mcp-code-mode --mcp-config .mcp.json -e '
 
 ## Install
 
-Requires Node.js >= 20. Zero npm dependencies.
+Requires Node.js >= 20 or Bun. Zero npm dependencies.
 
 ```bash
 # Install globally (recommended — ~140 ms cold start inside MCP hosts)
 npm install -g @sontoriyama/mcp-code-mode
 
 # Pin an exact version for deterministic CI / MCP host setups
-npm install -g @sontoriyama/mcp-code-mode@0.10.0
+npm install -g @sontoriyama/mcp-code-mode@0.10.3
 
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
@@ -133,7 +134,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.10.2",
+  "version": "0.10.3",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -199,7 +200,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 
 **What the runner provides:**
 
-- **Dual-era stdio MCP server (`--serve-mcp`):** Exposes `run_code` and `read_spill` (plus `list_tools` only when the upstream catalog exceeds the ~6 KB embedded budget). Supports modern stateless `2026-07-28` (`_meta` + `server/discover`) and legacy `initialize` (`2025-11-25`) clients over NDJSON JSON-RPC 2.0.
+- **Dual-era stdio MCP server (`--serve-mcp`):** Exposes `run_code` and `read_spill` (plus `list_tools` only when the upstream catalog exceeds the ~6 KB embedded budget). Supports modern stateless `2026-07-28` (`_meta` + `server/discover`) and legacy `initialize` (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) clients over NDJSON JSON-RPC 2.0.
 - **Zero-dep stdio MCP bridge (`--mcp-config` / `--mcp`):** Reads standard `mcpServers` configs (`claude_desktop_config.json`, `.mcp.json`), lazy-spawns servers only when touched via `Proxy`, compacts JSON Schemas in `--list-tools`, handles bidirectional JSON-RPC 2.0 (`ping`), tolerates dirty stdout, wires `notifications/cancelled` to `AbortSignal`, and cleans up process trees on exit (POSIX process groups + Windows `taskkill /T /F` + `.cmd`/`.bat` shim support).
 - **No temp files for the program:** Run one-shot scripts inline (`-e` / `--code`) or via `stdin` (`-`, capped by `CODEMODE_MAX_STDIN_BYTES`, default `1 MiB`). `mapBounded(items, concurrency, fn)` is injected automatically (`1..16` concurrency clamp + shared `AbortSignal`).
 - **Bounded stdout + lossless spill + `spill.read()`:** Oversized outputs (or `--always-spill` runs) spill full valid JSON (`0o600`, `wx`) to an isolated per-CWD temp directory (`0o700` on POSIX, verified via `lstatSync`). Oversized runs emit a compact valid-JSON envelope pointing to `spill.path` (falling back to head+tail truncation only if spilling failed or `maxChars` is too tiny for the minimal envelope), so `jq`/CI pipelines never break and follow-up turns can filter (`spill.read(nameOrPath?: string)`) or page (`spill.read({ name?, path?, offset?, maxChars? })` / MCP `read_spill`) without re-running tools.
