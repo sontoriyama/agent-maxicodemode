@@ -133,7 +133,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.10.1",
+  "version": "0.10.2",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",

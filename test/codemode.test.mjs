@@ -1113,7 +1113,7 @@ test('execTool and execJson fail with clear signature ToolCallError on invalid a
   );
 
   const out = await execTool('test.node', process.execPath, ['-v'], null);
-  assert.match(out.trim(), /^v\d+\./);
+  assert.match(out.trim(), /^v?\d+\./);
 });
 
 test('mapBounded propagates parent signal abort to worker signals and stops scheduling', async () => {
@@ -1148,11 +1148,14 @@ test('mapBounded propagates parent signal abort to worker signals and stops sche
   assert.equal(ran, false);
 });
 
-test('executeProgram timeout aborts mapBounded and terminates execTool children without orphans', async () => {
+test('executeProgram timeout aborts mapBounded and terminates execTool children without orphans', { timeout: 20000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-timeout-orphan-'));
   const markerA = join(dir, 'orphan-a.txt');
   const markerB = join(dir, 'orphan-b.txt');
-  const childScript = 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 1200);';
+  // Keep child delay well above worst-case Windows CreateProcessW spawn stalls
+  // (up to ~2s under Bun when spawning two children back-to-back) so child A
+  // cannot finish before child B finishes spawning and the 300ms timer fires.
+  const childScript = 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 3500);';
 
   try {
     const outcome = await executeProgram({
@@ -1184,8 +1187,8 @@ test('executeProgram timeout aborts mapBounded and terminates execTool children 
     assert.equal(directOutcome.ok, false);
     assert.match(directOutcome.envelope.error.message, /timed out after 300ms/);
 
-    // Wait past the child's 1200ms timer to prove no orphan process survived.
-    await new Promise((r) => setTimeout(r, 1500));
+    // Wait past the child's 3500ms timer to prove no orphan process survived.
+    await new Promise((r) => setTimeout(r, 3800));
     assert.equal(existsSync(markerA), false, 'mapBounded child A should not survive timeout');
     assert.equal(existsSync(markerB), false, 'mapBounded child B should not survive timeout');
     assert.equal(existsSync(markerDirect), false, 'direct execTool child should not survive timeout');
@@ -1545,10 +1548,10 @@ test('CLI E2E harness invariant: stdout is always valid JSON and exit codes foll
   });
 
   try {
-    // 1. console.info/debug/dir/trace + process.stdout.write must not corrupt JSON stdout
+    // 1. console.info/debug/dir/trace/table/assert + process.stdout.write must not corrupt JSON stdout
     const noisy = await runCli([
       '-e',
-      "console.info('INFO-LINE'); console.debug('DEBUG-LINE'); console.dir({ a: 1 }); console.trace('TRACE-STDERR'); process.stdout.write('RAW-STDOUT'); return 42;",
+      "console.info('INFO-LINE'); console.debug('DEBUG-LINE'); console.dir({ a: 1 }); console.trace('TRACE-STDERR'); console.table([{ k: 1 }]); console.assert(false, 'ASSERT-FAIL'); process.stdout.write('RAW-STDOUT'); return 42;",
     ]);
     assert.equal(noisy.code, EXIT_CODES.OK);
     const noisyEnv = JSON.parse(noisy.stdout);

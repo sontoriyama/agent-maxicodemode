@@ -42,13 +42,19 @@ test('disabled built-in plugin and mcp access emit actionable hints while preser
     keys: ['describe', 'call'],
   });
 
-  // Direct property access on disabled tools.gh gives a TypeError enriched with Hint.
+  // Direct property access on disabled tools.gh gives a TypeError enriched with Hint (dot and single-quoted bracket).
   const ghErr = await runCli(['-e', 'return await tools.gh.searchPRs({})'], { CODEMODE_PLUGINS: '' });
   assert.equal(ghErr.code, EXIT_CODES.PROGRAM_ERROR);
   const ghJson = JSON.parse(ghErr.stdout);
   assert.equal(ghJson.ok, false);
-  assert.match(ghJson.error.message, /Cannot read properties of undefined/);
+  assert.match(ghJson.error.message, /Cannot read properties of undefined|undefined is not an object/);
   assert.match(ghJson.error.message, /Hint:.*built-in plugin "gh" is disabled; pass --plugins gh/);
+
+  const ghBracketErr = await runCli(['-e', "return await tools.gh['searchPRs']({})"], { CODEMODE_PLUGINS: '' });
+  assert.equal(ghBracketErr.code, EXIT_CODES.PROGRAM_ERROR);
+  const ghBracketJson = JSON.parse(ghBracketErr.stdout);
+  assert.equal(ghBracketJson.ok, false);
+  assert.match(ghBracketJson.error.message, /Hint:.*built-in plugin "gh" is disabled; pass --plugins gh/);
 
   // Direct property access on unconfigured tools.mcp gives an MCP hint.
   const mcpErr = await runCli(['-e', 'return await tools.mcp.mock.echo({})'], { CODEMODE_PLUGINS: '' });
@@ -288,7 +294,7 @@ test('file and ESM module Illegal return statement emit actionable export defaul
     assert.equal(runRes.code, EXIT_CODES.PROGRAM_ERROR);
     const runJson = JSON.parse(runRes.stdout);
     assert.equal(runJson.ok, false);
-    assert.match(runJson.error.message, /Illegal return statement/i);
+    assert.match(runJson.error.message, /Illegal return statement|Return statements are only valid inside functions/i);
     assert.match(runJson.error.message, /Hint: file programs are ESM modules; export "export default async function run/);
 
     const valRes = await runCli(['--validate', badFile]);
@@ -303,7 +309,7 @@ test('file and ESM module Illegal return statement emit actionable export defaul
     assert.equal(inlineEsmRes.code, EXIT_CODES.PROGRAM_ERROR);
     const inlineEsmJson = JSON.parse(inlineEsmRes.stdout);
     assert.equal(inlineEsmJson.ok, false);
-    assert.match(inlineEsmJson.error.message, /Illegal return statement/i);
+    assert.match(inlineEsmJson.error.message, /Illegal return statement|Return statements are only valid inside functions/i);
     assert.match(inlineEsmJson.error.message, /Hint: ESM modules cannot use top-level return; export "export default async function run/);
 
     const inlineEsmValRes = await runCli(['--validate', '-e', "import os from 'node:os'; return os.platform();"]);
@@ -312,8 +318,20 @@ test('file and ESM module Illegal return statement emit actionable export defaul
     assert.equal(inlineEsmValJson.ok, false);
     assert.equal(inlineEsmValJson.valid, false);
     assert.equal(inlineEsmValJson.error.kind, 'syntax');
-    assert.match(inlineEsmValJson.error.message, /Illegal return statement/i);
+    assert.match(inlineEsmValJson.error.message, /Illegal return statement|Return statements are only valid inside functions/i);
     assert.match(inlineEsmValJson.error.message, /Hint: ESM modules cannot use top-level return; export "export default async function run/);
+
+    // Malformed dynamic import() in snippet mode must NOT trigger the ESM module top-level return hint.
+    for (const cliArgs of [
+      ['-e', 'return import();'],
+      ['--validate', '-e', 'return import();'],
+    ]) {
+      const badDynamicImport = await runCli(cliArgs);
+      assert.equal(badDynamicImport.code, EXIT_CODES.PROGRAM_ERROR);
+      const badDynamicJson = JSON.parse(badDynamicImport.stdout);
+      assert.equal(badDynamicJson.ok, false);
+      assert.doesNotMatch(badDynamicJson.error.message, /Hint:/);
+    }
 
     // Body-mode Illegal return inside a class static block must NOT emit the ESM module hint.
     for (const cliArgs of [
@@ -324,7 +342,7 @@ test('file and ESM module Illegal return statement emit actionable export defaul
       assert.equal(staticBlockRes.code, EXIT_CODES.PROGRAM_ERROR);
       const staticBlockJson = JSON.parse(staticBlockRes.stdout);
       assert.equal(staticBlockJson.ok, false);
-      assert.match(staticBlockJson.error.message, /Illegal return statement/i);
+      assert.match(staticBlockJson.error.message, /Illegal return statement|Return statements are only valid inside functions/i);
       assert.doesNotMatch(staticBlockJson.error.message, /Hint:/);
     }
   } finally {

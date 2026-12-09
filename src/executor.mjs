@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
+import vm from 'node:vm';
 import { mergeSignals } from './core.mjs';
 import {
   ensureOutDir,
@@ -25,7 +26,7 @@ export { ensureOutDir, resolveOutDirConfig, SpillSecurityError };
 export const DEFAULT_MAX_CHARS = 32000;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected token 'export'|cannot use 'import\.meta' outside a module/i;
+const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected (?:token|keyword) 'export'|cannot use 'import\.meta' outside a module|import\.meta is only valid inside modules|unexpected (?:identifier|string literal|token '[{*]')[^]*import call expects/i;
 
 export class ProcessExitBlockedError extends Error {
   constructor(code = 0, label = 'run_code') {
@@ -221,8 +222,21 @@ function formatLogPart(part) {
 }
 
 const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '([^']+)'\)/;
-const ILLEGAL_RETURN_RE = /illegal return statement/i;
-const NOT_DEFINED_RE = /^([A-Za-z_$][\w$]*) is not defined$/;
+const JSC_UNDEFINED_PROP_READ_RE = /undefined is not an object \(evaluating '(.+)'\)$/;
+const ILLEGAL_RETURN_RE = /illegal return statement|return statements are only valid inside functions/i;
+const NOT_DEFINED_RE = /^([A-Za-z_$][\w$]*) is not defined$|^Can't find variable: ([A-Za-z_$][\w$]*)$/;
+
+function extractUndefinedPropRead(message) {
+  const v8 = UNDEFINED_PROP_READ_RE.exec(message);
+  if (v8) return v8[1];
+  const jsc = JSC_UNDEFINED_PROP_READ_RE.exec(message);
+  if (!jsc) return null;
+  const expr = jsc[1].trim();
+  const dot = /\.([A-Za-z_$][\w$]*)$/.exec(expr);
+  if (dot) return dot[1];
+  const bracket = /\[['"]([^'"]+)['"]\]$/.exec(expr);
+  return bracket ? bracket[1] : null;
+}
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -270,19 +284,20 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
   }
   if (err instanceof ReferenceError && mode !== 'file' && typeof source === 'string') {
     const notDef = NOT_DEFINED_RE.exec(err.message);
-    if (notDef && matchesUndeclaredAssignment(source, notDef[1])) {
+    const ident = notDef ? (notDef[1] || notDef[2]) : null;
+    if (ident && matchesUndeclaredAssignment(source, ident)) {
       return appendHint(
         normalized,
-        `strict mode is enabled; use "return ..." or declare "const ${notDef[1]} = ..."`,
+        `strict mode is enabled; use "return ..." or declare "const ${ident} = ..."`,
       );
     }
   }
   if (!(err instanceof TypeError) || typeof source !== 'string' || !registry || typeof registry !== 'object') {
     return normalized;
   }
-  const match = UNDEFINED_PROP_READ_RE.exec(err.message);
-  if (!match) return normalized;
-  const escapedProp = escapeRegex(match[1]);
+  const prop = extractUndefinedPropRead(err.message);
+  if (!prop) return normalized;
+  const escapedProp = escapeRegex(prop);
   const hints = [];
   for (const pluginName of BUILTIN_PLUGIN_NAMES) {
     if (matchesDirectNamespaceRead(source, pluginName, escapedProp) && !(pluginName in registry)) {
@@ -461,13 +476,21 @@ async function executeSourceCode(code, scope, meta = null) {
   );
 }
 
-function checkModuleSyntaxWithNode(args, input) {
-  const isRealNode = Boolean(process.versions?.node) && !process.versions?.bun && !process.versions?.deno;
+function checkModuleSyntaxWithRuntime(args, source, identifier) {
+  if (process.versions?.bun) {
+    if (typeof vm.SourceTextModule !== 'function') {
+      throw new Error('--validate / --dry-run module syntax check requires Bun with node:vm SourceTextModule support');
+    }
+    const cleanSource = String(source ?? '').replace(/^\uFEFF/, '');
+    new vm.SourceTextModule(cleanSource, identifier ? { identifier } : undefined);
+    return { valid: true };
+  }
+  const isRealNode = Boolean(process.versions?.node) && !process.versions?.deno;
   if (!isRealNode) {
-    throw new Error('--validate / --dry-run module syntax check requires Node.js (refusing to invoke --check on a non-Node runtime)');
+    throw new Error('--validate / --dry-run module syntax check requires Node.js or Bun (refusing to invoke --check on an unsupported runtime)');
   }
   const res = spawnSync(process.execPath, args, {
-    input,
+    input: args.includes('--input-type=module') ? source : undefined,
     encoding: 'utf8',
     timeout: 10000,
     windowsHide: true,
@@ -492,8 +515,8 @@ export function validateProgram({
     if (sourceError) throw sourceError;
     if (mode === 'file') {
       const resolvedPath = resolve(programPath);
-      readFileSync(resolvedPath, 'utf8');
-      checkModuleSyntaxWithNode(['--check', resolvedPath]);
+      const fileSource = readFileSync(resolvedPath, 'utf8');
+      checkModuleSyntaxWithRuntime(['--check', resolvedPath], fileSource, resolvedPath);
       return { ok: true, valid: true, syntax: 'module' };
     }
     if (emptySourceMessage && String(source ?? '').trim().length === 0) {
@@ -516,7 +539,7 @@ export function validateProgram({
     } catch (err) {
       if (!(err instanceof SyntaxError) || !MODULE_SYNTAX_RE.test(err.message)) throw err;
       isModuleSyntax = true;
-      checkModuleSyntaxWithNode(['--check', '--input-type=module'], source);
+      checkModuleSyntaxWithRuntime(['--check', '--input-type=module'], source);
       return { ok: true, valid: true, syntax: 'module' };
     }
   } catch (err) {
@@ -532,6 +555,23 @@ export function validateProgram({
   }
 }
 
+const BUN_EXTRA_STDOUT_CONSOLE_METHODS = [
+  'table',
+  'count',
+  'countReset',
+  'group',
+  'groupCollapsed',
+  'dirxml',
+  'write',
+];
+
+function formatTraceToStderr(origError, ...parts) {
+  const stack = new Error().stack?.replace(/^Error\b/, 'Trace') ?? '';
+  const label = parts.map(formatLogPart).join(' ');
+  const text = label && stack ? `${label}\n${stack}` : (label || stack);
+  origError.call(console, text);
+}
+
 function createScopedConsole(ctx, originals) {
   const makeForwarder = (method) => (...parts) => {
     if (!ctx.finished) {
@@ -540,6 +580,31 @@ function createScopedConsole(ctx, originals) {
     }
     originals[method].apply(console, parts);
   };
+  const bunExtras = {};
+  if (process.versions?.bun) {
+    bunExtras.trace = (...parts) => formatTraceToStderr(originals.error, ...parts);
+    bunExtras.assert = (condition, ...parts) => {
+      if (condition) return;
+      const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
+      if (!ctx.finished) {
+        ctx.logs.push(msg);
+        return;
+      }
+      originals.error.call(console, msg);
+    };
+    for (const method of BUN_EXTRA_STDOUT_CONSOLE_METHODS) {
+      if (typeof originals[method] === 'function') {
+        bunExtras[method] = (...parts) => {
+          const line = parts.map(formatLogPart).join(' ');
+          if (!ctx.finished) {
+            if (line) ctx.logs.push(line);
+            return;
+          }
+          if (line) originals.error.call(console, line);
+        };
+      }
+    }
+  }
   return Object.assign(Object.create(console), {
     log: makeForwarder('log'),
     info: makeForwarder('info'),
@@ -551,6 +616,7 @@ function createScopedConsole(ctx, originals) {
       }
       originals.dir.call(console, obj, opts);
     },
+    ...bunExtras,
   });
 }
 
@@ -562,8 +628,12 @@ function acquireGlobalHooks(isolateProcess) {
       info: console.info,
       debug: console.debug,
       dir: console.dir,
+      trace: console.trace,
+      error: console.error,
+      assert: console.assert,
     };
     const origDir = savedConsole.dir;
+    const origError = savedConsole.error;
     const makeLogger = (original) => (...parts) => {
       const store = executionContext.getStore();
       if (store && !store.finished) {
@@ -583,6 +653,35 @@ function acquireGlobalHooks(isolateProcess) {
       }
       origDir.call(console, obj, opts);
     };
+    if (process.versions?.bun) {
+      // In Bun, console.* writes directly to native fd 1 bypassing process.stdout.write.
+      // Capture or divert all stdout-writing console methods so JSON stdout stays uncorrupted.
+      console.trace = (...parts) => formatTraceToStderr(origError, ...parts);
+      console.assert = (condition, ...parts) => {
+        if (condition) return;
+        const msg = parts.length > 0 ? `Assertion failed: ${parts.map(formatLogPart).join(' ')}` : 'Assertion failed';
+        const store = executionContext.getStore();
+        if (store && !store.finished) {
+          store.logs.push(msg);
+          return;
+        }
+        origError.call(console, msg);
+      };
+      for (const method of BUN_EXTRA_STDOUT_CONSOLE_METHODS) {
+        if (typeof console[method] === 'function') {
+          savedConsole[method] = console[method];
+          console[method] = (...parts) => {
+            const line = parts.map(formatLogPart).join(' ');
+            const store = executionContext.getStore();
+            if (store && !store.finished) {
+              if (line) store.logs.push(line);
+              return;
+            }
+            if (line) origError.call(console, line);
+          };
+        }
+      }
+    }
   }
   if (isolateProcess) {
     activeIsolatedRuns += 1;
@@ -620,6 +719,13 @@ function releaseGlobalHooks(isolateProcess) {
     console.info = savedConsole.info;
     console.debug = savedConsole.debug;
     console.dir = savedConsole.dir;
+    console.trace = savedConsole.trace;
+    console.assert = savedConsole.assert;
+    for (const method of BUN_EXTRA_STDOUT_CONSOLE_METHODS) {
+      if (Object.hasOwn(savedConsole, method)) {
+        console[method] = savedConsole[method];
+      }
+    }
     savedConsole = null;
   }
   if (isolateProcess) {

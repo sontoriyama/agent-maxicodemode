@@ -4,6 +4,7 @@
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
 import { createInterface } from 'node:readline';
+import { inspect } from 'node:util';
 import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
@@ -106,6 +107,7 @@ export async function runMcpServer({
   // into that run's logs and restores this diverter afterwards. The transport
   // itself uses the raw writer captured at import time, so it is unaffected.
   const stderrWrite = process.stderr.write.bind(process.stderr);
+  const savedStdoutWrite = process.stdout.write;
   process.stdout.write = (chunk, encoding, callback) => {
     if (typeof encoding === 'function') {
       stderrWrite(chunk, encoding);
@@ -116,6 +118,61 @@ export async function runMcpServer({
     }
     return true;
   };
+  // Also divert console stdout methods to stderr for runtimes (e.g. Bun) where
+  // console.* writes directly to fd 1 bypassing process.stdout.write.
+  const stderrLog = console.error.bind(console);
+  const divertedMethods = [
+    'log',
+    'info',
+    'debug',
+    'dir',
+    'trace',
+    'table',
+    'assert',
+    'count',
+    'countReset',
+    'group',
+    'groupCollapsed',
+    'dirxml',
+    'write',
+  ];
+  const savedConsoleMethods = new Map();
+  for (const method of divertedMethods) {
+    if (typeof console[method] === 'function') {
+      savedConsoleMethods.set(method, console[method]);
+    }
+  }
+  const restoreStdio = () => {
+    process.stdout.write = savedStdoutWrite;
+    for (const [method, fn] of savedConsoleMethods.entries()) {
+      console[method] = fn;
+    }
+  };
+  console.log = (...parts) => stderrLog(...parts);
+  console.info = (...parts) => stderrLog(...parts);
+  console.debug = (...parts) => stderrLog(...parts);
+  console.dir = (obj, opts) => stderrLog(
+    inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }),
+  );
+  console.trace = (...parts) => {
+    const stack = new Error().stack?.replace(/^Error\b/, 'Trace') ?? '';
+    const label = parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ');
+    stderrLog(label && stack ? `${label}\n${stack}` : (label || stack));
+  };
+  console.assert = (condition, ...parts) => {
+    if (condition) return;
+    const msg = parts.length > 0
+      ? `Assertion failed: ${parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ')}`
+      : 'Assertion failed';
+    stderrLog(msg);
+  };
+  for (const method of ['table', 'count', 'countReset', 'group', 'groupCollapsed', 'dirxml', 'write']) {
+    if (savedConsoleMethods.has(method)) {
+      console[method] = (...parts) => {
+        if (parts.length > 0) stderrLog(...parts);
+      };
+    }
+  }
 
   const isAllowed = makeAllowMatcher(allowTools);
   const spill = createSpillHelper(outDir);
@@ -623,6 +680,7 @@ export async function runMcpServer({
       try { controller.abort(new Error('server shutting down')); } catch {}
     }
     try { await mcpBridge?.closeAll(); } catch {}
+    restoreStdio();
     process.exitCode = code;
     rawExit(code);
   }

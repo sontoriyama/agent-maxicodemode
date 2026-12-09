@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.2] - 2026-12-09
+
+Patch release adding full dual-runtime compatibility for **Bun** alongside Node.js (>=20.10.0) with CI coverage on Ubuntu and Windows.
+
+### Added
+
+- **Bun CI job (`.github/workflows/ci.yml`):** Added `bun-test` matrix job (`ubuntu-latest`, `windows-latest`, `oven-sh/setup-bun` pinned by commit SHA) running `bun test --timeout 15000` and `bun examples/serve-mcp-demo.mjs`.
+
+### Fixed
+
+- **Dual Node.js + Bun (JSC) executor support (`src/executor.mjs`):**
+  - Updated ESM syntax detection (`import`, `export`, `import.meta`) to handle both V8 and JSC error messages without false positives on `return import();`.
+  - Extended `ReferenceError`, `TypeError` (dot and bracket notation with single/double quotes in JSC), and top-level `return` `SyntaxError` hints for JSC.
+  - Added in-process `--validate` / `--dry-run` syntax validation in Bun via `vm.SourceTextModule` (stripping UTF-8 BOM and passing `{ identifier }`, without executing code).
+  - Intercepted and restored all `console.*` methods that write directly to fd 1 in Bun (`trace`, `assert`, `table`, `count`, `countReset`, `group`, `groupCollapsed`, `dirxml`, `write`) so JSON envelopes on stdout remain clean.
+- **MCP server stdout isolation in Bun (`src/mcp-server.mjs`):** Redirected `process.stdout.write` and all stdout-writing `console.*` methods to `stderr` (preserving `console.dir` options) with full restoration in `shutdown()`.
+- **Runtime-agnostic test suite (`test/codemode.test.mjs`, `test/v093.test.mjs`):** Normalized error/assertion checks across V8 and JSC and added regression tests for `console.table`/`console.assert`, `tools.gh['searchPRs']`, and `return import();`.
+
 ## [0.10.1] - 2026-12-09
 
 Patch release fixing the `windows-latest` CI short-path test failure, adding `--install-skill all` for one-shot multi-harness skill updates, introducing `--body-file <file>` for top-level `return` body files without shell-quoting friction, and documenting the `cmd.exe` stdin workaround in packaged skills.
