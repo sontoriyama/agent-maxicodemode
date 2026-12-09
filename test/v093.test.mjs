@@ -347,7 +347,7 @@ test('release hygiene: README envelope version matches package.json and skills d
 
 test('--always-spill includes additive spill.path in non-truncated envelopes and handles borderline maxChars', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'codemode-always-spill-'));
-  const realDir = realpathSync(dir);
+  const realDir = realpathSync.native(dir);
   try {
     const res = await runCli(['--always-spill', '-e', 'return { n: 42 };'], { CODEMODE_OUT_DIR: dir });
     assert.equal(res.code, EXIT_CODES.OK, res.stderr);
@@ -356,7 +356,10 @@ test('--always-spill includes additive spill.path in non-truncated envelopes and
     assert.deepEqual(json.result, { n: 42 });
     assert.equal(json.truncated, undefined);
     assert.equal(typeof json.spill?.path, 'string');
-    assert.ok(json.spill.path.startsWith(realDir), `expected spill.path under ${realDir}, got ${json.spill.path}`);
+    assert.ok(
+      realpathSync.native(json.spill.path).startsWith(realDir),
+      `expected spill.path under ${realDir}, got ${json.spill.path}`,
+    );
     assert.match(res.stderr, /full output:/);
 
     const onDisk = JSON.parse(readFileSync(json.spill.path, 'utf8'));

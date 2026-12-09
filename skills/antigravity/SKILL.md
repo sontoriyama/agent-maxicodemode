@@ -48,8 +48,8 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
 Program modes & scope:
-- **Inline / stdin body (`-e`, `-`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
-- **File / ESM module (`<program.mjs>`, or `-e`/`stdin` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
 Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; opt-in via `--include-stack` / `CODEMODE_INCLUDE_STACK=1`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` whenever output is spilled (truncated or `--always-spill`).  
 Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.  
@@ -58,7 +58,7 @@ Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor`
 
 ## Rules
 
-1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe multiline snippets via `stdin` (`@' ... '@ | mcp-code-mode -`) or use a `<program.mjs>` ESM file instead.
+1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe multiline snippets via `stdin` (`@' ... '@ | mcp-code-mode -`) or pass `--body-file <file>` / `<program.mjs>` instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` into every tool call so a failure cancels in-flight work.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. Keep programs strictly read-only: writes and external side effects (comment, push, merge, delete) belong in explicit visible tool calls.

@@ -503,12 +503,37 @@ function writeAtomic(filePath, content) {
   }
 }
 
+export function installAllSkills({
+  force = false,
+  homeDir = homedir(),
+} = {}) {
+  const results = KNOWN_SKILL_LOCATIONS.map(({ target }) => installSkill({
+    target,
+    force,
+    homeDir,
+  }));
+  const ok = results.every((r) => r.ok);
+  const hasConflict = results.some((r) => r.status === 'conflict');
+  return {
+    ok,
+    target: 'all',
+    results,
+    ...(hasConflict ? { fix: 'mcp-code-mode --install-skill all --force' } : {}),
+  };
+}
+
 export function installSkill({
   target,
   skillPath = null,
   force = false,
   homeDir = homedir(),
 }) {
+  if (target === 'all') {
+    if (skillPath) {
+      throw new Error('--install-skill all cannot be combined with --skill-path');
+    }
+    return installAllSkills({ force, homeDir });
+  }
   const destPath = resolveInstallTargetPath({ target, skillPath, homeDir });
   const expectedContent = renderSkill(target);
   const expectedSha256 = sha256Skill(expectedContent);

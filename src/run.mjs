@@ -7,7 +7,7 @@
 // (default: <tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/).
 // NOTE: This is a workflow/output-bounding runner, NOT a security sandbox.
 import { readFileSync, realpathSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
@@ -87,7 +87,7 @@ export function parseCliArgs(argv, env = process.env) {
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
   const hasEnvCatalogLimit = rawEnvCatalogLimit !== undefined && rawEnvCatalogLimit !== null && String(rawEnvCatalogLimit) !== '';
   const opts = {
-    mode: null, // 'file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'version' | 'help'
+    mode: null, // 'file' | 'body-file' | 'code' | 'stdin' | 'list-tools' | 'serve-mcp' | 'print-skill' | 'doctor' | 'install-skill' | 'version' | 'help'
     programPath: null,
     code: null,
     argsJson: undefined,
@@ -123,6 +123,19 @@ export function parseCliArgs(argv, env = process.env) {
       opts.code = arg.slice('--code='.length);
     } else if (arg === '--stdin' || (arg === '-' && opts.mode === null && positional.length === 0)) {
       opts.mode = 'stdin';
+    } else if (arg === '--body-file') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--body-file requires a file path');
+      }
+      opts.mode = 'body-file';
+      opts.programPath = argv[++i];
+    } else if (arg.startsWith('--body-file=')) {
+      const bodyFile = arg.slice('--body-file='.length);
+      if (bodyFile.trim() === '' || bodyFile.startsWith('-')) {
+        throw new Error('--body-file requires a file path');
+      }
+      opts.mode = 'body-file';
+      opts.programPath = bodyFile;
     } else if (arg === '--manifest') {
       if (i + 1 >= argv.length) throw new Error('--manifest requires a file path');
       opts.manifestPath = argv[++i];
@@ -194,7 +207,7 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mode = 'doctor';
     } else if (arg === '--install-skill') {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) {
-        throw new Error(`--install-skill requires a target (${Object.keys(SKILL_FILES).join(', ')})`);
+        throw new Error(`--install-skill requires a target (all, ${Object.keys(SKILL_FILES).join(', ')})`);
       }
       opts.mode = 'install-skill';
       opts.skillTarget = argv[++i];
@@ -202,7 +215,7 @@ export function parseCliArgs(argv, env = process.env) {
       opts.mode = 'install-skill';
       opts.skillTarget = arg.slice('--install-skill='.length);
       if (!opts.skillTarget) {
-        throw new Error(`--install-skill requires a target (${Object.keys(SKILL_FILES).join(', ')})`);
+        throw new Error(`--install-skill requires a target (all, ${Object.keys(SKILL_FILES).join(', ')})`);
       }
     } else if (arg === '--skill-path') {
       if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
@@ -273,10 +286,13 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--validate / --dry-run cannot be combined with --install-skill');
     }
     if (positional.length > 0) {
-      throw new Error(`--install-skill takes one target (${Object.keys(SKILL_FILES).join(', ')})`);
+      throw new Error(`--install-skill takes one target (all, ${Object.keys(SKILL_FILES).join(', ')})`);
     }
-    if (!Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
-      throw new Error(`unknown --install-skill target: ${opts.skillTarget} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
+    if (opts.skillTarget !== 'all' && !Object.hasOwn(SKILL_FILES, opts.skillTarget)) {
+      throw new Error(`unknown --install-skill target: ${opts.skillTarget} (supported: all, ${Object.keys(SKILL_FILES).join(', ')})`);
+    }
+    if (opts.skillTarget === 'all' && opts.skillPath) {
+      throw new Error('--install-skill all cannot be combined with --skill-path');
     }
     if (opts.skillTarget === 'default' && !opts.skillPath) {
       throw new Error('--install-skill default requires --skill-path <file> (known default targets: commandcode, antigravity, pig)');
@@ -305,8 +321,13 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
-  if (opts.validate && !['file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
-    throw new Error('--validate / --dry-run requires a program (<program.mjs>, --code/-e, or -/--stdin)');
+  if (opts.validate && !['file', 'body-file', 'code', 'stdin'].includes(opts.mode) && positional.length === 0) {
+    throw new Error('--validate / --dry-run requires a program (<program.mjs>, --body-file <file>, --code/-e, or -/--stdin)');
+  }
+
+  if (opts.mode === 'body-file') {
+    if (positional.length > 0) opts.argsJson = positional[0];
+    return opts;
   }
 
   if (opts.mode === 'code') {
@@ -366,13 +387,14 @@ function usageText() {
   return [
     'usage:',
     '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
     '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
     '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill] [--include-stack]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|off>]',
-    `  mcp-code-mode --install-skill <${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
+    `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
@@ -502,7 +524,11 @@ async function main() {
         process.exit(EXIT_CODES.USAGE_ERROR);
       }
     }
-    const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
+    const programLabel = (opts.mode === 'file' || opts.mode === 'body-file')
+      ? basename(opts.programPath)
+      : opts.mode === 'code'
+        ? 'inline'
+        : 'stdin';
     let source;
     let sourceError;
     if (opts.mode === 'code') {
@@ -513,12 +539,22 @@ async function main() {
       } catch (e) {
         sourceError = e instanceof Error ? e : new Error(String(e));
       }
+    } else if (opts.mode === 'body-file') {
+      try {
+        source = readFileSync(resolve(opts.programPath), 'utf8').replace(/^\uFEFF/, '');
+      } catch (e) {
+        sourceError = e instanceof Error ? e : new Error(String(e));
+      }
     }
     const check = validateProgram({
       mode: opts.mode === 'file' ? 'file' : 'code',
       source,
       programPath: opts.programPath,
-      emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
+      emptySourceMessage: opts.mode === 'stdin'
+        ? 'stdin program is empty'
+        : opts.mode === 'body-file'
+          ? 'body file is empty'
+          : undefined,
       sourceError,
       includeStack: opts.includeStack,
     });
@@ -605,8 +641,14 @@ async function main() {
     }
   }
 
-  const programLabel = opts.mode === 'file' ? basename(opts.programPath) : opts.mode === 'code' ? 'inline' : 'stdin';
-  const spillStem = opts.mode === 'file' ? basename(opts.programPath, '.mjs') : programLabel;
+  const programLabel = (opts.mode === 'file' || opts.mode === 'body-file')
+    ? basename(opts.programPath)
+    : opts.mode === 'code'
+      ? 'inline'
+      : 'stdin';
+  const spillStem = (opts.mode === 'file' || opts.mode === 'body-file')
+    ? (basename(opts.programPath, extname(opts.programPath)) || programLabel)
+    : programLabel;
   const outConfig = resolveOutDirConfig();
   const maxChars = parseMaxChars();
 
@@ -617,6 +659,12 @@ async function main() {
   } else if (opts.mode === 'stdin') {
     try {
       source = await readStdin();
+    } catch (e) {
+      sourceError = e instanceof Error ? e : new Error(String(e));
+    }
+  } else if (opts.mode === 'body-file') {
+    try {
+      source = readFileSync(resolve(opts.programPath), 'utf8').replace(/^\uFEFF/, '');
     } catch (e) {
       sourceError = e instanceof Error ? e : new Error(String(e));
     }
@@ -711,7 +759,11 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         isolateProcess: true,
-        emptySourceMessage: opts.mode === 'stdin' ? 'stdin program is empty' : undefined,
+        emptySourceMessage: opts.mode === 'stdin'
+          ? 'stdin program is empty'
+          : opts.mode === 'body-file'
+            ? 'body file is empty'
+            : undefined,
         sourceError,
       });
     } finally {

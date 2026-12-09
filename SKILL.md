@@ -49,8 +49,8 @@ mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
 ```
 
 Program modes & scope:
-- **Inline / stdin body (`-e`, `-`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
-- **File / ESM module (`<program.mjs>`, or `-e`/`stdin` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
 ## Hosts with MCP support
 
@@ -71,7 +71,7 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 
 ## Rules
 
-1. Prefer `-e` (single-line) or `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe multiline snippets via `stdin` (`-`) or use a `<program.mjs>` ESM file instead.
+1. Prefer `-e` (single-line) or `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe via `stdin` (`-`, using `node -e "process.stdout.write('...')" | mcp-code-mode -` in `cmd.exe` where `echo` breaks on `()`/`=>`), or pass `--body-file <file>` / `<program.mjs>` instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.

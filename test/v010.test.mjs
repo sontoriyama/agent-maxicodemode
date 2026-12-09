@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
+import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
-import { EXIT_CODES } from '../src/run.mjs';
+import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
@@ -507,5 +507,137 @@ test('security and edge-case hardening: empty frontmatter, URL redaction, inline
     assert.equal(raceClient.serverInfo, null);
   } finally {
     await raceBridge.closeAll();
+  }
+});
+
+test('v0.10.1: --install-skill all installs, detects conflicts, and updates all known harnesses', async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-'));
+  try {
+    // 1. Fresh install
+    const first = installAllSkills({ homeDir: fakeHome });
+    assert.equal(first.ok, true);
+    assert.equal(first.target, 'all');
+    assert.equal(first.results.length, 3);
+    assert.deepEqual(first.results.map((r) => r.target), ['commandcode', 'antigravity', 'pig']);
+    assert.ok(first.results.every((r) => r.status === 'installed'));
+    assert.equal(first.fix, undefined);
+
+    // 2. Idempotent re-run via installSkill({ target: 'all' })
+    const second = installSkill({ target: 'all', homeDir: fakeHome });
+    assert.equal(second.ok, true);
+    assert.ok(second.results.every((r) => r.status === 'up-to-date'));
+
+    // 3. Conflict on one target without --force
+    const cmdcPath = first.results[0].path;
+    writeFileSync(cmdcPath, '---\nname: mcp-code-mode\nskill_version: "1"\n---\nold\n', 'utf8');
+    const conflict = installSkill({ target: 'all', homeDir: fakeHome, force: false });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.results[0].status, 'conflict');
+    assert.equal(conflict.results[1].status, 'up-to-date');
+    assert.equal(conflict.results[2].status, 'up-to-date');
+    assert.equal(conflict.fix, 'mcp-code-mode --install-skill all --force');
+
+    // 4. Force update resolves conflict
+    const forced = installSkill({ target: 'all', homeDir: fakeHome, force: true });
+    assert.equal(forced.ok, true);
+    assert.equal(forced.results[0].status, 'updated');
+    assert.equal(forced.results[1].status, 'up-to-date');
+    assert.equal(forced.results[2].status, 'up-to-date');
+    assert.equal(forced.fix, undefined);
+
+    // 5. CLI end-to-end --install-skill all with isolated HOME/USERPROFILE
+    const cliHome = mkdtempSync(join(tmpdir(), 'codemode-install-all-cli-'));
+    try {
+      const cliEnv = { HOME: cliHome, USERPROFILE: cliHome };
+      const cliFirst = await runCli(['--install-skill', 'all'], cliEnv);
+      assert.equal(cliFirst.code, EXIT_CODES.OK, cliFirst.stderr);
+      const cliFirstJson = JSON.parse(cliFirst.stdout);
+      assert.equal(cliFirstJson.ok, true);
+      assert.equal(cliFirstJson.target, 'all');
+      assert.equal(cliFirstJson.results.length, 3);
+      assert.ok(cliFirstJson.results.every((r) => r.status === 'installed'));
+
+      writeFileSync(cliFirstJson.results[0].path, '---\nname: mcp-code-mode\n---\nstale\n', 'utf8');
+      const cliConflict = await runCli(['--install-skill', 'all'], cliEnv);
+      assert.equal(cliConflict.code, EXIT_CODES.PROGRAM_ERROR);
+      const cliConflictJson = JSON.parse(cliConflict.stdout);
+      assert.equal(cliConflictJson.ok, false);
+      assert.equal(cliConflictJson.results[0].status, 'conflict');
+      assert.equal(cliConflictJson.fix, 'mcp-code-mode --install-skill all --force');
+
+      const cliForced = await runCli(['--install-skill', 'all', '--force'], cliEnv);
+      assert.equal(cliForced.code, EXIT_CODES.OK, cliForced.stderr);
+      const cliForcedJson = JSON.parse(cliForced.stdout);
+      assert.equal(cliForcedJson.ok, true);
+      assert.equal(cliForcedJson.results[0].status, 'updated');
+    } finally {
+      rmSync(cliHome, { recursive: true, force: true });
+    }
+
+    // 6. Rejects --skill-path with all (both programmatically and via CLI)
+    assert.throws(
+      () => installSkill({ target: 'all', skillPath: join(fakeHome, 'custom.md'), homeDir: fakeHome }),
+      /cannot be combined with --skill-path/,
+    );
+    assert.throws(
+      () => parseCliArgs(['--install-skill', 'all', '--skill-path', join(fakeHome, 'custom.md')]),
+      /cannot be combined with --skill-path/,
+    );
+    const badCli = await runCli(['--install-skill', 'all', '--skill-path', join(fakeHome, 'custom.md')]);
+    assert.equal(badCli.code, EXIT_CODES.USAGE_ERROR);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.10.1: --body-file executes top-level return body files, supports --validate, and handles errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-body-file-'));
+  try {
+    const bodyPath = join(dir, 'batch.js');
+    // Include leading UTF-8 BOM to verify BOM stripping
+    writeFileSync(
+      bodyPath,
+      '\uFEFFconst doubled = await mapBounded(args.nums, 2, async (n) => n * 2);\nreturn { sum: doubled.reduce((a, b) => a + b, 0), doubled };\n',
+      'utf8',
+    );
+
+    const runRes = await runCli(['--body-file', bodyPath, '{"nums":[1,2,3]}'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(runRes.code, EXIT_CODES.OK, runRes.stderr);
+    const runJson = JSON.parse(runRes.stdout);
+    assert.equal(runJson.ok, true);
+    assert.equal(runJson.program, 'batch.js');
+    assert.deepEqual(runJson.result, { sum: 12, doubled: [2, 4, 6] });
+
+    // --body-file=<path> equals syntax + --validate
+    const valRes = await runCli([`--body-file=${bodyPath}`, '--validate'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(valRes.code, EXIT_CODES.OK, valRes.stderr);
+    const valJson = JSON.parse(valRes.stdout);
+    assert.equal(valJson.ok, true);
+    assert.equal(valJson.valid, true);
+    assert.equal(valJson.mode, 'body-file');
+    assert.equal(valJson.syntax, 'body');
+    assert.equal(valJson.program, 'batch.js');
+
+    // Empty body file fails cleanly with exit 1
+    const emptyPath = join(dir, 'empty.js');
+    writeFileSync(emptyPath, '   \n', 'utf8');
+    const emptyRes = await runCli(['--body-file', emptyPath], { CODEMODE_OUT_DIR: dir });
+    assert.equal(emptyRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const emptyJson = JSON.parse(emptyRes.stdout);
+    assert.equal(emptyJson.ok, false);
+    assert.match(emptyJson.error.message, /body file is empty/);
+
+    // Missing body file fails cleanly with exit 1
+    const missingRes = await runCli(['--body-file', join(dir, 'nope.js')], { CODEMODE_OUT_DIR: dir });
+    assert.equal(missingRes.code, EXIT_CODES.PROGRAM_ERROR);
+    const missingJson = JSON.parse(missingRes.stdout);
+    assert.equal(missingJson.ok, false);
+    assert.match(missingJson.error.message, /ENOENT/);
+
+    // Missing flag argument fails with exit 2
+    const badUsage = await runCli(['--body-file']);
+    assert.equal(badUsage.code, EXIT_CODES.USAGE_ERROR);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

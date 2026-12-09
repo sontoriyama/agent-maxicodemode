@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-09
+
+Patch release fixing the `windows-latest` CI short-path test failure, adding `--install-skill all` for one-shot multi-harness skill updates, introducing `--body-file <file>` for top-level `return` body files without shell-quoting friction, and documenting the `cmd.exe` stdin workaround in packaged skills.
+
+### Added
+
+- **`--install-skill all` (`src/doctor.mjs`, `src/run.mjs`, `README.md`):** Added `installAllSkills` and `--install-skill all [--force]` to install or refresh all known harness skills (`commandcode`, `antigravity`, `pig`) in a single command (rejects `--skill-path`; returns per-target results plus a top-level `fix` hint on conflict).
+- **`--body-file <file>` (`src/run.mjs`, `README.md`, `SKILL.md`, `skills/*/SKILL.md`):** Added `--body-file <file>` (and `--body-file=<file>`, including `--validate` / `--dry-run` support) to execute a local file with the same injected helpers and top-level `return` semantics as `-e` / `stdin`, stripping any leading UTF-8 BOM.
+
+### Fixed
+
+- **Windows CI 8.3 short-path comparison (`test/v093.test.mjs`):** Switched `--always-spill` path containment assertion to `realpathSync.native` on both directory and spill path so `RUNNER~1` and `runneradmin` normalize identically on `windows-latest`.
+- **`cmd.exe` stdin quoting guidance (`skills/commandcode/SKILL.md`, `SKILL.md`):** Documented `node -e "process.stdout.write('...')" | mcp-code-mode -` and `--body-file <file>` for `cmd.exe`, where `echo` breaks on parentheses and `=>`.
+
 ## [0.10.0] - 2026-12-09
 
 Milestone release adding zero-dependency **Streamable HTTP + legacy HTTP/SSE** MCP client support, opt-in `error.stack` debugging, per-run and session `stats` counters (`toolCalls`, `turnsSaved`), semantic `skill_version` drift checks with non-blocking `--doctor` defaults, a realistic 42-tool GitHub+Filesystem benchmark with optional provider `count_tokens` measurement, and Windows direct-`node` entrypoint reporting.
