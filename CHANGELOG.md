@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.6] - 2026-12-10
+
+Patch release improving real-world MCP config compatibility (Cline/Cursor `timeout` in seconds and `disabled: true`), actionable `unavailableReasons` diagnostics, piped NDJSON `--serve-mcp` draining, and spill hygiene.
+
+### Added
+
+- **Actionable `unavailableReasons` (`src/mcp-client.mjs`, `src/run.mjs`, `src/mcp-server.mjs`):** `--list-tools` and MCP `list_tools` now include an additive `unavailableReasons` map (`{ [alias]: reason }`) alongside `unavailable` whenever any upstream fails or times out during discovery, eliminating the need to re-run with `CODEMODE_MCP_VERBOSE=1` just to see why a server was unavailable.
+- **Explicit `timeoutMs` in MCP config (`src/mcp-client.mjs`):** `loadMcpConfig` now supports `"timeoutMs"` for unambiguous per-server millisecond timeouts across both stdio and HTTP/SSE entries.
+
+### Fixed
+
+- **Cline/Roo Code `timeout` seconds compatibility (`src/mcp-client.mjs`):** `loadMcpConfig` now treats numeric `timeout` values `< 1000` as seconds (`Math.max(1000, Math.round(timeout * 1000))`, with a diagnostic note under `CODEMODE_MCP_VERBOSE=1`) and values `>= 1000` as milliseconds, preventing configs with `"timeout": 120` (2 minutes) from failing immediately with `120ms` timeouts.
+- **Honor `disabled: true` in MCP configs (`src/mcp-client.mjs`):** `loadMcpConfig` now skips entries with `"disabled": true` instead of spawning or exposing disabled servers from shared Cline/Cursor configs.
+- **Drain in-flight requests on stdin EOF in `--serve-mcp` (`src/mcp-server.mjs`):** Piped one-shot NDJSON invocations (e.g. `(echo initialize; echo tools/call) | mcp-code-mode --serve-mcp`) now wait for queued dispatches and `stdout` writes to flush before shutting down, while `SIGINT`/`SIGTERM` continue to abort and exit immediately.
+- **Spill orphan cleanup and explicit `spill.read()` hint accuracy (`src/spill.mjs`, `src/executor.mjs`):** Restricted `pruneSpillDir` stale temp cleanup to the exact `/^\.tmp\.\d+\.[0-9a-f]{12}$/` atomic-write pattern (never touching unrelated `.tmp.*` files in a shared `CODEMODE_OUT_DIR`), and cleared the implicit-read tracker when a subsequent explicit `spill.read(nameOrPath)` is invoked.
+
+### Documentation
+
+- **Crisper README intro and accurate `--catalog-limit 0` token count (`README.md`, `docs/recipes.md`):** Rewrote the opening two paragraphs to lead with the core value proposition, updated stale `~502-token` references to `~0.5k` (~530–550 tok), and documented `disabled: true`, `timeout`/`timeoutMs`, and `unavailableReasons`.
+
 ## [0.10.5] - 2026-12-10
 
 Patch release hardening parallel `spill.read()` safety, resolving the `--doctor` `contentDrift` status contradiction with a 3-tier `--skills` policy, and making the README Quick Start copy-paste safe across Windows and POSIX.

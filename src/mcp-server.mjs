@@ -307,8 +307,8 @@ export async function runMcpServer({
     const catalogTimeoutMs = parseCatalogTimeoutMs();
     const pending = [];
     for (const alias of aliases) {
-      const failedAt = aliasFailures.get(alias);
-      if (failedAt !== undefined && now - failedAt < FAILURE_BACKOFF_MS) continue;
+      const failure = aliasFailures.get(alias);
+      if (failure !== undefined && now - failure.at < FAILURE_BACKOFF_MS) continue;
       pending.push((async () => {
         const client = mcpBridge.getClient(alias);
         try {
@@ -319,9 +319,10 @@ export async function runMcpServer({
           const msg = err instanceof Error ? err.message : String(err);
           const isTimedOut = /timed out/i.test(msg);
           if (isTimedOut) client.recycleIfNotReady?.();
-          aliasFailures.set(alias, Date.now());
           const hint = isTimedOut ? ' (adjust with CODEMODE_CATALOG_TIMEOUT_MS)' : '';
-          stderrWrite(`[codemode] mcp:${alias} catalog failed: ${msg}${hint}\n`);
+          const reason = `${msg}${hint}`;
+          aliasFailures.set(alias, { at: Date.now(), reason });
+          stderrWrite(`[codemode] mcp:${alias} catalog failed: ${reason}\n`);
         }
       })());
     }
@@ -593,12 +594,18 @@ export async function runMcpServer({
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))
         : entries;
-      const unavailable = (mcpBridge ? mcpBridge.aliases : [])
-        .filter((alias) => !aliasTools.has(alias) && aliasFailures.has(alias))
-        .sort(compareBinary);
+      const unavailable = getUnavailableAliases();
+      const unavailableReasons = Object.create(null);
+      for (const alias of unavailable) {
+        const failure = aliasFailures.get(alias);
+        if (failure?.reason) unavailableReasons[alias] = failure.reason;
+      }
       return toolText(id, JSON.stringify({
         tools: filtered,
-        ...(unavailable.length > 0 ? { unavailable } : {}),
+        ...(unavailable.length > 0 ? {
+          unavailable,
+          ...(Object.keys(unavailableReasons).length > 0 ? { unavailableReasons } : {}),
+        } : {}),
       }));
     }
     return fail(id, -32602, `Unknown tool: ${name}`);
@@ -667,21 +674,40 @@ export async function runMcpServer({
     }
   }
 
+  const pendingDispatches = new Set();
+  let draining = false;
+
   readline = createInterface({ input: process.stdin, crlfDelay: Infinity });
   readline.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    dispatch(trimmed).catch((e) => {
+    const task = dispatch(trimmed).catch((e) => {
       process.stderr.write(`[codemode] mcp-dispatch-failed: ${e instanceof Error ? e.message : String(e)}\n`);
     });
+    pendingDispatches.add(task);
+    task.finally(() => { pendingDispatches.delete(task); });
   });
 
-  async function shutdown(code = 0) {
+  function flushWritesBounded(maxMs) {
+    return new Promise((resolveFlush) => {
+      const timer = setTimeout(resolveFlush, maxMs);
+      timer.unref?.();
+      writeChain.finally(() => {
+        clearTimeout(timer);
+        resolveFlush();
+      });
+    });
+  }
+
+  async function shutdown(code = 0, { flushTimeoutMs = 200 } = {}) {
     if (shuttingDown) return;
     shuttingDown = true;
     try { readline?.close(); } catch {}
     for (const controller of inflight.values()) {
       try { controller.abort(new Error('server shutting down')); } catch {}
+    }
+    if (flushTimeoutMs > 0) {
+      try { await flushWritesBounded(flushTimeoutMs); } catch {}
     }
     try { await mcpBridge?.closeAll(); } catch {}
     restoreStdio();
@@ -689,7 +715,19 @@ export async function runMcpServer({
     rawExit(code);
   }
 
-  readline.on('close', () => { void shutdown(0); });
+  async function drainAndShutdown(code = 0) {
+    if (draining || shuttingDown) return;
+    draining = true;
+    while (pendingDispatches.size > 0 && !shuttingDown) {
+      await Promise.allSettled([...pendingDispatches]);
+    }
+    if (!shuttingDown) {
+      try { await writeChain; } catch {}
+      await shutdown(code, { flushTimeoutMs: 0 });
+    }
+  }
+
+  readline.on('close', () => { void drainAndShutdown(0); });
   process.on('SIGINT', () => { void shutdown(0); });
   process.on('SIGTERM', () => { void shutdown(0); });
   process.on('beforeExit', () => { if (!shuttingDown) void shutdown(0); });

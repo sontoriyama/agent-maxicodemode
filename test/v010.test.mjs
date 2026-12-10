@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -9,6 +9,7 @@ import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
 import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
+import { pruneSpillDir } from '../src/spill.mjs';
 
 const RUNNER = resolve('src/run.mjs');
 const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
@@ -831,6 +832,164 @@ test('--serve-mcp truncated run_code hint names exact spill basename for read_sp
     );
   } finally {
     await srv.close();
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('loadMcpConfig honors disabled: true and normalizes Cline-style seconds timeout vs explicit timeoutMs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v0106-cfg-'));
+  try {
+    const cfgPath = join(dir, 'mcp.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      mcpServers: {
+        clineStdio: { command: process.execPath, args: [MOCK], timeout: 120 },
+        clineSubSecond: { command: process.execPath, args: [MOCK], timeout: 0.4 },
+        msStdio: { command: process.execPath, args: [MOCK], timeout: 15000 },
+        explicitMs: { command: process.execPath, args: [MOCK], timeout: 120, timeoutMs: 450 },
+        clineHttp: { url: 'http://127.0.0.1:9999/mcp', timeout: 60 },
+        explicitHttpMs: { url: 'http://127.0.0.1:9999/mcp', timeoutMs: 2500 },
+        skippedActive: { command: process.execPath, args: [MOCK], disabled: true },
+        'bad.disabled.alias': { disabled: true },
+      },
+    }), 'utf8');
+
+    const loaded = loadMcpConfig(cfgPath);
+    assert.deepEqual(Object.keys(loaded).sort(), [
+      'clineHttp',
+      'clineStdio',
+      'clineSubSecond',
+      'explicitHttpMs',
+      'explicitMs',
+      'msStdio',
+    ]);
+    assert.equal(loaded.clineStdio.timeout, 120000);
+    assert.equal(loaded.clineSubSecond.timeout, 1000);
+    assert.equal(loaded.msStdio.timeout, 15000);
+    assert.equal(loaded.explicitMs.timeout, 450);
+    assert.equal(loaded.clineHttp.timeout, 60000);
+    assert.equal(loaded.explicitHttpMs.timeout, 2500);
+    assert.equal('skippedActive' in loaded, false);
+    assert.equal('bad.disabled.alias' in loaded, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--list-tools and --serve-mcp list_tools surface unavailableReasons alongside unavailable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v0106-unavail-'));
+  try {
+    const hangScript = join(dir, 'hang-mcp.mjs');
+    writeFileSync(hangScript, 'process.stdin.resume();\n', 'utf8');
+
+    // 1. CLI --list-tools
+    const cli = await runCli(
+      ['--mcp', `hung=${process.execPath} "${hangScript}"`, '--list-tools'],
+      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+    );
+    assert.equal(cli.code, EXIT_CODES.PROGRAM_ERROR);
+    const cliPayload = JSON.parse(cli.stdout);
+    assert.deepEqual(cliPayload.unavailable, ['hung']);
+    assert.equal(typeof cliPayload.unavailableReasons?.hung, 'string');
+    assert.match(cliPayload.unavailableReasons.hung, /timed out/i);
+    assert.match(cliPayload.unavailableReasons.hung, /CODEMODE_CATALOG_TIMEOUT_MS/);
+
+    // 2. --serve-mcp list_tools
+    const srv = startMcpServer(
+      ['--catalog-limit', '0', '--mcp', `hung=${process.execPath} "${hangScript}"`],
+      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+    );
+    try {
+      await srv.request('initialize', {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'v0106-unavail', version: '1.0.0' },
+      });
+      const res = await srv.request('tools/call', { name: 'list_tools', arguments: {} });
+      const payload = JSON.parse(res.result.content[0].text);
+      assert.deepEqual(payload.unavailable, ['hung']);
+      assert.equal(typeof payload.unavailableReasons?.hung, 'string');
+      assert.match(payload.unavailableReasons.hung, /timed out/i);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--serve-mcp drains in-flight requests when piped NDJSON closes stdin immediately', async () => {
+  const result = await new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, '--serve-mcp', '--catalog-limit', '0'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    const lines = [
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'pipe', version: '1' } },
+      }),
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'run_code',
+          arguments: { code: 'await new Promise((r) => setTimeout(r, 40)); return { drained: true };' },
+        },
+      }),
+    ].join('\n') + '\n';
+    child.stdin.end(lines);
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+
+  assert.equal(result.code, 0, result.stderr);
+  const messages = result.stdout
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => JSON.parse(l));
+  assert.equal(messages.length, 2, `expected 2 NDJSON responses, got ${messages.length}: ${result.stdout}`);
+  assert.equal(messages[0].id, 1);
+  assert.ok(messages[0].result?.protocolVersion);
+  assert.equal(messages[1].id, 2);
+  const env = JSON.parse(messages[1].result.content[0].text);
+  assert.equal(env.ok, true);
+  assert.deepEqual(env.result, { drained: true });
+});
+
+test('pruneSpillDir only removes stale atomic-write temps and explicit spill.read resets implicit hint', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'codemode-v0106-spill-'));
+  try {
+    // 1. Stale atomic-write temp is removed; unrelated .tmp.* file is preserved
+    const ownStaleTmp = join(outDir, '.tmp.12345.0123456789ab');
+    const foreignTmp = join(outDir, '.tmp.other-tool.lock');
+    writeFileSync(ownStaleTmp, 'partial', 'utf8');
+    writeFileSync(foreignTmp, 'keep', 'utf8');
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(ownStaleTmp, oldTime, oldTime);
+    utimesSync(foreignTmp, oldTime, oldTime);
+
+    pruneSpillDir(outDir);
+    assert.equal(existsSync(ownStaleTmp), false, 'stale codemode .tmp.<pid>.<12hex> should be pruned');
+    assert.equal(existsSync(foreignTmp), true, 'unrelated .tmp.* file should not be touched');
+
+    // 2. Implicit spill.read() succeeds, then explicit spill.read("missing.json") fails => no stale implicit hint
+    const seed = await runCli(['--always-spill', '-e', 'return { ok: 1 };'], { CODEMODE_OUT_DIR: outDir });
+    assert.equal(seed.code, EXIT_CODES.OK, seed.stderr);
+
+    const mixed = await runCli(
+      ['-e', 'spill.read(); return spill.read("does-not-exist.json");'],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(mixed.code, EXIT_CODES.PROGRAM_ERROR);
+    const mixedEnv = JSON.parse(mixed.stdout);
+    assert.equal(mixedEnv.error.hint, undefined, `expected no stale implicit hint, got: ${mixedEnv.error.hint}`);
+  } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
 });

@@ -22,6 +22,7 @@ const realpath = realpathSync.native ?? realpathSync;
 export const DEFAULT_SPILL_MAX_FILES = 50;
 export const DEFAULT_SPILL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SPILL_FILENAME_RE = /-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-[0-9a-f]{8}\.json$/;
+const TMP_ORPHAN_RE = /^\.tmp\.\d+\.[0-9a-f]{12}$/;
 
 export function parseSpillMaxFiles(raw = process.env.CODEMODE_SPILL_MAX_FILES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
@@ -346,7 +347,7 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, now = Date.now(
   const TMP_ORPHAN_AGE_MS = 60_000;
   const files = [];
   for (const entry of entries) {
-    if (entry.startsWith('.tmp.')) {
+    if (TMP_ORPHAN_RE.test(entry)) {
       const tmpCandidate = resolve(baseReal, entry);
       if (!isInsideDir(baseReal, tmpCandidate)) continue;
       try {

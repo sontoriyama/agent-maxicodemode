@@ -340,7 +340,7 @@ export function normalizeError(err, { includeStack = false } = {}) {
 
 const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
 
-export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead } = {}) {
+export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead, onExplicitRead } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
   const helper = {
     dir: config.outDir,
@@ -352,6 +352,9 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
           && (Object.getPrototypeOf(nameOrPathOrOpts) === Object.prototype || Object.getPrototypeOf(nameOrPathOrOpts) === null);
         if (isPlainObject) {
           const { name, path, offset, maxChars } = nameOrPathOrOpts;
+          if (name !== undefined || path !== undefined) {
+            onExplicitRead?.();
+          }
           if (name !== undefined && (typeof name !== 'string' || name.trim().length === 0)) {
             throw new TypeError('spill.read({ name }) expects a non-empty string');
           }
@@ -366,6 +369,7 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
             onImplicitRead: name === undefined && path === undefined ? onImplicitRead : undefined,
           });
         }
+        onExplicitRead?.();
         if (typeof nameOrPathOrOpts !== 'string') {
           throw new TypeError(
             'spill.read(arg) expects an optional string path/filename or pagination options { name?, path?, offset?, maxChars? }',
@@ -844,6 +848,7 @@ export async function executeProgram({
   const runSpill = trackedSpillConfig
     ? createSpillHelper(trackedSpillConfig, {
       onImplicitRead: (info) => { lastImplicitSpillRead = info; },
+      onExplicitRead: () => { lastImplicitSpillRead = null; },
     })
     : spill;
 

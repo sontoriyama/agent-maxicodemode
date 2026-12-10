@@ -608,14 +608,19 @@ async function main() {
       const staticTools = registry.describe(opts.listFilter);
       const mcpResult = mcpBridge
         ? await mcpBridge.listAllWithStatus(opts.listFilter, { timeout: parseCatalogTimeoutMs() })
-        : { tools: [], unavailable: [], queriedCount: 0 };
+        : { tools: [], unavailable: [], unavailableReasons: {}, queriedCount: 0 };
       const visible = [...staticTools, ...mcpResult.tools]
         .filter((entry) => isAllowed(entry.name))
         .sort((a, b) => compareBinary(String(a.name ?? ''), String(b.name ?? '')));
       const hasSources = opts.plugins.length > 0 || Boolean(opts.manifestPath) || Boolean(mcpBridge);
       const payload = {
         tools: visible,
-        ...(mcpResult.unavailable.length > 0 ? { unavailable: mcpResult.unavailable } : {}),
+        ...(mcpResult.unavailable.length > 0 ? {
+          unavailable: mcpResult.unavailable,
+          ...(mcpResult.unavailableReasons && Object.keys(mcpResult.unavailableReasons).length > 0
+            ? { unavailableReasons: mcpResult.unavailableReasons }
+            : {}),
+        } : {}),
         ...(visible.length === 0 && !hasSources && mcpResult.unavailable.length === 0
           ? { hint: 'no tool sources configured; pass --plugins gh,engram, --mcp-config <file>, --mcp "alias=cmd", or --manifest <file>' }
           : {}),

@@ -21,6 +21,7 @@ const IGNORED_PROXY_PROPS = new Set([
   'inspect', '$$typeof',
 ]);
 const DEFAULT_TIMEOUT_MS = 60000;
+const SECONDS_TIMEOUT_THRESHOLD = 1000;
 const MAX_LIST_PAGES = 20;
 const MAX_BUFFER_CHARS = 16 * 1024 * 1024;
 const MODERN_PROTOCOL_VERSION = '2026-07-28';
@@ -123,6 +124,25 @@ function normalizeHttpTransport(raw, alias) {
   return norm;
 }
 
+function resolveConfigTimeout(cfg, alias) {
+  if (Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0) {
+    return cfg.timeoutMs;
+  }
+  if (typeof cfg.timeout === 'number' && Number.isFinite(cfg.timeout) && cfg.timeout > 0) {
+    if (cfg.timeout < SECONDS_TIMEOUT_THRESHOLD) {
+      const ms = Math.max(1000, Math.round(cfg.timeout * 1000));
+      if (process.env.CODEMODE_MCP_VERBOSE === '1') {
+        process.stderr.write(
+          `[codemode] mcp:${alias} config timeout=${cfg.timeout} interpreted as ${ms}ms (seconds; use "timeoutMs" for explicit milliseconds)\n`,
+        );
+      }
+      return ms;
+    }
+    return Math.round(cfg.timeout);
+  }
+  return DEFAULT_TIMEOUT_MS;
+}
+
 export function loadMcpConfig(configPath) {
   const fullPath = resolve(configPath);
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'));
@@ -132,6 +152,12 @@ export function loadMcpConfig(configPath) {
   }
   const servers = Object.create(null);
   for (const [alias, cfg] of Object.entries(rawServers)) {
+    if (cfg && typeof cfg === 'object' && cfg.disabled === true) {
+      if (process.env.CODEMODE_MCP_VERBOSE === '1') {
+        process.stderr.write(`[codemode] mcp:${alias} skipped (disabled: true)\n`);
+      }
+      continue;
+    }
     validateMcpAlias(alias);
     if (!cfg || typeof cfg !== 'object') {
       throw new Error(`MCP server "${alias}" must be an object`);
@@ -166,7 +192,7 @@ export function loadMcpConfig(configPath) {
         url: validateHttpUrl(cfg.url, `MCP server "${alias}" url`),
         transport: normalizeHttpTransport(cfg.transport ?? cfg.type, alias),
         headers,
-        timeout: Number.isInteger(cfg.timeout) && cfg.timeout > 0 ? cfg.timeout : DEFAULT_TIMEOUT_MS,
+        timeout: resolveConfigTimeout(cfg, alias),
       };
       continue;
     }
@@ -194,7 +220,7 @@ export function loadMcpConfig(configPath) {
       args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
       env,
       cwd: typeof cfg.cwd === 'string' ? cfg.cwd : undefined,
-      timeout: Number.isInteger(cfg.timeout) && cfg.timeout > 0 ? cfg.timeout : DEFAULT_TIMEOUT_MS,
+      timeout: resolveConfigTimeout(cfg, alias),
       inheritEnv: cfg.inheritEnv !== false,
     };
   }
@@ -954,6 +980,7 @@ export function createMcpBridge(servers = {}, opts) {
     );
     const results = [];
     const unavailableSet = new Set();
+    const unavailableReasonMap = new Map();
     for (let i = 0; i < settled.length; i++) {
       const outcome = settled[i];
       const alias = aliasesToQuery[i];
@@ -964,9 +991,11 @@ export function createMcpBridge(servers = {}, opts) {
           const client = clients.get(alias);
           client?.recycleIfNotReady?.();
         }
-        unavailableSet.add(alias);
         const hint = isTimedOut ? ' (adjust with CODEMODE_CATALOG_TIMEOUT_MS)' : '';
-        process.stderr.write(`[codemode] mcp:${alias} list-tools failed: ${msg}${hint}\n`);
+        const reason = `${msg}${hint}`;
+        unavailableSet.add(alias);
+        unavailableReasonMap.set(alias, reason);
+        process.stderr.write(`[codemode] mcp:${alias} list-tools failed: ${reason}\n`);
         continue;
       }
       for (const item of outcome.value) {
@@ -981,7 +1010,11 @@ export function createMcpBridge(servers = {}, opts) {
       }
     }
     const unavailable = [...unavailableSet].sort(compareBinary);
-    return { tools: results, unavailable, queriedCount: aliasesToQuery.length };
+    const unavailableReasons = Object.create(null);
+    for (const alias of unavailable) {
+      unavailableReasons[alias] = unavailableReasonMap.get(alias);
+    }
+    return { tools: results, unavailable, unavailableReasons, queriedCount: aliasesToQuery.length };
   }
 
   async function listAll(filter, callOpts) {
