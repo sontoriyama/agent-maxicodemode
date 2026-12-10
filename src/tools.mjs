@@ -57,9 +57,14 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
     const key = String(name).trim();
     if (!key || key === 'none' || seen.has(key)) continue;
     seen.add(key);
-    const plugin = BUILTIN_PLUGINS[key];
+    const plugin = Object.hasOwn(BUILTIN_PLUGINS, key) ? BUILTIN_PLUGINS[key] : null;
     if (!plugin) {
-      throw new Error(`unknown plugin: ${key} (available: ${Object.keys(BUILTIN_PLUGINS).join(', ')})`);
+      const parts = key.split(/\s+/).filter(Boolean);
+      const splitCsv = parts.length > 1 && parts.every((part) => Object.hasOwn(BUILTIN_PLUGINS, part));
+      const hint = splitCsv
+        ? `looks like your shell split the CSV; quote it: --plugins "${parts.join(',')}"`
+        : `available: ${Object.keys(BUILTIN_PLUGINS).join(', ')}`;
+      throw new Error(`unknown plugin: ${key} (${hint})`);
     }
     registry[plugin.namespace] = Object.assign(Object.create(null), plugin.api);
     for (const [fnName, fn] of Object.entries(plugin.api)) {

@@ -1362,3 +1362,45 @@ test('v0.10.10: unfiltered --list-tools with a large catalog emits a stderr narr
   assert.equal(JSON.parse(quiet.stdout).tools.length, 30);
   assert.doesNotMatch(quiet.stderr, /narrow with/);
 });
+
+test('v0.10.12: shell-split plugin CSV suggests quoting and unknown tool methods list valid keys', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cmdc-nits-'));
+  try {
+    const split = await runCli(['--plugins', 'gh engram', '-e', 'return 1'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(split.code, EXIT_CODES.USAGE_ERROR);
+    assert.match(split.stderr, /unknown plugin: gh engram/);
+    assert.match(split.stderr, /quote it: --plugins "gh,engram"/);
+
+    const unknown = await runCli(
+      ['--plugins', 'gh', '-e', 'return tools.gh.pr_status({ repo: "a/b", number: 1 });'],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    assert.equal(unknown.code, EXIT_CODES.PROGRAM_ERROR);
+    const message = JSON.parse(unknown.stdout).error.message;
+    assert.match(message, /tools\.gh\.pr_status does not exist; available: /);
+    assert.match(message, /prStatus/);
+
+    const bracket = await runCli(
+      ['--plugins', 'gh', '-e', 'return tools.gh["pr_status"]({ repo: "a/b", number: 1 });'],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    assert.match(JSON.parse(bracket.stdout).error.message, /tools\.gh\.pr_status does not exist/);
+
+    const valid = await runCli(['--plugins', 'gh', '-e', 'return typeof tools.gh.prStatus;'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(valid.code, EXIT_CODES.OK);
+    assert.equal(JSON.parse(valid.stdout).result, 'function');
+
+    // Inherited object properties must not be mistaken for plugin names.
+    const inherited = await runCli(['--plugins', 'toString', '-e', 'return 1'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(inherited.code, EXIT_CODES.USAGE_ERROR);
+    assert.match(inherited.stderr, /unknown plugin: toString/);
+
+    // No MCP servers configured: no truncated "available: " hint.
+    const noMcp = await runCli(['-e', 'return tools.mcp.foo();'], { CODEMODE_OUT_DIR: dir });
+    const noMcpMessage = JSON.parse(noMcp.stdout).error.message;
+    assert.doesNotMatch(noMcpMessage, /available:\s*$/);
+    assert.doesNotMatch(noMcpMessage, /does not exist/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

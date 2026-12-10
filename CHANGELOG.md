@@ -5,6 +5,36 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.12] - 2026-12-10
+
+Patch release with actionable error messages found while dogfooding the published global binary. No
+contract, flag, default or envelope changes; strictly additive hints.
+
+### Fixed
+
+- **`--plugins` values split by the shell (`src/tools.mjs`):** the npm-generated `.ps1` shim collapses an
+  unquoted `gh,engram` into the single argument `"gh engram"`, which previously failed with only
+  `unknown plugin: gh engram`. The error now recognizes that shape and suggests `--plugins "gh,engram"`.
+- **Inherited object properties accepted as plugin names (`src/tools.mjs`):** `--plugins toString` (or
+  `constructor`) crashed with `Cannot convert undefined or null to object`; plugin lookup now uses
+  `Object.hasOwn`, so it fails cleanly with exit `2` and the available plugin list.
+- **Missing `tools.<ns>.<method>` produced a bare `TypeError` (`src/executor.mjs`):** calling a non-existent
+  method (e.g. `tools.gh.pr_status` instead of `prStatus`) now appends a hint listing the valid methods
+  (`... does not exist; available: prStatus, issueStatus, searchPRs`). Detected in the executor's error
+  enrichment without a `Proxy`, with `Object.hasOwn` namespace checks, no hint when the namespace exposes no
+  keys, and a message pattern that matches both V8 (Node) and JavaScriptCore (Bun).
+
+### Documentation
+
+- **`spill.read()` contract (`README.md`):** the CLI Quick Start now distinguishes `spill.read(name?)`
+  (returns the whole parsed envelope for in-RAM filtering) from `spill.read(name, { offset, maxChars })`
+  (paginated text).
+
+### Tests
+
+- Added a regression test covering the shell-split plugin CSV, dot/bracket notation for unknown methods,
+  inherited-property plugin names, and the no-hint case when no MCP namespace is configured.
+
 ## [0.10.11] - 2026-12-10
 
 Patch fixing a platform-sensitive truncation bug found by pre-announcement testing (macOS CI had been red).

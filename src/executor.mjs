@@ -241,6 +241,7 @@ const UNDEFINED_PROP_READ_RE = /Cannot read properties of undefined \(reading '(
 const JSC_UNDEFINED_PROP_READ_RE = /undefined is not an object \(evaluating '(.+)'\)$/;
 const ILLEGAL_RETURN_RE = /illegal return statement|return statements are only valid inside functions/i;
 const NOT_DEFINED_RE = /^([A-Za-z_$][\w$]*) is not defined$|^Can't find variable: ([A-Za-z_$][\w$]*)$/;
+const NOT_A_FUNCTION_RE = /^(.+?) is not a function(?:\. \(In [\s\S]*\))?$/;
 
 function extractUndefinedPropRead(message) {
   const v8 = UNDEFINED_PROP_READ_RE.exec(message);
@@ -256,6 +257,32 @@ function extractUndefinedPropRead(message) {
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toolPath(...segments) {
+  let path = 'tools';
+  for (const segment of segments) {
+    path += /^[A-Za-z_$][\w$]*$/.test(segment) ? `.${segment}` : `["${segment}"]`;
+  }
+  return path;
+}
+
+function extractMissingToolHint(message, registry) {
+  const match = NOT_A_FUNCTION_RE.exec(message);
+  if (!match) return null;
+  const expr = match[1].trim();
+  const hit = /^tools\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*['"]([^'"]+)['"]\s*\])$/.exec(expr);
+  if (!hit) return null;
+  const ns = hit[1];
+  const prop = hit[2] ?? hit[3];
+  if (!registry || !Object.hasOwn(registry, ns)) return null;
+  const api = registry[ns];
+  if (!api || typeof api !== 'object') return null;
+  const keys = Object.keys(api);
+  if (keys.length === 0 || keys.includes(prop)) return null;
+  const shown = keys.slice(0, 12).join(', ');
+  const more = keys.length > 12 ? ` (+${keys.length - 12} more; see --list-tools)` : '';
+  return `${toolPath(ns, prop)} does not exist; available: ${shown}${more}`;
 }
 
 function matchesDirectNamespaceRead(source, ns, escapedProp) {
@@ -326,7 +353,10 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
     return normalized;
   }
   const prop = extractUndefinedPropRead(err.message);
-  if (!prop) return normalized;
+  if (!prop) {
+    const fnHint = extractMissingToolHint(err.message, registry);
+    return fnHint ? appendHint(normalized, fnHint) : normalized;
+  }
   const escapedProp = escapeRegex(prop);
   const hints = [];
   for (const pluginName of BUILTIN_PLUGIN_NAMES) {

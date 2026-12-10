@@ -69,7 +69,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (~140 ms direct cold start; pin @0.10.11 for deterministic CI)
+# 1. Install globally (~140 ms direct cold start; pin @0.10.12 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2. Wire it to your agent (REQUIRED in CLI mode so your agent actually invokes it)
@@ -87,7 +87,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "0.10.11",
+  "version": "0.10.12",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -142,6 +142,7 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 mcp-code-mode --always-spill -e "return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, tag: ['a', 'b', 'a', 'b'][id - 1] }));"
 
 # 2. Filter the spilled JSON from step 1 without re-running tools (pass spill.path or basename in parallel runs)
+#    spill.read(name?) returns the whole parsed envelope for in-RAM filtering; use spill.read(name, { offset, maxChars }) to page text.
 mcp-code-mode -e "return spill.read().result.filter((x) => x.tag === 'b');"
 
 # 3. Discover tools from your own MCP servers (pass a filter to narrow big catalogs: --list-tools <alias>)
@@ -175,7 +176,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.10.11",
+  "version": "0.10.12",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
