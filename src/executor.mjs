@@ -25,6 +25,7 @@ import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } f
 export { ensureOutDir, resolveOutDirConfig, SpillSecurityError };
 
 export const DEFAULT_MAX_CHARS = 32000;
+export const MIN_MAX_CHARS = 200;
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const MODULE_SYNTAX_RE = /cannot use import statement outside a module|unexpected (?:token|keyword) 'export'|cannot use 'import\.meta' outside a module|import\.meta is only valid inside modules|unexpected (?:identifier|string literal|token '[{*]')[^]*import call expects/i;
@@ -61,12 +62,18 @@ let savedConsole = null;
 let savedStdoutWrite = null;
 let savedProcessExit = null;
 
-export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
+function parseLimit(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
     return DEFAULT_MAX_CHARS;
   }
   const n = Number(raw);
   return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_CHARS;
+}
+
+// Env/config budget: floored at MIN_MAX_CHARS so bounded envelopes stay valid JSON.
+export function parseMaxChars(raw = process.env.CODEMODE_MAX_OUTPUT_CHARS) {
+  const n = parseLimit(raw);
+  return Math.max(MIN_MAX_CHARS, n);
 }
 
 export function safeJsonStringify(value, space = 0) {
@@ -86,7 +93,7 @@ export function safeJsonStringify(value, space = 0) {
 }
 
 export function boundOutput(text, maxChars = parseMaxChars()) {
-  const limit = parseMaxChars(maxChars);
+  const limit = parseLimit(maxChars);
   if (text.length <= limit) return { text, truncated: false };
   const marker = '\n… code mode output truncated …\n';
   if (limit <= marker.length) {
@@ -174,6 +181,8 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     totalChars: outcome.text.length,
     spill: { path: outcome.spillPath },
   };
+  // Success only: core plus the actionable hint (errors prioritize the real message).
+  const coreWithHint = outcome.ok && hint ? { ...core, hint } : null;
   const compact = {
     ok: outcome.ok,
     version: envelope.version,
@@ -208,13 +217,15 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ...(hint ? { hint } : {}),
   };
 
-  for (const candidate of [full, compact, core, bare]) {
+  for (const candidate of [full, compact, coreWithHint, core, bare]) {
+    if (!candidate) continue;
     const text = safeJsonStringify(candidate);
     if (text.length <= outcome.maxChars) {
       return { text, truncated: true };
     }
   }
-  return boundOutput(safeJsonStringify(bare), outcome.maxChars);
+  // Last resort: never cut JSON mid-token; a minimal valid envelope may exceed an absurdly tight budget.
+  return { text: safeJsonStringify(bare), truncated: true };
 }
 
 function formatLogPart(part) {

@@ -4,3 +4,12 @@ node_modules/
 *.log
 *.tgz
 
+
+# Local worker/audit artifacts (never publish)
+.commandcode/
+.agent/
+.engram/
+respuesta-gemini-*.txt
+ultima_respuesta_gemini.txt
+DIFF-PARA-AUDITAR.TXT
+enviar-a-gemi*.md

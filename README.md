@@ -69,7 +69,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (~140 ms direct cold start; pin @0.10.10 for deterministic CI)
+# 1. Install globally (~140 ms direct cold start; pin @0.10.11 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2. Wire it to your agent (REQUIRED in CLI mode so your agent actually invokes it)
@@ -87,7 +87,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "0.10.10",
+  "version": "0.10.11",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -175,7 +175,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.10.10",
+  "version": "0.10.11",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -266,7 +266,7 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~0.5k-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.
 - `--version` / `-v`, `--help` / `-h`: print the version or the usage text to stdout and exit `0`.
-- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_QUIET` (`1` to suppress the per-run `[codemode] v... N chars` stderr summary line), `CODEMODE_MCP_VERBOSE` (`1`).
+- `CODEMODE_MAX_OUTPUT_CHARS` (`32000`, minimum `200`), `CODEMODE_MAX_STDIN_BYTES` (`1048576`), `CODEMODE_OUT_DIR` (`<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>`), `CODEMODE_SPILL_MAX_FILES` (`50`, `0` = unlimited), `CODEMODE_SPILL_TTL_MS` (`604800000` / 7d, `0` = no expiry), `CODEMODE_CATALOG_TIMEOUT_MS` (`15000` ms — first-call cold-start timeout for hanging upstreams; in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms), `CODEMODE_QUIET` (`1` to suppress the per-run `[codemode] v... N chars` stderr summary line), `CODEMODE_MCP_VERBOSE` (`1`).
 
 Unknown `--flags` are usage errors (`exit 2`), never treated as program paths. Every CLI program run isolates `stdout` and `process.exit()`, guaranteeing a valid JSON envelope on `stdout` (with `version`, `unavailable` whenever `await listTools()` observed failed/backoff upstreams during that run, and `spill.path` when truncated) and a deterministic exit code:
 

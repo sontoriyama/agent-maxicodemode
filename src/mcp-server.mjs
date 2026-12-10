@@ -226,8 +226,8 @@ export async function runMcpServer({
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     return formatBoundedEnvelope(outcome, {
       hint: spillBasename
-        ? `Output exceeded CODEMODE_MAX_OUTPUT_CHARS; page with read_spill({ name: "${spillBasename}" }).`
-        : 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS.',
+        ? `Truncated; page with read_spill({ name: "${spillBasename}" }).`
+        : 'Truncated; output exceeded limit.',
     }).text;
   }
 

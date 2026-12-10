@@ -21,6 +21,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  MIN_MAX_CHARS,
   parseIncludeStackEnv,
   parseMaxChars,
   resolveOutDirConfig,
@@ -34,6 +35,7 @@ export {
   DEFAULT_MAX_CHARS,
   executeProgram,
   formatBoundedEnvelope,
+  MIN_MAX_CHARS,
   parseMaxChars,
   safeJsonStringify,
   validateProgram,
@@ -792,8 +794,8 @@ async function main() {
     const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
       hint: spillBasename
-        ? `Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect with spill.read("${spillBasename}").`
-        : 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS.',
+        ? `Truncated; inspect with spill.read("${spillBasename}").`
+        : 'Truncated; output exceeded limit.',
     });
     const outPath = outcome.spillPath;
     const spillNote = outPath

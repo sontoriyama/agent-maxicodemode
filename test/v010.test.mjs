@@ -836,6 +836,32 @@ test('--serve-mcp truncated run_code hint names exact spill basename for read_sp
   }
 });
 
+test('--serve-mcp truncated run_code keeps hint even with a very long spill path', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'codemode-longpath-'));
+  const outDir = join(base, 'x'.repeat(40), 'y'.repeat(40));
+  const srv = startMcpServer([], {
+    CODEMODE_OUT_DIR: outDir,
+    CODEMODE_MAX_OUTPUT_CHARS: '500',
+  });
+  try {
+    await srv.request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'longpath-test', version: '1.0.0' },
+    });
+    const res = await srv.request('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'return { blob: "X".repeat(2000) };' },
+    });
+    const env = JSON.parse(res.result.content[0].text);
+    assert.equal(env.truncated, true);
+    assert.ok(env.hint?.includes(`read_spill({ name: "${basename(env.spill.path)}" })`));
+  } finally {
+    await srv.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('loadMcpConfig honors disabled: true and normalizes Cline-style seconds timeout vs explicit timeoutMs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'codemode-v0106-cfg-'));
   try {
@@ -1042,6 +1068,43 @@ test('formatBoundedEnvelope preserves additive cancelled: true alongside error.k
   assert.equal(parsed.ok, false);
   assert.equal(parsed.cancelled, true);
   assert.equal(parsed.error?.kind, 'exception');
+});
+
+test('formatBoundedEnvelope degradation chain: hint on success, error message preserved, always valid JSON', () => {
+  const mk = (ok, maxChars, spillPath) => {
+    const env = {
+      ok,
+      version: '0.10.11',
+      program: 'run_code',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:00:01.000Z',
+      logs: ['x'.repeat(2000)],
+      ...(ok ? {} : { error: { kind: 'exception', name: 'Error', message: 'BOOM_' + 'E'.repeat(1200) } }),
+      stats: { toolCalls: 0, turnsSaved: 0, durationMs: 10 },
+    };
+    return { ok, envelope: env, text: JSON.stringify(env), maxChars, spillPath };
+  };
+  const hint = 'Truncated; page with read_spill({ name: "a.json" }).';
+  const longPath = '/p/' + 'd'.repeat(120) + '/a.json';
+  // success + long path + tight budget: hint survives via coreWithHint
+  for (const max of [350, 500]) {
+    const ok = formatBoundedEnvelope(mk(true, max, longPath), { hint });
+    const parsed = JSON.parse(ok.text);
+    assert.ok(ok.text.length <= max, `len ${ok.text.length} > ${max}`);
+    assert.equal(parsed.hint, hint);
+  }
+  // error at 700: real message prefix retained, not the bare placeholder
+  const err = formatBoundedEnvelope(mk(false, 700, '/tmp/a.json'), { hint });
+  assert.ok(JSON.parse(err.text).error.message.startsWith('BOOM_'));
+  // absurdly tight budget + long path: still valid JSON with spill path
+  const tiny = formatBoundedEnvelope(mk(true, 200, longPath + longPath), { hint });
+  assert.equal(JSON.parse(tiny.text).truncated, true);
+  assert.equal(JSON.parse(tiny.text).spill.path, longPath + longPath);
+  const tinyErr = JSON.parse(formatBoundedEnvelope(mk(false, 200, longPath + longPath), { hint }).text);
+  assert.equal(tinyErr.ok, false);
+  assert.equal(tinyErr.truncated, true);
+  assert.equal(typeof tinyErr.error?.message, 'string');
+  assert.equal(tinyErr.spill.path, longPath + longPath);
 });
 
 test('--serve-mcp list_tools scopes unavailable when filter targets a healthy alias prefix', async () => {

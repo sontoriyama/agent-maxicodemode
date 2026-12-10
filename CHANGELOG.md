@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.11] - 2026-12-10
+
+Patch fixing a platform-sensitive truncation bug found by pre-announcement testing (macOS CI had been red).
+
+### Fixed
+
+- **Truncated success envelopes lost their actionable hint when the spill path was long (src/executor.mjs):** the degraded `core` candidate omitted `hint`, so whether it survived depended on spill-path length vs `CODEMODE_MAX_OUTPUT_CHARS` (platform-dependent). A new `coreWithHint` candidate (success only) sits between `compact` and `core`; on errors the real error message is prioritized so it is no longer degraded to the `bare` placeholder.
+- **`CODEMODE_MAX_OUTPUT_CHARS` below ~180 produced truncated, invalid JSON envelopes:** values are now floored at `200` (`MIN_MAX_CHARS`), and the last-resort fallback emits a minimal valid JSON envelope instead of cutting JSON mid-token.
+
+### Changed
+
+- Truncation hints are shorter (`Truncated; page with read_spill(...)` / `Truncated; inspect with spill.read(...)`) so they fit tighter budgets. The exact spill basename is still included.
+- `.gitignore` now excludes local worker/audit artifacts (`.commandcode/`, `.agent/`, `.engram/`, `respuesta-gemini-*.txt`, etc.).
+
+### Tests
+
+- Added a regression test for hint survival with a very long spill path, plus unit tests for the envelope degradation chain.
+
 ## [0.10.10] - 2026-12-10
 
 Strictly additive UX patch from pre-announcement dogfooding of the published global binary.

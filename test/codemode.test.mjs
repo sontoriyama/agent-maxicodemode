@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { boundOutput, DEFAULT_MAX_CHARS, EXIT_CODES, isDirectCliRun, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
+import { boundOutput, DEFAULT_MAX_CHARS, EXIT_CODES, isDirectCliRun, MIN_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
 import { createSpillHelper, ensureOutDir, executeProgram, readSpillPage, resolveOutDirConfig, SpillSecurityError } from '../src/executor.mjs';
 import { parseSpillMaxFiles, parseSpillTtlMs, pruneSpillDir } from '../src/spill.mjs';
 import { clampConcurrency, createManifestTools, createRegistry, engram, execJson, execTool, gh, mapBounded, MAX_CONCURRENCY, ToolCallError, tools } from '../src/tools.mjs';
@@ -22,7 +22,8 @@ test('parseMaxChars falls back on empty, NaN, zero, or negative values', () => {
   assert.equal(parseMaxChars('0'), DEFAULT_MAX_CHARS);
   assert.equal(parseMaxChars('0.5'), DEFAULT_MAX_CHARS);
   assert.equal(parseMaxChars('-5'), DEFAULT_MAX_CHARS);
-  assert.equal(parseMaxChars('120'), 120);
+  assert.equal(parseMaxChars('120'), MIN_MAX_CHARS);
+  assert.equal(parseMaxChars('250'), 250);
 });
 
 test('boundOutput returns text unchanged when under limit and preserves head+tail over limit', () => {
@@ -191,13 +192,13 @@ test('runner truncates stdout on small CODEMODE_MAX_OUTPUT_CHARS and handles inv
     assert.equal(JSON.parse(readFileSync(bounded.spill.path, 'utf8')).result.payload.length, 500);
     assert.ok(stderr.includes('output-limit:'));
 
-    // Tiny limit smaller than even the minimal core JSON envelope falls back to boundOutput
+    // Tiny limit is floored to MIN_MAX_CHARS, so stdout stays valid JSON
     const tiny = await execFileAsync(
       process.execPath,
       [RUNNER, prog],
       { env: { ...process.env, CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '80' } },
     );
-    assert.ok(tiny.stdout.includes('code mode output truncated'));
+    assert.equal(JSON.parse(tiny.stdout).truncated, true);
     assert.ok(tiny.stderr.includes('output-limit:'));
 
     const resBad = await execFileAsync(
