@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.5] - 2026-12-10
+
+Patch release hardening parallel `spill.read()` safety, resolving the `--doctor` `contentDrift` status contradiction with a 3-tier `--skills` policy, and making the README Quick Start copy-paste safe across Windows and POSIX.
+
+### Added
+
+- **`--doctor --skills strict` (`src/doctor.mjs`, `src/run.mjs`):** Added a third enforcement level (`strict`) alongside `warn` (default) and `error`. Same-version skill content edits now report `status: "drift"` (keeping `contentDrift: true` for JSON compatibility) plus an actionable `fix` command; `--skills warn` and `--skills error` surface `"drift"` without breaking CI on minor text tweaks, while `--skills strict` blocks on both `"outdated"` and `"drift"`.
+- **Implicit `spill.read()` failure diagnostics (`src/executor.mjs`, `src/spill.mjs`):** When a program calls `spill.read()` with no arguments and subsequently throws an error (e.g., cross-call aliasing in parallel shell runs), `error.hint` now reports the exact spill basename resolved and up to 3 other recent spills in the same `outDir` (~10 s window), with zero noise on successful runs.
+
+### Fixed
+
+- **Atomic spill file writes (`src/executor.mjs`):** Spill envelopes now write to a private `.tmp.<pid>.<rand>` file (`0o600`, `wx`) and atomically `renameSync` into place, eliminating torn reads (`SyntaxError`) when another run reads from the same `outDir` concurrently.
+- **Explicit spill basename in truncation hints (`src/run.mjs`, `src/mcp-server.mjs`):** Truncated CLI and `--serve-mcp` envelopes now emit `spill.read("<basename>")` and `read_spill({ name: "<basename>" })` respectively instead of guiding agents toward argumentless `spill.read()`.
+
+### Documentation
+
+- **Cross-shell Quick Start & parallel spill guidance (`README.md`, `SKILL.md`, `skills/commandcode/SKILL.md`, `skills/antigravity/SKILL.md`):** Replaced the POSIX-only Quick Start first snippet with a single-line `-e "..."` command that works in Bash, Zsh, PowerShell, and `cmd.exe`, added explicit multiline `--body-file` / Bash / PowerShell examples, and documented passing explicit `spill.path` / basename in parallel runs.
+
 ## [0.10.4] - 2026-12-10
 
 Patch release with pre-announcement UX and documentation polish based on end-to-end testing of the published package.

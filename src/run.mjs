@@ -396,7 +396,7 @@ function usageText() {
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill] [--include-stack]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
-    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|off>]',
+    '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
@@ -774,8 +774,11 @@ async function main() {
       await mcpBridge?.closeAll();
     }
 
+    const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     const { text: shown, truncated } = formatBoundedEnvelope(outcome, {
-      hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect spill.path with spill.read().',
+      hint: spillBasename
+        ? `Output exceeded CODEMODE_MAX_OUTPUT_CHARS; inspect with spill.read("${spillBasename}").`
+        : 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS.',
     });
     const outPath = outcome.spillPath;
     const spillNote = outPath

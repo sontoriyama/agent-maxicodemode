@@ -3,6 +3,7 @@
 // does not fit) so a host can batch many tool calls in a single turn.
 // stdout is the JSON-RPC transport: it is captured raw at import time and every
 // diagnostic goes to stderr. This is a runner, not a sandbox.
+import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
@@ -222,8 +223,11 @@ export async function runMcpServer({
     if (!outcome.spillPath && outcome.spillError) {
       stderrWrite(`[codemode] spill-failed: ${outcome.spillError}\n`);
     }
+    const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
     return formatBoundedEnvelope(outcome, {
-      hint: 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS; page spill.path with read_spill.',
+      hint: spillBasename
+        ? `Output exceeded CODEMODE_MAX_OUTPUT_CHARS; page with read_spill({ name: "${spillBasename}" }).`
+        : 'Output exceeded CODEMODE_MAX_OUTPUT_CHARS.',
     }).text;
   }
 

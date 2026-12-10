@@ -43,8 +43,8 @@ mcp-code-mode --mcp-config .mcp.json -e '
 # 3. Opt-in gh / engram CLI plugins
 mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
-# 4. Re-filter the latest spill without re-running tools
-mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
+# 4. Re-filter a spilled output without re-running tools (in parallel runs, pass your own spill.path or basename)
+mcp-code-mode -e "return spill.read().result.slice(0, 10);"
 ```
 
 Program modes & scope:

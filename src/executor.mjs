@@ -4,8 +4,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
@@ -13,6 +13,7 @@ import vm from 'node:vm';
 import { mergeSignals } from './core.mjs';
 import {
   ensureOutDir,
+  listRecentSpillSiblings,
   normalizeOutConfig,
   pruneSpillDir,
   resolveOutDirConfig,
@@ -337,9 +338,11 @@ export function normalizeError(err, { includeStack = false } = {}) {
   return { kind: 'exception', message: formatLogPart(err) };
 }
 
-export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
+const SPILL_OUT_CONFIG = Symbol('codemode.spillOutConfig');
+
+export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onImplicitRead } = {}) {
   const config = normalizeOutConfig(outDirOrConfig);
-  return Object.freeze({
+  const helper = {
     dir: config.outDir,
     read(nameOrPathOrOpts) {
       if (nameOrPathOrOpts !== undefined) {
@@ -355,7 +358,13 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
           if (path !== undefined && (typeof path !== 'string' || path.trim().length === 0)) {
             throw new TypeError('spill.read({ path }) expects a non-empty string');
           }
-          return readSpillPage(config, { name, path, offset, maxChars });
+          return readSpillPage(config, {
+            name,
+            path,
+            offset,
+            maxChars,
+            onImplicitRead: name === undefined && path === undefined ? onImplicitRead : undefined,
+          });
         }
         if (typeof nameOrPathOrOpts !== 'string') {
           throw new TypeError(
@@ -368,17 +377,31 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig()) {
           );
         }
       }
-      return JSON.parse(readFileSync(resolveSpillTarget(config, nameOrPathOrOpts), 'utf8'));
+      const target = resolveSpillTarget(config, nameOrPathOrOpts);
+      if (nameOrPathOrOpts === undefined && typeof onImplicitRead === 'function') {
+        onImplicitRead({ path: target, name: basename(target) });
+      }
+      return JSON.parse(readFileSync(target, 'utf8'));
     },
+  };
+  Object.defineProperty(helper, SPILL_OUT_CONFIG, {
+    value: config,
+    enumerable: false,
+    configurable: false,
+    writable: false,
   });
+  return Object.freeze(helper);
 }
 
 const SPILL_READ_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_SPILL_PAGE_CHARS = 20000;
 const MAX_SPILL_PAGE_CHARS = 1000000;
 
-export function readSpillPage(outDirOrConfig, { name, path, offset = 0, maxChars = DEFAULT_SPILL_PAGE_CHARS } = {}) {
+export function readSpillPage(outDirOrConfig, { name, path, offset = 0, maxChars = DEFAULT_SPILL_PAGE_CHARS, onImplicitRead } = {}) {
   const target = resolveSpillTarget(outDirOrConfig, name ?? path);
+  if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
+    onImplicitRead({ path: target, name: basename(target) });
+  }
   const requested = Number(offset);
   const start = Number.isInteger(requested) && requested > 0 ? requested : 0;
   const limit = Number.isInteger(maxChars) && maxChars > 0
@@ -816,6 +839,14 @@ export async function executeProgram({
   };
 
   let timer = null;
+  let lastImplicitSpillRead = null;
+  const trackedSpillConfig = spill?.[SPILL_OUT_CONFIG] ?? null;
+  const runSpill = trackedSpillConfig
+    ? createSpillHelper(trackedSpillConfig, {
+      onImplicitRead: (info) => { lastImplicitSpillRead = info; },
+    })
+    : spill;
+
   let hooksAcquired = false;
   let listenerAttached = false;
   const execMeta = { isModuleSyntax: mode === 'file' };
@@ -842,7 +873,7 @@ export async function executeProgram({
     const scope = {
       tools: registry,
       args,
-      spill,
+      spill: runSpill,
       listTools,
       callTool,
       mapBounded: scopedMapBounded,
@@ -894,6 +925,22 @@ export async function executeProgram({
       normalizeError(effectiveError, { includeStack: Boolean(includeStack) }),
       { mode, source, registry, isModuleSyntax: execMeta.isModuleSyntax },
     );
+    if (
+      lastImplicitSpillRead !== null
+      && errorPayload.kind !== 'timeout'
+      && errorPayload.kind !== 'process-exit'
+    ) {
+      const siblings = listRecentSpillSiblings(trackedSpillConfig ?? outDir, lastImplicitSpillRead.name, {
+        windowMs: 10_000,
+        limit: 3,
+      });
+      const siblingNote = siblings.length > 0 ? ` (other recent spills: ${siblings.join(', ')})` : '';
+      const implicitHint = `spill.read() with no arguments resolved latest spill "${lastImplicitSpillRead.name}"${siblingNote}; in parallel runs pass the explicit filename or spill.path: spill.read("${lastImplicitSpillRead.name}")`;
+      errorPayload = {
+        ...errorPayload,
+        hint: errorPayload.hint ? `${errorPayload.hint} | ${implicitHint}` : implicitHint,
+      };
+    }
   } finally {
     ctx.finished = true;
     if (timer) clearTimeout(timer);
@@ -976,18 +1023,25 @@ export async function executeProgram({
   let outPath = null;
   let spillError = null;
   if (shouldSpill) {
+    let tmpPath = null;
     try {
       const realOutDir = ensureOutDir(outConfig);
       outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
       serialized = serialize(outPath);
       truncated = serialized.text.length > maxChars;
-      writeFileSync(outPath, serialized.text, { mode: 0o600, flag: 'wx' });
+      tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+      writeFileSync(tmpPath, serialized.text, { mode: 0o600, flag: 'wx' });
+      renameSync(tmpPath, outPath);
+      tmpPath = null;
       try {
         pruneSpillDir(outConfig, { keepPath: outPath });
       } catch {
         // Best-effort retention cleanup; never fail a completed run.
       }
     } catch (e) {
+      if (tmpPath && e?.code !== 'EEXIST') {
+        try { unlinkSync(tmpPath); } catch {}
+      }
       if (e instanceof SpillSecurityError) throw e;
       spillError = e?.code || (e instanceof Error ? e.message : String(e));
       log(`[codemode] spill-write-failed: ${e instanceof Error ? e.message : String(e)}`);

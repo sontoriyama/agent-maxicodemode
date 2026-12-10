@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
@@ -193,19 +193,32 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const ccDir = join(fakeHome, '.commandcode', 'skills', 'mcp-code-mode');
     mkdirSync(ccDir, { recursive: true });
     const ccPath = join(ccDir, 'SKILL.md');
-    // Same skill_version: "2", slightly edited body => ok with contentDrift: true (not outdated!)
+    // Same skill_version: "2", slightly edited body => status: "drift" with contentDrift: true + fix (non-blocking under --skills error, blocking under --skills strict)
     writeFileSync(ccPath, `${renderSkill('commandcode')}\n<!-- local user note -->\n`, 'utf8');
 
-    const report = runDoctor({ version: '0.10.0', homeDir: fakeHome, skillsPolicy: 'error' });
+    const report = runDoctor({ version: '0.10.5', homeDir: fakeHome, skillsPolicy: 'error' });
     assert.equal(report.ok, true);
     assert.equal(typeof report.entrypoint?.script, 'string');
     assert.match(report.entrypoint.script, /run\.mjs$/);
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
-    assert.equal(ccEntry.status, 'ok');
+    assert.equal(ccEntry.status, 'drift');
     assert.equal(ccEntry.skillVersion, '2');
     assert.equal(ccEntry.contentDrift, true);
+    assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
+
+    // --skills strict blocks on drift
+    const strictReport = runDoctor({ version: '0.10.5', homeDir: fakeHome, skillsPolicy: 'strict' });
+    assert.equal(strictReport.ok, false);
+    const strictEntry = strictReport.skills.find((s) => s.target === 'commandcode');
+    assert.equal(strictEntry.status, 'drift');
+    assert.equal(strictEntry.contentDrift, true);
+    assert.equal(strictEntry.blocking, true);
+    assert.match(strictEntry.fix, /--install-skill commandcode --force/);
+
+    // CLI parses --skills strict
+    assert.equal(parseCliArgs(['--doctor', '--skills', 'strict']).skillsPolicy, 'strict');
 
     // Older skill_version: "1" => outdated
     writeFileSync(ccPath, '---\nname: mcp-code-mode\nskill_version: "1"\ndescription: old\n---\n# old\n', 'utf8');
@@ -714,5 +727,110 @@ test('v0.10.4: spill.read() cross-CWD error prints active CODEMODE_OUT_DIR and h
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('implicit spill.read() attaches actionable error.hint on failure, stays silent on success, and truncated hints include exact basename', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'codemode-v0105-spill-'));
+  try {
+    // 1. First spill: array result
+    const first = await runCli(
+      ['--always-spill', '-e', 'return [1, 2, 3];'],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(first.code, EXIT_CODES.OK, first.stderr);
+    const firstName = basename(JSON.parse(first.stdout).spill.path);
+
+    // Small delay so mtimeMs / name clearly orders second after first
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 2. Second spill (truncated): object result (different shape)
+    const second = await runCli(
+      ['-e', 'return { blob: "B".repeat(2000) };'],
+      { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '500' },
+    );
+    assert.equal(second.code, EXIT_CODES.OK, second.stderr);
+    const secondEnv = JSON.parse(second.stdout);
+    const secondName = basename(secondEnv.spill.path);
+    assert.equal(secondEnv.truncated, true);
+    assert.ok(
+      secondEnv.hint.includes(`spill.read("${secondName}")`),
+      `expected truncation hint to include exact basename, got: ${secondEnv.hint}`,
+    );
+
+    // Atomic write should leave no orphan .tmp.* files
+    const dirEntries = readdirSync(outDir);
+    assert.equal(dirEntries.some((f) => f.startsWith('.tmp.')), false);
+
+    // 3. Implicit spill.read() fails on shape mismatch => error.hint names resolved file + recent sibling
+    const failedImplicit = await runCli(
+      ['-e', 'return spill.read().result.filter((x) => x > 1);'],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(failedImplicit.code, EXIT_CODES.PROGRAM_ERROR);
+    const failEnv = JSON.parse(failedImplicit.stdout);
+    assert.equal(failEnv.error.name, 'TypeError');
+    assert.equal(typeof failEnv.error.hint, 'string');
+    assert.ok(failEnv.error.hint.includes(secondName), `expected hint to name ${secondName}, got: ${failEnv.error.hint}`);
+    assert.ok(failEnv.error.hint.includes(firstName), `expected hint to list recent sibling ${firstName}, got: ${failEnv.error.hint}`);
+
+    // 4. Explicit spill.read(name) failing does NOT attach implicit-spill hint
+    const failedExplicit = await runCli(
+      ['-e', 'return spill.read(args.name).result.filter((x) => x > 1);', JSON.stringify({ name: secondName })],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(failedExplicit.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.equal(JSON.parse(failedExplicit.stdout).error.hint, undefined);
+
+    // 5. Paginated implicit spill.read({ offset: 0 }) failing also attaches error.hint
+    const failedPaginated = await runCli(
+      ['-e', 'const page = spill.read({ offset: 0, maxChars: 20 }); return page.nonExistent.boom();'],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(failedPaginated.code, EXIT_CODES.PROGRAM_ERROR);
+    const pageFailEnv = JSON.parse(failedPaginated.stdout);
+    assert.equal(pageFailEnv.error.name, 'TypeError');
+    assert.ok(pageFailEnv.error.hint?.includes(secondName), `expected paginated implicit hint to name ${secondName}, got: ${pageFailEnv.error.hint}`);
+
+    // 6. Implicit spill.read() succeeding has no hint noise
+    const okImplicit = await runCli(
+      ['-e', 'return spill.read().result.blob.length;'],
+      { CODEMODE_OUT_DIR: outDir },
+    );
+    assert.equal(okImplicit.code, EXIT_CODES.OK, okImplicit.stderr);
+    const okEnv = JSON.parse(okImplicit.stdout);
+    assert.equal(okEnv.result, 2000);
+    assert.equal(okEnv.hint, undefined);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('--serve-mcp truncated run_code hint names exact spill basename for read_spill', async () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'codemode-v0105-mcp-'));
+  const srv = startMcpServer([], {
+    CODEMODE_OUT_DIR: outDir,
+    CODEMODE_MAX_OUTPUT_CHARS: '500',
+  });
+  try {
+    await srv.request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'v0105-test', version: '1.0.0' },
+    });
+    const res = await srv.request('tools/call', {
+      name: 'run_code',
+      arguments: { code: 'return { blob: "X".repeat(2000) };' },
+    });
+    const env = JSON.parse(res.result.content[0].text);
+    assert.equal(env.truncated, true);
+    const expectedName = basename(env.spill.path);
+    assert.ok(
+      env.hint.includes(`read_spill({ name: "${expectedName}" })`),
+      `expected MCP truncation hint to include exact basename, got: ${env.hint}`,
+    );
+  } finally {
+    await srv.close();
+    rmSync(outDir, { recursive: true, force: true });
   }
 });

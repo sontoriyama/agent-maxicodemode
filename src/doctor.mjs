@@ -9,7 +9,7 @@ import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
-export const VALID_SKILLS_POLICIES = Object.freeze(['error', 'warn', 'off']);
+export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
 
 export const SKILL_FILES = Object.freeze(Object.assign(Object.create(null), {
   default: new URL('../SKILL.md', import.meta.url),
@@ -312,13 +312,14 @@ function checkSkillFile({ target, filePath, explicit, inferTarget = false }) {
     return {
       target,
       path: filePath,
-      status: 'ok',
+      status: 'drift',
       ...(explicit ? { explicit: true } : {}),
       ...(isSymlink ? { isSymlink: true } : {}),
       skillVersion: actualSkillVersion,
       contentDrift: true,
       actualSha256,
       expectedSha256,
+      ...(isSymlink ? {} : { fix: `mcp-code-mode --install-skill ${target}${fixFlag} --force` }),
     };
   }
   return {
@@ -440,11 +441,18 @@ export function runDoctor({
     }
 
     skills = rawSkills.map((entry) => {
-      const isFailingStatus = entry.status !== 'ok' && !(entry.status === 'missing' && !entry.explicit);
-      const inBlockingScope = skillsPolicy === 'error' && (!hasExplicitSkill || Boolean(entry.explicit));
+      const isFailingStatus = entry.status !== 'ok'
+        && !(entry.status === 'missing' && !entry.explicit)
+        && !(entry.status === 'drift' && skillsPolicy !== 'strict');
+      const inBlockingScope = (skillsPolicy === 'error' || skillsPolicy === 'strict')
+        && (!hasExplicitSkill || Boolean(entry.explicit));
       const blocking = Boolean(isFailingStatus && inBlockingScope);
-      const hint = blocking && !hasExplicitSkill && !entry.explicit && (entry.status === 'outdated' || entry.status === 'unreadable')
-        ? 'pass --skills warn to ignore other harnesses, or --skill-path <path> to check one'
+      const hint = blocking && !hasExplicitSkill && !entry.explicit
+        ? entry.status === 'drift'
+          ? 'pass --skills error (or warn) to allow same-version drift, or --skill-path <path> to check one'
+          : (entry.status === 'outdated' || entry.status === 'unreadable')
+            ? 'pass --skills warn to ignore other harnesses, or --skill-path <path> to check one'
+            : undefined
         : undefined;
       return {
         ...entry,

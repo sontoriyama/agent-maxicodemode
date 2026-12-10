@@ -268,6 +268,41 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
   return real;
 }
 
+export function listRecentSpillSiblings(
+  outDirOrConfig,
+  excludeBasename,
+  { windowMs = 10_000, limit = 3, now = Date.now() } = {},
+) {
+  const config = normalizeOutConfig(outDirOrConfig);
+  if (!existsSync(config.outDir)) return [];
+  let baseReal;
+  let entries;
+  try {
+    baseReal = realpath(config.outDir);
+    entries = readdirSync(baseReal);
+  } catch {
+    return [];
+  }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json') || entry.startsWith('.tmp.')) continue;
+    if (excludeBasename && samePath(entry, excludeBasename)) continue;
+    try {
+      const candidate = resolve(baseReal, entry);
+      const lst = lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const real = realpath(candidate);
+      if (!isInsideDir(baseReal, real)) continue;
+      if (windowMs > 0 && (now - lst.mtimeMs) > windowMs) continue;
+      files.push({ name: entry, mtime: lst.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  files.sort((a, b) => (b.mtime - a.mtime) || (b.name > a.name ? 1 : b.name < a.name ? -1 : 0));
+  return files.slice(0, Math.max(0, limit)).map((f) => f.name);
+}
+
 function samePath(a, b) {
   if (!a || !b) return false;
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -308,8 +343,22 @@ export function pruneSpillDir(outDirOrConfig, { maxFiles, ttlMs, now = Date.now(
     return { removed: 0 };
   }
 
+  const TMP_ORPHAN_AGE_MS = 60_000;
   const files = [];
   for (const entry of entries) {
+    if (entry.startsWith('.tmp.')) {
+      const tmpCandidate = resolve(baseReal, entry);
+      if (!isInsideDir(baseReal, tmpCandidate)) continue;
+      try {
+        const st = lstatSync(tmpCandidate);
+        if (!st.isSymbolicLink() && st.isFile() && (now - st.mtimeMs) > TMP_ORPHAN_AGE_MS) {
+          unlinkSync(tmpCandidate);
+        }
+      } catch {
+        // Best-effort cleanup of stale orphaned atomic-write temps.
+      }
+      continue;
+    }
     if (!SPILL_FILENAME_RE.test(entry)) continue;
     const candidate = resolve(baseReal, entry);
     if (!isInsideDir(baseReal, candidate)) continue;

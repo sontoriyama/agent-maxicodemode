@@ -43,9 +43,10 @@ mcp-code-mode --mcp-config .mcp.json -e '
 # 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0)
 mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
-# 4. Follow-up filter on the latest spilled output without re-running tools
+# 4. Follow-up filter on a spilled output without re-running tools
 # spill.read(nameOrPath?: string) returns the parsed JSON envelope (unlike MCP read_spill({ name, path, offset, maxChars }))
-mcp-code-mode -e 'return spill.read().result.slice(0, 10);'
+# In parallel runs, always pass the explicit spill filename or spill.path instead of omitting the argument.
+mcp-code-mode -e "return spill.read().result.slice(0, 10);"
 ```
 
 Program modes & scope:

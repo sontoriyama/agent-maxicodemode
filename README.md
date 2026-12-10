@@ -55,7 +55,7 @@ Requires Node.js >= 20 or Bun. Zero npm dependencies.
 npm install -g @sontoriyama/mcp-code-mode
 
 # Pin an exact version for deterministic CI / MCP host setups
-npm install -g @sontoriyama/mcp-code-mode@0.10.4
+npm install -g @sontoriyama/mcp-code-mode@0.10.5
 
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
@@ -101,30 +101,37 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.
 - **MCP transports & scope:** Supports **local stdio** and **remote Streamable HTTP + legacy HTTP/SSE** MCP servers (`url`, optional `headers`, `transport: "auto" | "http" | "sse"`, or `--mcp "alias=https://..."`) for `tools/list`, `tools/call`, `ping`, and `notifications/cancelled`. No MCP `resources`/`prompts`, and no built-in interactive OAuth flow (pass static/bearer tokens via `headers`).
-- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <all|commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter so doc-only releases do not trigger false `--doctor` drift.
+- **Requires agent instructions in CLI mode:** An agent will not invoke the CLI automatically unless you install [`SKILL.md`](./SKILL.md) into its skills folder (run `mcp-code-mode --install-skill <all|commandcode|antigravity|pig>` or `mcp-code-mode --print-skill`) or add a short rule to `AGENTS.md` (e.g., use for `>= 4` homogeneous read queries). Skills are versioned via `skill_version` frontmatter: same-version content edits report `status: "drift"` with a `fix` hint in `--doctor` without failing `--skills error` (use `--skills strict` for byte-for-byte CI enforcement).
 
 ---
 
 ## CLI Quick Start
 
-*Shell note: examples below use POSIX single quotes; on Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and adds ~100 ms overhead — pipe multiline snippets via `stdin` (`-`, e.g. in PowerShell: `@' ... '@ | mcp-code-mode -`), or invoke `node` directly using `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node "<npm-root>/@sontoriyama/mcp-code-mode/src/run.mjs"`).*
-
 ```bash
-# 1. Batch async work with mapBounded (use --always-spill to persist small outputs for spill.read())
-mcp-code-mode --always-spill -e '
-  return await mapBounded([1, 2, 3, 4], 4, async (id) => ({
-    id,
-    tag: id % 2 === 0 ? "b" : "a",
-  }));
-'
+# 1. Batch async work with mapBounded (single-line: works in Bash, Zsh, PowerShell, and cmd.exe)
+mcp-code-mode --always-spill -e "return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, tag: ['a', 'b', 'a', 'b'][id - 1] }));"
 
-# 2. Filter the spilled JSON from step 1 in a follow-up turn without re-running tools
-mcp-code-mode -e '
-  return spill.read().result.filter((x) => x.tag === "b");
-'
+# 2. Filter the spilled JSON from step 1 without re-running tools (pass spill.path or basename in parallel runs)
+mcp-code-mode -e "return spill.read().result.filter((x) => x.tag === 'b');"
 
 # 3. Discover tools from your own stdio MCP servers
 mcp-code-mode --mcp-config .mcp.json --list-tools
+```
+
+For **multiline programs** (portable across Windows, macOS, and Linux without shell-quoting issues), use `--body-file program.js` (top-level `return`) or a standard ESM `<program.mjs>`, or pipe via `stdin` (`-`):
+
+```bash
+# macOS / Linux (Bash/Zsh)
+mcp-code-mode - <<'EOF'
+return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
+EOF
+```
+
+```powershell
+# Windows (PowerShell — avoids npm .cmd shim multiline -e truncation; or use entrypoint.directCommand from --doctor)
+@'
+return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
+'@ | mcp-code-mode -
 ```
 
 > **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
@@ -134,7 +141,7 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 ```json
 {
   "ok": true,
-  "version": "0.10.4",
+  "version": "0.10.5",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
