@@ -158,6 +158,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: bareError }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
@@ -167,6 +168,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     ok: outcome.ok,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     truncated: true,
     totalChars: outcome.text.length,
@@ -178,6 +180,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     program: envelope.program,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     ...statsField,
     truncated: true,
@@ -195,6 +198,7 @@ export function formatBoundedEnvelope(outcome, { hint } = {}) {
     logs: envelope.logs,
     ...(outcome.ok ? {} : { error: errorSummary }),
     ...(envelope.timedOut ? { timedOut: true } : {}),
+    ...(envelope.cancelled ? { cancelled: true } : {}),
     ...unavailableField,
     ...statsField,
     truncated: true,
@@ -797,6 +801,7 @@ export async function executeProgram({
   const startedAt = new Date(startedMs).toISOString();
   let result;
   let failed = false;
+  let abortedByCaller = false;
   let errorPayload;
   let directExecCalls = 0;
 
@@ -922,6 +927,7 @@ export async function executeProgram({
     });
   } catch (e) {
     failed = true;
+    abortedByCaller = Boolean(signal?.aborted);
     const effectiveError = controller.signal.aborted && controller.signal.reason instanceof ExecutionTimeoutError
       ? controller.signal.reason
       : e;
@@ -954,6 +960,7 @@ export async function executeProgram({
   }
 
   const timedOut = failed && errorPayload?.kind === 'timeout';
+  const cancelled = failed && !timedOut && abortedByCaller;
   const exitBlocked = failed && errorPayload?.kind === 'process-exit';
 
   const finishedMs = Date.now();
@@ -989,6 +996,7 @@ export async function executeProgram({
       logs,
       ...(failed ? { error: errorPayload } : { result: result ?? null }),
       ...(timedOut ? { timedOut: true } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
       ...(unavailable.length > 0 ? { unavailable } : {}),
       stats,
       ...(spillPath ? { spill: { path: spillPath } } : {}),
@@ -1012,6 +1020,7 @@ export async function executeProgram({
           ...(fallbackStack ? { stack: fallbackStack } : {}),
         },
         ...(timedOut ? { timedOut: true } : {}),
+        ...(cancelled ? { cancelled: true } : {}),
         ...(unavailable.length > 0 ? { unavailable } : {}),
         stats,
         ...(spillPath ? { spill: { path: spillPath } } : {}),
@@ -1059,6 +1068,7 @@ export async function executeProgram({
   return {
     ok: !failed,
     timedOut,
+    cancelled,
     exitBlocked,
     envelope: serialized.envelope,
     text: serialized.text,

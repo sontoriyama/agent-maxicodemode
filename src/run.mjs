@@ -52,6 +52,12 @@ export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
+export function parseQuietEnv(raw = process.env.CODEMODE_QUIET) {
+  if (raw === undefined || raw === null) return false;
+  const norm = String(raw).trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
 export function parseMaxStdinBytes(raw = process.env.CODEMODE_MAX_STDIN_BYTES) {
   if (raw === undefined || raw === null || String(raw).trim() === '') {
     return DEFAULT_MAX_STDIN_BYTES;
@@ -805,7 +811,9 @@ async function main() {
 
     process.exitCode = exitCode;
     await writeAndFlush(process.stdout, rawStdoutWrite, `${shown}\n`);
-    await writeAndFlush(process.stderr, stderrWrite, diagLine);
+    if (!parseQuietEnv()) {
+      await writeAndFlush(process.stderr, stderrWrite, diagLine);
+    }
     rawExit(exitCode);
   } catch (e) {
     process.exitCode = EXIT_CODES.PROGRAM_ERROR;

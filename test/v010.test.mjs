@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
-import { EXIT_CODES, parseCliArgs } from '../src/run.mjs';
+import { EXIT_CODES, formatBoundedEnvelope, parseCliArgs, parseQuietEnv } from '../src/run.mjs';
 import { pruneSpillDir } from '../src/spill.mjs';
 
 const RUNNER = resolve('src/run.mjs');
@@ -991,5 +991,101 @@ test('pruneSpillDir only removes stale atomic-write temps and explicit spill.rea
     assert.equal(mixedEnv.error.hint, undefined, `expected no stale implicit hint, got: ${mixedEnv.error.hint}`);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('CODEMODE_QUIET suppresses routine stderr summary while keeping errors', async () => {
+  assert.equal(parseQuietEnv(undefined), false);
+  assert.equal(parseQuietEnv('0'), false);
+  assert.equal(parseQuietEnv('1'), true);
+  assert.equal(parseQuietEnv('true'), true);
+  assert.equal(parseQuietEnv('YES'), true);
+
+  const loud = await runCli(['-e', 'return { ok: 1 };'], { CODEMODE_QUIET: '' });
+  assert.equal(loud.code, EXIT_CODES.OK);
+  assert.match(loud.stderr, /\[codemode\] v\d+\.\d+\.\d+ \d+ chars/);
+
+  const quiet = await runCli(['-e', 'return { ok: 1 };'], { CODEMODE_QUIET: '1' });
+  assert.equal(quiet.code, EXIT_CODES.OK);
+  assert.equal(quiet.stderr, '');
+  assert.deepEqual(JSON.parse(quiet.stdout).result, { ok: 1 });
+
+  // Usage errors still write to stderr even when CODEMODE_QUIET=1
+  const usageErr = await runCli(['--unknown-flag'], { CODEMODE_QUIET: '1' });
+  assert.equal(usageErr.code, EXIT_CODES.USAGE_ERROR);
+  assert.match(usageErr.stderr, /unknown flag/);
+});
+
+test('formatBoundedEnvelope preserves additive cancelled: true alongside error.kind', () => {
+  const bigEnvelope = {
+    ok: false,
+    version: '0.10.6',
+    program: 'run_code',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: '2026-01-01T00:00:01.000Z',
+    logs: ['x'.repeat(2000)],
+    error: { kind: 'exception', name: 'Error', message: 'run_code cancelled by client' },
+    cancelled: true,
+    stats: { toolCalls: 0, turnsSaved: 0, durationMs: 10 },
+  };
+  const outcome = {
+    ok: false,
+    cancelled: true,
+    envelope: bigEnvelope,
+    text: JSON.stringify(bigEnvelope),
+    maxChars: 350,
+    spillPath: '/tmp/run_code-cancelled.json',
+  };
+  const bounded = formatBoundedEnvelope(outcome);
+  assert.equal(bounded.truncated, true);
+  const parsed = JSON.parse(bounded.text);
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.cancelled, true);
+  assert.equal(parsed.error?.kind, 'exception');
+});
+
+test('--serve-mcp list_tools scopes unavailable when filter targets a healthy alias prefix', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v0107-list-scope-'));
+  try {
+    const hangScript = join(dir, 'hang-mcp.mjs');
+    writeFileSync(hangScript, 'process.stdin.resume();\n', 'utf8');
+    const srv = startMcpServer(
+      [
+        '--catalog-limit', '0',
+        '--mcp', `good=${process.execPath} "${MOCK}"`,
+        '--mcp', `hung=${process.execPath} "${hangScript}"`,
+      ],
+      { CODEMODE_CATALOG_TIMEOUT_MS: '250' },
+    );
+    try {
+      await srv.request('initialize', {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'list-scope', version: '1.0.0' },
+      });
+
+      // Unfiltered reports hung as unavailable
+      const allRes = await srv.request('tools/call', { name: 'list_tools', arguments: {} });
+      const allPayload = JSON.parse(allRes.result.content[0].text);
+      assert.deepEqual(allPayload.unavailable, ['hung']);
+      assert.ok(allPayload.tools.some((t) => t.name.startsWith('mcp.good.')));
+
+      // Non-alias substring filter still reports hung as unavailable (hung might have matching tools)
+      const subRes = await srv.request('tools/call', { name: 'list_tools', arguments: { filter: 'echo' } });
+      const subPayload = JSON.parse(subRes.result.content[0].text);
+      assert.deepEqual(subPayload.unavailable, ['hung']);
+      assert.ok(subPayload.tools.some((t) => t.name === 'mcp.good.echo_item'));
+
+      // Explicit alias filter ("good" or "mcp.good") scopes unavailable to that alias only
+      const scopedRes = await srv.request('tools/call', { name: 'list_tools', arguments: { filter: 'mcp.good' } });
+      const scopedPayload = JSON.parse(scopedRes.result.content[0].text);
+      assert.equal(scopedPayload.unavailable, undefined);
+      assert.equal(scopedPayload.unavailableReasons, undefined);
+      assert.ok(scopedPayload.tools.some((t) => t.name === 'mcp.good.echo_item'));
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

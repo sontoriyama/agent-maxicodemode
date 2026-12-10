@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.7] - 2026-12-10
+
+Patch release polishing CLI/MCP ergonomics based on real-world feedback: additive `cancelled: true` on client-cancelled `run_code` envelopes, `CODEMODE_QUIET=1` for silent stderr summaries, scoped `unavailable` reporting on filtered `list_tools`, and accurate Windows shell/doctor documentation.
+
+### Added
+
+- **Additive `cancelled: true` on client-cancelled `run_code` (`src/executor.mjs`, `src/mcp-server.mjs`):** Cancelled `run_code` envelopes (both in-flight and pre-start, as well as truncated bounded envelopes) now include an additive `cancelled: true` flag alongside `error.kind: "exception"`, with full symmetric envelope fields (`startedAt`, `finishedAt`, `logs`, `stats`) on pre-start cancellations and mutual exclusion against `timedOut`.
+- **`CODEMODE_QUIET=1` (`src/run.mjs`):** Added `CODEMODE_QUIET` (`1`/`true`/`yes`) to silence the normal `[codemode] v... N chars` summary line on `stderr` while keeping real usage/runtime errors visible.
+
+### Fixed
+
+- **Scoped `unavailable` on filtered `list_tools` in `--serve-mcp` (`src/mcp-server.mjs`):** Extracted `getRelevantUnavailableAliases(needle)` so filtering `list_tools` to a specific healthy alias (`<alias>` or `mcp.<alias>`) no longer attaches unrelated failed/backoff upstreams to `unavailable` / `unavailableReasons`.
+
+### Documentation
+
+- **Accurate `--doctor` timing & Windows shell nuances (`src/doctor.mjs`, `README.md`, `SKILL.md`, `skills/antigravity/SKILL.md`, `skills/commandcode/SKILL.md`):** Clarified `--doctor` latency as `< 50 ms work + Node startup`, scoped the multiline `-e` `.cmd` shim truncation warning to `cmd.exe` and PowerShell 5.1 (noting PowerShell 7 uses `.ps1` and supports multiline `-e`), documented `cancelled: true`, `CODEMODE_QUIET=1`, and filtered `list_tools` `unavailable` scoping, and aligned `without npm shim overhead` phrasing.
+
 ## [0.10.6] - 2026-12-10
 
 Patch release improving real-world MCP config compatibility (Cline/Cursor `timeout` in seconds and `disabled: true`), actionable `unavailableReasons` diagnostics, piped NDJSON `--serve-mcp` draining, and spill hygiene.

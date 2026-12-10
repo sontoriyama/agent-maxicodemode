@@ -369,6 +369,8 @@ test('a run_code timeout aborts in-flight upstream calls', async () => {
     assert.equal(ran.result.isError, true);
     const envelope = JSON.parse(ran.result.content[0].text);
     assert.equal(envelope.ok, false);
+    assert.equal(envelope.timedOut, true);
+    assert.equal(envelope.cancelled, undefined);
     assert.match(envelope.error.message, /timed out after 600ms/);
 
     const cancelled = await waitFor(
@@ -405,6 +407,10 @@ test('cancelling a queued run_code frees the queue without affecting the next ex
     const slowMsg = await slow.promise;
     assert.equal(slowMsg.result.isError, true);
     assert.match(slowMsg.result.content[0].text, /cancelled/);
+    const slowEnv = JSON.parse(slowMsg.result.content[0].text);
+    assert.equal(slowEnv.ok, false);
+    assert.equal(slowEnv.cancelled, true);
+    assert.equal(slowEnv.error?.kind, 'exception');
 
     const fastMsg = await fast.promise;
     assert.notEqual(fastMsg.result.isError, true);
@@ -442,12 +448,52 @@ test('a cancellation delivered in the same stdin chunk as its request still abor
     const slowMsg = await slowPromise;
     assert.equal(slowMsg.result.isError, true);
     assert.match(slowMsg.result.content[0].text, /cancelled/);
+    const slowEnv = JSON.parse(slowMsg.result.content[0].text);
+    assert.equal(slowEnv.ok, false);
+    assert.equal(slowEnv.cancelled, true);
+    assert.equal(slowEnv.error?.kind, 'exception');
+    assert.equal(slowEnv.error?.message, 'run_code was cancelled before it started');
+    assert.equal(typeof slowEnv.startedAt, 'string');
+    assert.equal(typeof slowEnv.finishedAt, 'string');
+    assert.deepEqual(slowEnv.logs, []);
+    assert.deepEqual(slowEnv.stats, { toolCalls: 0, turnsSaved: 0, durationMs: 0 });
 
     const fastMsg = await fastPromise;
     assert.notEqual(fastMsg.result.isError, true);
     const envelope = JSON.parse(fastMsg.result.content[0].text);
     assert.equal(envelope.ok, true);
     assert.equal(envelope.result, 'fast');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cancelling an in-flight run_code emits cancelled: true from executeProgram', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-cancel-inflight-'));
+  const startedMarker = join(dir, 'started.txt');
+  const srv = startServer([], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const running = srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: 'const { writeFileSync } = await import("node:fs"); writeFileSync(args.marker, "go"); await new Promise((r) => setTimeout(r, 5000)); return "done";',
+        args: { marker: startedMarker },
+      },
+    });
+    const started = await waitFor(() => existsSync(startedMarker), 5000);
+    assert.equal(started, true, 'run_code should have started executing before cancellation');
+    srv.notify('notifications/cancelled', { requestId: running.id, reason: 'in-flight-test' });
+
+    const msg = await running.promise;
+    assert.equal(msg.result.isError, true);
+    const env = JSON.parse(msg.result.content[0].text);
+    assert.equal(env.ok, false);
+    assert.equal(env.cancelled, true);
+    assert.equal(env.timedOut, undefined);
+    assert.equal(env.error?.kind, 'exception');
+    assert.equal(env.error?.message, 'run_code cancelled by client');
   } finally {
     await srv.close();
     rmSync(dir, { recursive: true, force: true });

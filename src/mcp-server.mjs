@@ -474,7 +474,33 @@ export async function runMcpServer({
     try {
       const outcome = await enqueueRun(async () => {
         if (controller.signal.aborted) {
-          throw new Error('run_code was cancelled before it started');
+          const now = new Date().toISOString();
+          const envelope = {
+            ok: false,
+            version,
+            program: 'run_code',
+            startedAt: now,
+            finishedAt: now,
+            logs: [],
+            error: {
+              kind: 'exception',
+              name: 'Error',
+              message: 'run_code was cancelled before it started',
+            },
+            cancelled: true,
+            stats: { toolCalls: 0, turnsSaved: 0, durationMs: 0 },
+          };
+          return {
+            ok: false,
+            timedOut: false,
+            cancelled: true,
+            exitBlocked: false,
+            envelope,
+            text: JSON.stringify(envelope),
+            maxChars: parseMaxChars(),
+            spillPath: null,
+            spillError: null,
+          };
         }
         const runTimeoutMs = clampTimeout(args?.timeoutMs);
         // Abort the same controller the scoped tools and callTool receive, so a
@@ -520,20 +546,7 @@ export async function runMcpServer({
             listTools: async (filter) => {
               const entries = await ensureCatalog();
               const needle = filter ? String(filter).toLowerCase() : null;
-              const allAliases = mcpBridge ? mcpBridge.aliases : [];
-              const matchingAliasPrefix = needle
-                ? allAliases.filter((alias) => {
-                  const a = alias.toLowerCase();
-                  return a === needle
-                    || needle === `mcp.${a}`
-                    || needle.startsWith(`${a}.`)
-                    || needle.startsWith(`mcp.${a}.`);
-                })
-                : [];
-              const relevantUnavailable = matchingAliasPrefix.length > 0
-                ? getUnavailableAliases().filter((alias) => matchingAliasPrefix.includes(alias))
-                : getUnavailableAliases();
-              for (const alias of relevantUnavailable) {
+              for (const alias of getRelevantUnavailableAliases(needle)) {
                 runUnavailable.add(alias);
               }
               return entries
@@ -579,6 +592,22 @@ export async function runMcpServer({
     }
   }
 
+  function getRelevantUnavailableAliases(needle) {
+    const allAliases = mcpBridge ? mcpBridge.aliases : [];
+    const matchingAliasPrefix = needle
+      ? allAliases.filter((alias) => {
+        const a = alias.toLowerCase();
+        return a === needle
+          || needle === `mcp.${a}`
+          || needle.startsWith(`${a}.`)
+          || needle.startsWith(`mcp.${a}.`);
+      })
+      : [];
+    return matchingAliasPrefix.length > 0
+      ? getUnavailableAliases().filter((alias) => matchingAliasPrefix.includes(alias))
+      : getUnavailableAliases();
+  }
+
   async function handleToolCall(id, params) {
     const name = params?.name;
     const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
@@ -594,7 +623,7 @@ export async function runMcpServer({
         ? entries.filter((entry) => entry.name.toLowerCase().includes(needle)
           || String(entry.description ?? '').toLowerCase().includes(needle))
         : entries;
-      const unavailable = getUnavailableAliases();
+      const unavailable = getRelevantUnavailableAliases(needle);
       const unavailableReasons = Object.create(null);
       for (const alias of unavailable) {
         const failure = aliasFailures.get(alias);

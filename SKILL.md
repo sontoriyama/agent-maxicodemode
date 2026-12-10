@@ -16,7 +16,7 @@ mcp-code-mode --doctor                      # verify env & detect skill drift
 npx @sontoriyama/mcp-code-mode --version    # on demand, no install
 ```
 
-From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you can bypass the npm `.cmd` shim (~100 ms faster, no multiline `-e` truncation) by invoking `entrypoint.directCommand` from `mcp-code-mode --doctor` (i.e. `node "<npm-root>/@sontoriyama/mcp-code-mode/src/run.mjs"`). Node `>= 20`, zero dependencies.
+From a clone, replace `mcp-code-mode` with `node src/run.mjs`. On Windows, you can bypass the npm shim (~100 ms faster, and avoids `.cmd` multiline `-e` truncation in `cmd.exe`/PowerShell 5.1) by invoking `entrypoint.directCommand` from `mcp-code-mode --doctor` (i.e. `node "<npm-root>/@sontoriyama/mcp-code-mode/src/run.mjs"`). Node `>= 20`, zero dependencies.
 
 ## When to use
 
@@ -72,7 +72,7 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 
 ## Rules
 
-1. Prefer `-e` (single-line) or `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe via `stdin` (`-`, using `node -e "process.stdout.write('...')" | mcp-code-mode -` in `cmd.exe` where `echo` breaks on `()`/`=>`), or pass `--body-file <file>` / `<program.mjs>` instead.
+1. Prefer `-e` or `stdin` (`-`) for one-off batches so you do not leave temp `.mjs` files on disk. On Windows `cmd.exe` and PowerShell 5.1, npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting (PowerShell 7 uses the `.ps1` shim where multiline `-e` works) — in `cmd.exe`/PS 5.1, pipe via `stdin` (`-`, using `node -e "process.stdout.write('...')" | mcp-code-mode -` in `cmd.exe` where `echo` breaks on `()`/`=>`), or pass `--body-file <file>` / `<program.mjs>` instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` to `tools.mcp.*` / `tools.*` so failures cancel in-flight work immediately.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.

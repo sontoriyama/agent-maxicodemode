@@ -54,11 +54,11 @@ Program modes & scope:
 Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; opt-in via `--include-stack` / `CODEMODE_INCLUDE_STACK=1`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` whenever output is spilled (truncated or `--always-spill`).  
 Exit codes: `0` ok (`ok: true`), `1` program/syntax error (`ok: false`), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.  
 Catalog timeout: `CODEMODE_CATALOG_TIMEOUT_MS` defaults to `15000` ms for cold-start upstreams (in `--serve-mcp`, failed upstreams enter a `10 s` backoff responding in ~1 ms).  
-Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm `.cmd` shim overhead (~100 ms) and multiline `-e` truncation.
+Windows direct run: use `entrypoint.directCommand` from `mcp-code-mode --doctor` (`node <pkg>/src/run.mjs`) to skip npm shim overhead (~100 ms) and `.cmd` multiline `-e` truncation in `cmd.exe`/PowerShell 5.1.
 
 ## Rules
 
-1. Prefer single-line `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows (PowerShell or `cmd.exe`), npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting — pipe multiline snippets via `stdin` (`@' ... '@ | mcp-code-mode -`) or pass `--body-file <file>` / `<program.mjs>` instead.
+1. Prefer `-e` or `stdin` (`-`) so no throwaway `.mjs` files are left on disk. On Windows `cmd.exe` and PowerShell 5.1, npm's `.cmd` shim truncates multiline `-e` at the first newline and mangles complex quoting (PowerShell 7 uses the `.ps1` shim where multiline `-e` works) — in `cmd.exe`/PS 5.1, pipe multiline snippets via `stdin` (`@' ... '@ | mcp-code-mode -`) or pass `--body-file <file>` / `<program.mjs>` instead.
 2. Always pass `{ signal }` from `mapBounded(items, concurrency, (item, idx, signal) => ...)` into every tool call so a failure cancels in-flight work.
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. Keep programs strictly read-only: writes and external side effects (comment, push, merge, delete) belong in explicit visible tool calls.

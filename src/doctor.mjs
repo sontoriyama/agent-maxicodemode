@@ -1,5 +1,5 @@
 // Local environment diagnostics (--doctor) and explicit skill installation (--install-skill).
-// Zero external dependencies, strictly local and fast (<50ms): never spawns MCP upstreams.
+// Zero external dependencies, strictly local and fast (<50ms work + Node startup): never spawns MCP upstreams.
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
