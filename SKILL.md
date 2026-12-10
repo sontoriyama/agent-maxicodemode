@@ -67,7 +67,7 @@ Instead of the CLI, register the runner as one stdio MCP server; it exposes `run
 }
 ```
 
-Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, and use `--allow-tools` when you want an enforceable allowlist.
+Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, and use `--allow-tools` when you want an enforceable allowlist. Concurrent `run_code` calls execute sequentially in a FIFO queue; use `mapBounded` inside a single `run_code` call for parallelism.
 
 ## Rules
 

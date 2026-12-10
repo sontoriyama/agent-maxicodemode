@@ -180,8 +180,18 @@ function isFailedSpillHeader(filePath) {
 
 export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
   const config = normalizeOutConfig(outDirOrConfig);
+  const outDirHint = `spill.read path must stay inside CODEMODE_OUT_DIR (${config.outDir}); set CODEMODE_OUT_DIR to read spills generated from another working directory`;
 
   if (!existsSync(config.outDir)) {
+    if (nameOrPath) {
+      const baseLexical = resolve(config.outDir);
+      const lexical = isAbsolute(String(nameOrPath))
+        ? resolve(String(nameOrPath))
+        : resolve(baseLexical, String(nameOrPath));
+      if (!isInsideDir(baseLexical, lexical)) {
+        throw new Error(outDirHint);
+      }
+    }
     throw new Error(
       `no spill files found in output directory ${config.outDir} (outputs only spill when truncated or with --always-spill)`,
     );
@@ -246,11 +256,11 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
     ? resolve(String(nameOrPath))
     : resolve(baseLexical, String(nameOrPath));
   if (!isInsideDir(baseLexical, lexical) && !isInsideDir(baseReal, lexical)) {
-    throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
+    throw new Error(outDirHint);
   }
   const real = realpath(lexical);
   if (!isInsideDir(baseReal, real)) {
-    throw new Error('spill.read path must stay inside CODEMODE_OUT_DIR');
+    throw new Error(outDirHint);
   }
   if (!lstatSync(real).isFile()) {
     throw new Error('spill.read target must be a regular file');

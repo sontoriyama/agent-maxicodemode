@@ -55,7 +55,7 @@ Requires Node.js >= 20 or Bun. Zero npm dependencies.
 npm install -g @sontoriyama/mcp-code-mode
 
 # Pin an exact version for deterministic CI / MCP host setups
-npm install -g @sontoriyama/mcp-code-mode@0.10.3
+npm install -g @sontoriyama/mcp-code-mode@0.10.4
 
 # Or run on demand
 npx @sontoriyama/mcp-code-mode --version
@@ -66,7 +66,7 @@ cd mcp-code-mode
 npm run demo
 ```
 
-The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected by an npm `min-release-age`/`minimumReleaseAge` gate (`ENOVERSIONS`/`ETARGET`); relax it for that single install with `--min-release-age=0`.
+The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected by a package manager's release-age gate (`ENOVERSIONS`/`ETARGET`): on `npm` versions that enforce `min-release-age`, relax it for that single install with `--min-release-age=0` (older `npm` versions have no release-age gate and ignore the flag); on `pnpm`, configure `minimumReleaseAgeExclude`, and on `bun`, configure `minimumReleaseAgeExcludes` (or `--minimum-release-age-excludes`).
 
 ## 1-Minute Setup for MCP Hosts (`--serve-mcp`)
 
@@ -129,12 +129,12 @@ mcp-code-mode --mcp-config .mcp.json --list-tools
 
 > **Clean repo by default:** Outputs only spill to disk when they exceed `CODEMODE_MAX_OUTPUT_CHARS` or when `--always-spill` is passed. When `CODEMODE_OUT_DIR` is unset, spills go to `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` so your repository `git status` stays clean.
 
-**Output envelope:** every run writes a valid JSON envelope to `stdout`, including `stats: { toolCalls, turnsSaved, durationMs }` (plus cumulative `stats.session: { runs, toolCalls, turnsSaved }` in `--serve-mcp` mode). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars`, `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message, stack? }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`, and `stack` is opt-in via `--include-stack`, `CODEMODE_INCLUDE_STACK=1`, or `run_code({ includeStack: true })`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
+**Output envelope:** every run writes a valid JSON envelope to `stdout`, including `stats: { toolCalls, turnsSaved, durationMs }` (plus cumulative `stats.session: { runs, toolCalls, turnsSaved }` in `--serve-mcp` mode). When `stdout` exceeds `CODEMODE_MAX_OUTPUT_CHARS` or `--always-spill` is passed, the full JSON is spilled to disk (`0600`), named on `stderr`, and referenced in `spill.path`; truncated runs emit a compact valid-JSON envelope with `truncated: true`, `totalChars` (UTF-16 code units of the serialized JSON envelope, matching JS `string.length`, not just `result`), `spill.path`, and `hint` (so `jq` and CI/cron pipelines stay parseable). Failed runs include `error: { kind, name?, message, stack? }` (where `name` preserves the JS `Error` class such as `ReferenceError`, `TypeError`, or `SyntaxError`, and `stack` is opt-in via `--include-stack`, `CODEMODE_INCLUDE_STACK=1`, or `run_code({ includeStack: true })`). In follow-up scripts, `spill.read(nameOrPath?: string)` takes an optional filename/path string (default: latest spill) and returns the parsed JSON envelope — unlike MCP `read_spill({ name?, path?, offset?, maxChars? })`, which takes an object and returns a paginated text slice.
 
 ```json
 {
   "ok": true,
-  "version": "0.10.3",
+  "version": "0.10.4",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -209,7 +209,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 ## MCP Server Mode (`--serve-mcp`) Details
 
 - **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `spill.read()`, `await listTools()`, and `await callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
-- **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }`. Last resort: prefer returning summaries from `run_code`.
+- **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }` (`totalChars` and `offset` count UTF-16 code units of the spilled JSON envelope, not just `result`). Last resort: prefer returning summaries from `run_code`.
 - **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~502 tokens, invariant for prompt caching, with zero upstream spawns until first use). Returns `{ tools, unavailable? }` when any upstream failed or timed out during discovery (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000` ms; in `--serve-mcp`, failed upstreams enter a `10 s` backoff so repeat queries resolve in ~1 ms and keep reporting `unavailable`). Hung cold-start child processes are terminated immediately on catalog timeout.
 
 Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.

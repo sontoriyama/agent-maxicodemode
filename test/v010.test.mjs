@@ -641,3 +641,78 @@ test('v0.10.1: --body-file executes top-level return body files, supports --vali
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('v0.10.4: --list-tools --filter emits actionable positional-filter hint', async () => {
+  assert.throws(
+    () => parseCliArgs(['--list-tools', '--filter', 'gh']),
+    /unknown flag: --filter \(did you mean --list-tools <filter>\?\)/,
+  );
+  assert.throws(
+    () => parseCliArgs(['--list-tools', '--filter=gh']),
+    /unknown flag: --filter=gh \(did you mean --list-tools <filter>\?\)/,
+  );
+  assert.throws(
+    () => parseCliArgs(['--filter', 'gh', '--list-tools']),
+    /unknown flag: --filter \(did you mean --list-tools <filter>\?\)/,
+  );
+  assert.throws(
+    () => parseCliArgs(['--filter', 'gh']),
+    { message: /^unknown flag: --filter$/ },
+  );
+
+  const cliRes = await runCli(['--list-tools', '--filter', 'gh']);
+  assert.equal(cliRes.code, EXIT_CODES.USAGE_ERROR);
+  assert.match(cliRes.stderr, /did you mean --list-tools <filter>\?/);
+});
+
+test('v0.10.4: spill.read() cross-CWD error prints active CODEMODE_OUT_DIR and hint', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'codemode-spill-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'codemode-spill-b-'));
+  const dirC = join(dirB, 'never-created');
+  try {
+    const first = await runCli(['--always-spill', '-e', 'return { from: "A" };'], { CODEMODE_OUT_DIR: dirA });
+    assert.equal(first.code, EXIT_CODES.OK, first.stderr);
+    const spillPathA = JSON.parse(first.stdout).spill.path;
+
+    // Existing outDir B rejects spill from dir A with actionable hint including dirB
+    const fromB = await runCli(
+      ['-e', 'return spill.read(args.p);', JSON.stringify({ p: spillPathA })],
+      { CODEMODE_OUT_DIR: dirB },
+    );
+    assert.equal(fromB.code, EXIT_CODES.PROGRAM_ERROR);
+    const msgB = JSON.parse(fromB.stdout).error.message;
+    assert.match(msgB, /spill\.read path must stay inside CODEMODE_OUT_DIR/);
+    assert.ok(msgB.includes(dirB), `expected error to include active outDir ${dirB}, got: ${msgB}`);
+    assert.match(msgB, /set CODEMODE_OUT_DIR/);
+
+    // Non-existent outDir C also reports containment hint instead of "no spill files found"
+    const fromC = await runCli(
+      ['-e', 'return spill.read(args.p);', JSON.stringify({ p: spillPathA })],
+      { CODEMODE_OUT_DIR: dirC },
+    );
+    assert.equal(fromC.code, EXIT_CODES.PROGRAM_ERROR);
+    const msgC = JSON.parse(fromC.stdout).error.message;
+    assert.match(msgC, /spill\.read path must stay inside CODEMODE_OUT_DIR/);
+    assert.ok(msgC.includes(dirC), `expected error to include active outDir ${dirC}, got: ${msgC}`);
+    assert.match(msgC, /set CODEMODE_OUT_DIR/);
+
+    // Non-existent outDir C still emits "no spill files found" for a filename inside dirC
+    const missingInC = await runCli(
+      ['-e', 'return spill.read("missing.json");'],
+      { CODEMODE_OUT_DIR: dirC },
+    );
+    assert.equal(missingInC.code, EXIT_CODES.PROGRAM_ERROR);
+    assert.match(JSON.parse(missingInC.stdout).error.message, /no spill files found/);
+
+    // Setting CODEMODE_OUT_DIR to dirA succeeds
+    const fromA = await runCli(
+      ['-e', 'return spill.read(args.p).result;', JSON.stringify({ p: spillPathA })],
+      { CODEMODE_OUT_DIR: dirA },
+    );
+    assert.equal(fromA.code, EXIT_CODES.OK, fromA.stderr);
+    assert.deepEqual(JSON.parse(fromA.stdout).result, { from: 'A' });
+  } finally {
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});

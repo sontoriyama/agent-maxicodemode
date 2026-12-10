@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.4] - 2026-12-10
+
+Patch release with pre-announcement UX and documentation polish based on end-to-end testing of the published package.
+
+### Fixed
+
+- **Actionable cross-CWD `spill.read()` containment error (`src/spill.mjs`):** When `spill.read()` rejects a path outside the active `CODEMODE_OUT_DIR` (including when the target working directory has not spilled yet), the error now prints the active `CODEMODE_OUT_DIR` path and reminds the user to set `CODEMODE_OUT_DIR` when reading spills generated from another working directory.
+- **Helpful CLI hint for `--list-tools --filter` (`src/run.mjs`):** Passing `--filter` alongside `--list-tools` now emits `unknown flag: --filter (did you mean --list-tools <filter>?)` instead of a bare unknown-flag error.
+
+### Documentation
+
+- **`totalChars`, `run_code` serialization, and release-age gates (`README.md`, `SKILL.md`, `skills/commandcode/SKILL.md`):** Clarified that `totalChars` and `read_spill` offsets count UTF-16 code units of the serialized JSON envelope (not just `result`), noted FIFO serialization of concurrent `run_code` calls in the packaged skills (use `mapBounded` inside a single `run_code` call for parallelism), and clarified release-age gate flags (`--min-release-age=0` on `npm` versions that enforce it, `minimumReleaseAgeExclude` on `pnpm`, and `minimumReleaseAgeExcludes` on `bun`).
+
 ## [0.10.3] - 2026-12-09
 
 Patch release broadening legacy MCP protocol version negotiation for strict older SDK hosts and aligning README/package metadata with dual Node.js + Bun support.

@@ -11,8 +11,8 @@ external reads. It is **not** the tool for local files: reading, searching and e
 
 Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand:
 `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.
-If a new release is blocked by the npm `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one
-install with `--min-release-age=0`.
+If a new release is blocked by an `npm` `min-release-age` gate (`ENOVERSIONS`/`ETARGET`), retry that one
+install with `--min-release-age=0` (older `npm` versions have no gate and ignore this flag; `pnpm` uses `minimumReleaseAgeExclude` and `bun` uses `minimumReleaseAgeExcludes`).
 
 ## Trigger rule
 
@@ -76,5 +76,6 @@ An alternative to the CLI is registering the runner as one stdio MCP server, whi
 ```
 
 Declare upstreams **inside** the wrapper (`--mcp-config`), never twice, and use `--allow-tools` when you
-need an enforceable allowlist. Do not add it as an extra MCP server in this harness while the built-in
+need an enforceable allowlist. Concurrent `run_code` calls execute sequentially in a FIFO queue; use `mapBounded`
+inside a single `run_code` call for parallelism. Do not add it as an extra MCP server in this harness while the built-in
 MCPs are already connected: it would duplicate them.

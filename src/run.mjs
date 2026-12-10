@@ -251,6 +251,9 @@ export function parseCliArgs(argv, env = process.env) {
     } else if (arg === '--help' || arg === '-h') {
       opts.mode = 'help';
     } else if (arg.startsWith('--')) {
+      if ((arg === '--filter' || arg.startsWith('--filter=')) && (opts.mode === 'list-tools' || argv.includes('--list-tools'))) {
+        throw new Error(`unknown flag: ${arg} (did you mean --list-tools <filter>?)`);
+      }
       throw new Error(`unknown flag: ${arg}`);
     } else {
       positional.push(arg);
