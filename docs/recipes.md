@@ -88,7 +88,7 @@ On Windows, `npm install -g @sontoriyama/mcp-code-mode` installs a `mcp-code-mod
 }
 ```
 
-If your Windows path contains spaces (for example `C:/Users/First Last/...`), bypass `cmd.exe` completely by invoking `node` directly against the global entrypoint (`npm root -g` prints your global `node_modules` folder):
+If your Windows path contains spaces (for example `C:/Users/First Last/...`) or you use a custom npm prefix (like `.npm-global`, `nvm-windows`, or `volta`), bypass `cmd.exe` completely by invoking `node` directly against the global entrypoint. Do **not** guess `AppData/Roaming/npm` — run `mcp-code-mode --doctor` and copy the exact path from `entrypoint.directCommand` (or run `npm root -g`):
 
 ```json
 {

@@ -40,8 +40,8 @@ mcp-code-mode --mcp-config .mcp.json -e '
   return await mapBounded(args.ids, 4, (id, _i, signal) => tools.mcp.server.tool({ id }, { signal }));
 ' '{"ids":[1,2,3,4]}'
 
-# 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0)
-mcp-code-mode --plugins gh,engram -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
+# 3. Optional built-in gh/engram CLI plugins (opt-in since 0.5.0; quote CSV values in PowerShell)
+mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Follow-up filter on a spilled output without re-running tools
 # spill.read(nameOrPath?: string) returns the parsed JSON envelope (unlike MCP read_spill({ name, path, offset, maxChars }))
@@ -77,3 +77,4 @@ Declare upstream servers **inside** the wrapper (`--mcp-config`), never twice, a
 3. Return compact summaries (counts, statuses, short excerpts), never raw unedited payloads.
 4. `mcp-code-mode` is an output-bounding runner, not a security sandbox; keep programs strictly read-only.
 5. By default spills are stored outside your repo in `<tmpdir>/mcp-code-mode[-<uid>]/<cwdHash>/` only when truncated (or with `--always-spill`) and pruned automatically (`CODEMODE_SPILL_MAX_FILES=50`, `CODEMODE_SPILL_TTL_MS=604800000`; set either to `0` to disable).
+6. **Streams, PowerShell CSV, and unfamiliar MCPs:** `stdout` is pure JSON and `stderr` carries the `[codemode]` diagnostic line (never mix `2>&1` before `JSON.parse`, or set `CODEMODE_QUIET=1`). In PowerShell, always quote CSV flag values (`--plugins "gh,engram"`, `--allow-tools "a,b"`) because an unquoted comma `,` is parsed as an array. Before batching against an unfamiliar MCP server, run `--list-tools <alias>` (or `await listTools()` inside `run_code`) to check required parameters.

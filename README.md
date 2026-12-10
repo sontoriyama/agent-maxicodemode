@@ -7,21 +7,26 @@
 ![Size: ~100 kB tarball](https://img.shields.io/badge/tarball-~100_kB-informational)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-**Collapse dozens of MCP tools into 2–3 static tools and batch multi-step tool calls into 1 turn — with bounded output and lossless disk spill.**
+**5 MCP servers inject ~5,600+ tool-schema tokens into every turn. `mcp-code-mode` collapses them into 3 static tools (~530 tokens with `--catalog-limit 0`, -91%; ~1,900 tokens at default budget, -66%) and batches multi-step MCP/CLI calls into 1 turn.**
 
-Run a local JS snippet (`mcp-code-mode -e '...'`) to fan out N stdio/HTTP/SSE MCP or CLI calls in one shell turn, or run `mcp-code-mode --serve-mcp` to collapse your upstream MCP servers into `run_code`, `read_spill`, and on-demand `list_tools`. Zero dependencies, pure ESM for Node.js (`>= 20`) and Bun (~140 ms direct `node` cold start, ~240 ms via npm shim on Windows), Windows + POSIX process-tree cleanup, no Docker, no daemon (local runner, NOT a security sandbox).
+The missing bridge for MCP hosts and CLI harnesses without full native Code Mode + deferred catalogs: run `mcp-code-mode --serve-mcp` to collapse upstream stdio/HTTP/SSE MCP servers into `run_code`, `read_spill`, and on-demand `list_tools`, or run a local JS snippet (`mcp-code-mode -e '...'`) to fan out N calls in one shell turn with bounded output and lossless disk spill. Zero dependencies, pure ESM for Node.js (`>= 20`) and Bun (~140 ms direct `node` cold start, ~220–240 ms via npm shim on Windows), Windows + POSIX process-tree cleanup, no Docker, no daemon (local runner, NOT a security sandbox).
+
+> **Doesn't Claude Code or `pi` already do this?**
+> - **Use `mcp-code-mode` for:** **Cursor, Claude Desktop, Windsurf, Codex CLI** (MCP hosts without native Code Mode), **Claude Code** when you want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only harnesses (e.g. **Command Code**), harnesses with lazy MCP loading (e.g. **Antigravity**) needing 1-turn batched `gh`/CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and zero-dep CI/cron scripts.
+> - **Skip it if:** your harness already has full native Code Mode **enabled** with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `+codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts — or if you only connect one tiny server (< 8 simple tools).
+> - **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24, plus Bun on Ubuntu and Windows).
 
 ![mcp-code-mode demo: 120 tools collapsed into 3 static tools (-93% schema tokens), 10x MCP calls batched in 1 turn (-98.5%), and lossless disk spill](https://raw.githubusercontent.com/sontoriyama/mcp-code-mode/main/assets/demo.gif)
 
-> **Who this is for:** MCP hosts suffering from tool-schema bloat (**Cursor, Claude Desktop, Windsurf, Codex CLI**), **Claude Code** users who want to collapse upstream *tool catalogs* (Claude Code v2.1.323+'s experimental native Code Mode trims tool *output*, not the upstream catalog; MCP Tool Search lazy-loads schemas without multi-step chaining), shell-only coding harnesses without native Code Mode, agents that already lazy-load MCP schemas (e.g. **Antigravity**) needing 1-turn batched external CLI/API/MCP fan-outs with `mapBounded` + `spill.read()`, and CI/cron scripts that need a zero-dep stdio MCP batch client.
->
-> **When NOT to use it:** If your harness already has a built-in native Code Mode runtime enabled with deferred MCP catalogs (e.g., `pi`, `pig` 1.7+ with `codemode` turned on) and you do not need Node APIs or portable `.mjs` scripts across harnesses, use its built-in tool. (If `codemode` is off — the PiG 1.7 default, or disabled via `-builtin:codemode` — this runner still works as a drop-in CLI and stdio MCP bridge.) Also skip it for a single small server (< 8 simple tools with tiny responses) or environments where local Node.js execution is not desired.
->
-> **Stability:** CLI flags, envelope schema, and defaults are strictly additive across `0.7.x+` until `1.0.0` (verified on every commit across Ubuntu, macOS, and Windows × Node 20, 22, and 24, plus Bun on Ubuntu and Windows).
-
 ## Measured Savings (`npm run bench`)
 
-Reproducible locally with zero network dependencies (`node bench/benchmark.mjs`, `Node v24.22.1`, `win32/x64`, `2026-12-09`; includes a realistic 42-tool GitHub+Filesystem MCP catalog and the honest 1-step case where direct calling wins; pass `--provider anthropic` or `--provider gemini` with your API key to measure exact provider token counts via `count_tokens`):
+**Don't take these numbers on faith — reproduce them on your own machine in ~2 s with zero network:**
+
+```bash
+git clone https://github.com/sontoriyama/mcp-code-mode.git && cd mcp-code-mode && node bench/benchmark.mjs --markdown
+```
+
+Baseline below (`Node v24.22.1`, `win32/x64`, `2026-12-09`; includes a realistic 42-tool GitHub+Filesystem MCP catalog and the honest 1-step case where direct calling wins; pass `--provider anthropic` or `--provider gemini` with your API key to measure exact provider token counts via `count_tokens`):
 
 | Scenario | Direct MCP | `mcp-code-mode` | Winner |
 | :--- | :---: | :---: | :--- |
@@ -47,27 +52,39 @@ mcp-code-mode --mcp-config .mcp.json -e '
 ' '{"ids":[1,2,3,4,5,6,7,8,9,10]}'
 ```
 
-## Install
+## 3-Step Quick Start
 
-Requires Node.js >= 20 or Bun. Zero npm dependencies.
+Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# Install globally (recommended — ~140 ms cold start inside MCP hosts)
+# 1. Install globally (~140 ms direct cold start; pin @0.10.8 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
-# Pin an exact version for deterministic CI / MCP host setups
-npm install -g @sontoriyama/mcp-code-mode@0.10.7
+# 2. Wire it to your agent (REQUIRED in CLI mode so your agent actually invokes it)
+mcp-code-mode --install-skill commandcode   # or: antigravity | pig | all
+# Custom skill path (e.g. Claude Code):
+# mcp-code-mode --install-skill default --skill-path ~/.claude/skills/mcp-code-mode/SKILL.md
+# (For MCP hosts like Cursor / Claude Desktop / Windsurf, register --serve-mcp below instead.)
 
-# Or run on demand
-npx @sontoriyama/mcp-code-mode --version
-
-# Or clone and run the self-contained 80-tool collapse demo (< 1s)
-git clone https://github.com/sontoriyama/mcp-code-mode.git
-cd mcp-code-mode
-npm run demo
+# 3. Verify your install and get your exact direct `node` command (important on Windows)
+mcp-code-mode --doctor
 ```
 
-The binary is `mcp-code-mode` after a global install. A freshly published version can be rejected by a package manager's release-age gate (`ENOVERSIONS`/`ETARGET`): on `npm` versions that enforce `min-release-age`, relax it for that single install with `--min-release-age=0` (older `npm` versions have no release-age gate and ignore the flag); on `pnpm`, configure `minimumReleaseAgeExclude`, and on `bun`, configure `minimumReleaseAgeExcludes` (or `--minimum-release-age-excludes`).
+Expected `--doctor` output (trimmed):
+
+```json
+{
+  "ok": true,
+  "version": "0.10.8",
+  "entrypoint": {
+    "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
+  }
+}
+```
+
+> **Windows tip (don't guess `AppData\Roaming\npm`):** custom npm prefixes (`.npm-global`, `nvm-windows`, `volta`) live elsewhere and guessing the path fails with `MODULE_NOT_FOUND`. Always copy `entrypoint.directCommand` from `mcp-code-mode --doctor` when invoking `node` directly (skips the ~100 ms `.cmd` shim overhead).
+>
+> **On demand / release-age gate:** run without installing via `npx @sontoriyama/mcp-code-mode --version`, or clone and run `npm run demo` for the self-contained 80-tool collapse demo (< 1 s). If a freshly published version is rejected by a package manager's release-age gate (`ENOVERSIONS`/`ETARGET`), relax it for that single install with `--min-release-age=0` on `npm` (older `npm` versions ignore the flag), `minimumReleaseAgeExclude` on `pnpm`, or `minimumReleaseAgeExcludes` on `bun`.
 
 ## 1-Minute Setup for MCP Hosts (`--serve-mcp`)
 
@@ -142,7 +159,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.10.7",
+  "version": "0.10.8",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -217,7 +234,7 @@ Direct tool-by-tool calling breaks down on multi-step MCP workflows in three way
 ## MCP Server Mode (`--serve-mcp`) Details
 
 - **`run_code`** — runs a JS program with `tools.<ns>.<tool>()`, `args`, `mapBounded`, `execTool`, `execJson`, `spill.read()`, `await listTools()`, and `await callTool()` in scope. Discovery and execution happen in the same turn, so the embedded catalog is a hint, not a hard limit. Output is bounded; oversized envelopes carry `spill.path`.
-- **`read_spill`** — paginated read of a spilled envelope (`offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }` (`totalChars` and `offset` count UTF-16 code units of the spilled JSON envelope, not just `result`). Last resort: prefer returning summaries from `run_code`.
+- **`read_spill`** — paginated read of a spilled envelope (`{ path }` or `{ name }`, plus `offset`, `maxChars`) returning `{ text, totalChars, offset, truncated, nextOffset }` (`totalChars` and `offset` count UTF-16 code units of the spilled JSON envelope, not just `result`). Note: spilled envelopes carry `spill.path` (not `spill.name`), so pass `read_spill({ path: spill.path })` or the file basename as `{ name }`. Last resort: prefer returning summaries from `run_code`.
 - **`list_tools`** — exposed automatically when the upstream catalog exceeds `--catalog-limit` (default `6000` chars), or always exposed when `--catalog-limit 0` (pure lazy discovery: `tools/list` stays ~0.5k tokens, invariant for prompt caching, with zero upstream spawns until first use). Returns `{ tools, unavailable?, unavailableReasons? }` when any upstream failed or timed out during discovery (`CODEMODE_CATALOG_TIMEOUT_MS`, default `15000` ms; in `--serve-mcp`, failed upstreams enter a `10 s` backoff so repeat queries resolve in ~1 ms and keep reporting `unavailable`). Hung cold-start child processes are terminated immediately on catalog timeout.
 
 Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `-32022` plus `{ requested, supported }`; unknown tools and methods return `-32602`/`-32601`, never a crash. `run_code` calls are serialized in a FIFO queue — the parallelism you want is `mapBounded` *inside* the program — so the one console/stdout/exit patch per execution never races.
@@ -235,14 +252,14 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--mcp-config <file>` / `CODEMODE_MCP_CONFIG`: load standard `{ "mcpServers": { ... } }` JSON config (honors `disabled: true` by skipping disabled entries; `timeoutMs` sets explicit milliseconds while `timeout` values `< 1000` are treated as seconds for Cline/Roo Code compatibility and `>= 1000` as milliseconds).
 - `--mcp "alias=cmd arg1 arg2"`: attach an inline stdio MCP server (repeatable).
 - `--manifest <file>` / `CODEMODE_MANIFEST`: load declarative CLI tools from JSON.
-- `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
+- `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). Always quote CSV values in PowerShell (e.g. `--plugins "gh,engram"`), where an unquoted comma is parsed as an array. CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS` (includes `spill.path` in the JSON envelope).
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--body-file <file>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
 - `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable?, unavailableReasons?, hint? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When `[filter]` does not target a specific MCP alias (`<alias>` or `mcp.<alias>`), all configured MCP upstreams are queried so unreachable ones are still reported in `unavailable` / `unavailableReasons` even when healthy tools matched; pass `<alias>` or `mcp.<alias>` to scope discovery to one server. When zero tools are returned and no tool sources are configured, includes an additive `hint` field.
 - `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <error|warn|off>]`: fast, read-only local diagnostic (< 50 ms work + Node startup; never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution, and SHA-256 skill drift against installed skills (`ok` / `outdated` / `missing` / `unreadable`, with exact `fix` commands and `blocking` flags). Use `--skills warn` (or `--skills off`) to prevent stale skills from other harnesses from failing CI health checks; passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.
 - `--install-skill <all|commandcode|antigravity|pig|default> [--skill-path <file>] [--force]`: explicitly install or update the packaged `SKILL.md` atomically in UTF-8 (no BOM) into the harness skill path (or `--skill-path`). Pass `all` to install/refresh all known harnesses (`commandcode`, `antigravity`, `pig`) in one command. Idempotent (`up-to-date` exits `0`); refuses to overwrite modified files without `--force` (`conflict`, exits `1`).
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
-- `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) across CLI execution, `--list-tools`, and `--serve-mcp` (`tools/list`, `await listTools()`, `tools.*`, `tools.call()`, `tools.mcp.<alias>.call()`, `await callTool()`, and `tools.describe()`). Passing `--allow-tools ""` denies every tool.
+- `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) across CLI execution, `--list-tools`, and `--serve-mcp` (`tools/list`, `await listTools()`, `tools.*`, `tools.call()`, `tools.mcp.<alias>.call()`, `await callTool()`, and `tools.describe()`). Always quote CSV values in PowerShell (e.g. `--allow-tools "mcp.github.get_*,gh.searchPRs"`), where an unquoted comma splits the argument into an array. Passing `--allow-tools ""` denies every tool.
 - `--timeout-ms <n>`: hard timeout per execution in both CLI and `--serve-mcp` modes (default `120000`). In CLI mode, expiration emits `{ ok: false, timedOut: true, error: { kind: "timeout", ... } }` and exits `124`.
 - `--catalog-limit <n>` / `CODEMODE_CATALOG_LIMIT`: max total character budget for `run_code`'s MCP description in `--serve-mcp` mode (default `6000`, range `0..1000000`), including its ~465-character base instructions and catalog header (small non-zero values below that still query upstreams and omit the catalog). Set `0` for pure lazy discovery (`list_tools` always exposed, static ~0.5k-token `tools/list` schema, zero upstream spawns on `tools/list`). CLI overrides env; invalid values exit with code `2`.
 - `--print-skill [default|pig|commandcode|antigravity]`: print the packaged `SKILL.md` (or the `pig`, `commandcode`, or `antigravity` variant) to stdout and exit `0` — useful for onboarding after a global install without cloning the repo.

@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.8] - 2026-12-10
+
+Documentation and skill onboarding polish based on real-world harness testing (no runtime code changes).
+
+### Documentation
+
+- **Outcome-first README opening & positioning (`README.md`):** Led with concrete token savings (~5,600+ schema tokens collapsed to ~530 with `--catalog-limit 0` (-91%) or ~1,900 at default budget (-66%)), moved the Claude Code / `pi` positioning answer to the top, and highlighted the zero-network local benchmark command (`node bench/benchmark.mjs --markdown`) right above the table.
+- **Copy-pasteable 3-Step Quick Start & Windows direct path (`README.md`, `docs/recipes.md`):** Promoted `--install-skill` and `--doctor` (with expected JSON output) into a 3-step Quick Start and surfaced `entrypoint.directCommand` explicitly so Windows users with custom npm prefixes (`.npm-global`, `nvm-windows`, `volta`) do not guess `AppData\Roaming\npm`.
+- **PowerShell CSV quoting, `stdout`/`stderr` separation, and `read_spill` clarity (`README.md`, `SKILL.md`, `skills/commandcode/SKILL.md`, `skills/antigravity/SKILL.md`):** Quoted CSV flag values (`--plugins "gh,engram"`, `--allow-tools "a,b"`) so PowerShell does not split unquoted commas into arrays, documented `stdout` (pure JSON) vs `stderr` (`CODEMODE_QUIET=1`), noted running `--list-tools <alias>` before batching unfamiliar MCP servers, and clarified `read_spill({ path: spill.path })` vs `{ name }`.
+
 ## [0.10.7] - 2026-12-10
 
 Patch release polishing CLI/MCP ergonomics based on real-world feedback: additive `cancelled: true` on client-cancelled `run_code` envelopes, `CODEMODE_QUIET=1` for silent stderr summaries, scoped `unavailable` reporting on filtered `list_tools`, and accurate Windows shell/doctor documentation.
