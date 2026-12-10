@@ -1089,3 +1089,149 @@ test('--serve-mcp list_tools scopes unavailable when filter targets a healthy al
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('loadMcpConfig accepts serverUrl/httpUrl and skips incomplete entries without aborting valid servers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v0109-google-cfg-'));
+  try {
+    const cfgPath = join(dir, 'mcp.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      mcpServers: {
+        antigravityRemote: {
+          serverUrl: '  https://antigravity.example.com/mcp  ',
+          headers: { Authorization: 'Bearer ag-tok' },
+        },
+        geminiCliRemote: {
+          httpUrl: 'https://gemini.example.com/mcp',
+        },
+        precedenceRemote: {
+          url: 'https://primary.example.com/mcp',
+          serverUrl: 'https://fallback.example.com/mcp',
+        },
+        incompleteEntry: {
+          headers: { 'X-Only': '1' },
+        },
+        mockStdio: {
+          command: process.execPath,
+          args: [MOCK],
+        },
+      },
+    }), 'utf8');
+
+    const skipped = [];
+    const loaded = loadMcpConfig(cfgPath, { onSkip: (entry) => skipped.push(entry) });
+    assert.deepEqual(Object.keys(loaded).sort(), [
+      'antigravityRemote',
+      'geminiCliRemote',
+      'mockStdio',
+      'precedenceRemote',
+    ]);
+    assert.equal(loaded.antigravityRemote.url, 'https://antigravity.example.com/mcp');
+    assert.equal(loaded.antigravityRemote.headers.Authorization, 'Bearer ag-tok');
+    assert.equal(loaded.geminiCliRemote.url, 'https://gemini.example.com/mcp');
+    assert.equal(loaded.precedenceRemote.url, 'https://primary.example.com/mcp');
+    assert.equal(skipped.length, 1);
+    assert.equal(skipped[0].alias, 'incompleteEntry');
+    assert.match(skipped[0].reason, /serverUrl.*httpUrl/);
+
+    // Specifying both command and serverUrl/httpUrl still throws
+    const conflictCfg = join(dir, 'conflict.json');
+    writeFileSync(conflictCfg, JSON.stringify({
+      mcpServers: {
+        both: { command: 'node', serverUrl: 'https://example.com/mcp' },
+      },
+    }), 'utf8');
+    assert.throws(() => loadMcpConfig(conflictCfg), /cannot specify both "command" and "url"/);
+
+    // Invalid serverUrl/httpUrl reports the actual source field name
+    const badServerUrlCfg = join(dir, 'bad-server-url.json');
+    writeFileSync(badServerUrlCfg, JSON.stringify({
+      mcpServers: {
+        badAg: { serverUrl: 'ftp://antigravity.example.com/mcp' },
+      },
+    }), 'utf8');
+    assert.throws(() => loadMcpConfig(badServerUrlCfg), /MCP server "badAg" serverUrl/);
+
+    const badHttpUrlCfg = join(dir, 'bad-http-url.json');
+    writeFileSync(badHttpUrlCfg, JSON.stringify({
+      mcpServers: {
+        badGem: { httpUrl: 'ws://gemini.example.com/mcp' },
+      },
+    }), 'utf8');
+    assert.throws(() => loadMcpConfig(badHttpUrlCfg), /MCP server "badGem" httpUrl/);
+
+    // Doctor reports ok: false with hint when ALL entries are skipped (vacuous truth guard)
+    const allSkippedCfg = join(dir, 'all-skipped.json');
+    writeFileSync(allSkippedCfg, JSON.stringify({
+      mcpServers: {
+        typoOnly: { cmd: 'node', args: ['server.js'] },
+      },
+    }), 'utf8');
+    const allSkippedDoc = runDoctor({ version: '0.10.9', mcpConfigPath: allSkippedCfg, skillsPolicy: 'off' });
+    assert.equal(allSkippedDoc.ok, false);
+    assert.equal(allSkippedDoc.mcpConfig.ok, false);
+    assert.equal(allSkippedDoc.mcpConfig.servers.length, 0);
+    assert.equal(allSkippedDoc.mcpConfig.skipped.length, 1);
+    assert.equal(allSkippedDoc.mcpConfig.skipped[0].alias, 'typoOnly');
+    assert.match(allSkippedDoc.mcpConfig.hint, /all MCP server entries were skipped/);
+
+    // Doctor reports skipped entries without failing valid servers
+    const doc = runDoctor({ version: '0.10.9', mcpConfigPath: cfgPath, skillsPolicy: 'off' });
+    assert.equal(doc.ok, true);
+    assert.equal(doc.mcpConfig.ok, true);
+    assert.equal(doc.mcpConfig.servers.length, 4);
+    assert.equal(doc.mcpConfig.skipped.length, 1);
+    assert.equal(doc.mcpConfig.skipped[0].alias, 'incompleteEntry');
+
+    // End-to-end CLI run with mixed config: valid stdio server works, incomplete entry warns on stderr
+    const cliRun = await runCli([
+      '--mcp-config', cfgPath,
+      '-e', 'return await tools.mcp.mockStdio.echo_item({ id: 7, tag: "ok" });',
+    ]);
+    assert.equal(cliRun.code, EXIT_CODES.OK, cliRun.stderr);
+    assert.match(cliRun.stderr, /skipping MCP server "incompleteEntry"/);
+    const parsed = JSON.parse(cliRun.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.result.echoed, 7);
+    assert.equal(parsed.result.tag, 'ok');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--doctor emits non-blocking hint suggesting --skills strict when drift is detected under error/warn policies', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v0109-drift-hint-'));
+  try {
+    const ccDir = join(fakeHome, '.commandcode', 'skills', 'mcp-code-mode');
+    mkdirSync(ccDir, { recursive: true });
+    const rendered = renderSkill('commandcode');
+    const pkgVer = parseSkillVersion(rendered);
+    writeFileSync(
+      join(ccDir, 'SKILL.md'),
+      `${rendered}\n<!-- local edit -->\n`,
+      'utf8',
+    );
+
+    const errReport = runDoctor({ version: pkgVer, homeDir: fakeHome, skillsPolicy: 'error' });
+    assert.equal(errReport.ok, true);
+    const errEntry = errReport.skills.find((s) => s.target === 'commandcode');
+    assert.equal(errEntry.status, 'drift');
+    assert.equal(errEntry.blocking, false);
+    assert.match(errEntry.hint, /--skills strict/);
+
+    const warnReport = runDoctor({ version: pkgVer, homeDir: fakeHome, skillsPolicy: 'warn' });
+    assert.equal(warnReport.ok, true);
+    const warnEntry = warnReport.skills.find((s) => s.target === 'commandcode');
+    assert.equal(warnEntry.status, 'drift');
+    assert.equal(warnEntry.blocking, false);
+    assert.match(warnEntry.hint, /--skills strict/);
+
+    const strictReport = runDoctor({ version: pkgVer, homeDir: fakeHome, skillsPolicy: 'strict' });
+    assert.equal(strictReport.ok, false);
+    const strictEntry = strictReport.skills.find((s) => s.target === 'commandcode');
+    assert.equal(strictEntry.status, 'drift');
+    assert.equal(strictEntry.blocking, true);
+    assert.match(strictEntry.hint, /--skills error/);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

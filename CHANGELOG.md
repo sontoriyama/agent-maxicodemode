@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.9] - 2026-12-10
+
+Patch release improving MCP config compatibility for Google ecosystem harnesses (Antigravity `serverUrl`, Gemini CLI `httpUrl`), resilient config loading, clearer `--doctor` diagnostics, and honest README framing.
+
+### Fixed
+
+- **Google ecosystem MCP configs (`serverUrl` / `httpUrl`) & non-fatal incomplete entries (`src/mcp-client.mjs`):** `loadMcpConfig` now accepts `url`, `serverUrl` (Antigravity), and `httpUrl` (Gemini CLI) with precedence `url > serverUrl > httpUrl`, reports the actual source field name in URL validation errors, and skips entries missing both `command` and a URL with a `stderr` warning (or optional `onSkip` callback) instead of aborting valid servers in the same config.
+- **Actionable `--doctor` diagnostics for skipped MCP configs and non-blocking skill drift (`src/doctor.mjs`):** `mcpConfig` now records `skipped` entries via `onSkip` without polluting `stderr`, marks `mcpConfig.ok: false` with an explicit `hint` when *all* entries in the config were skipped (preventing vacuous `ok: true`), and emits a non-blocking `hint` suggesting `--skills strict` when same-version `drift` is detected under `--skills error` or `warn`.
+
+### Documentation
+
+- **Consistent `--skills strict` CI gate, honest `turnsSaved` framing, and earlier Harness Fit (`README.md`, `skills/commandcode/SKILL.md`):** Fixed the `--skills <warn|error|strict|off>` documentation to match the actual `strict` byte-for-byte CI gate, clarified `stats.turnsSaved` as sequential turns saved (noting that parallel tool harnesses gain bounded context, in-process aggregation, and deterministic envelopes), moved `## Harness Fit` right after `## Measured Savings`, and noted Bun's slower startup on Windows.
+
 ## [0.10.8] - 2026-12-10
 
 Documentation and skill onboarding polish based on real-world harness testing (no runtime code changes).

@@ -143,7 +143,7 @@ function resolveConfigTimeout(cfg, alias) {
   return DEFAULT_TIMEOUT_MS;
 }
 
-export function loadMcpConfig(configPath) {
+export function loadMcpConfig(configPath, { onSkip } = {}) {
   const fullPath = resolve(configPath);
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'));
   const rawServers = parsed?.mcpServers ?? parsed?.servers;
@@ -162,10 +162,17 @@ export function loadMcpConfig(configPath) {
     if (!cfg || typeof cfg !== 'object') {
       throw new Error(`MCP server "${alias}" must be an object`);
     }
-    const hasUrl = typeof cfg.url === 'string' && cfg.url.trim().length > 0;
+    const urlEntry = [
+      ['url', cfg.url],
+      ['serverUrl', cfg.serverUrl],
+      ['httpUrl', cfg.httpUrl],
+    ].find(([, v]) => typeof v === 'string' && v.trim().length > 0);
+    const urlField = urlEntry?.[0];
+    const rawUrl = urlEntry?.[1];
+    const hasUrl = rawUrl !== undefined;
     const hasCommand = typeof cfg.command === 'string' && cfg.command.trim().length > 0;
     if (hasUrl && hasCommand) {
-      throw new Error(`MCP server "${alias}" cannot specify both "command" and "url"`);
+      throw new Error(`MCP server "${alias}" cannot specify both "command" and "url" (or "serverUrl"/"httpUrl")`);
     }
     if (hasUrl) {
       let headers;
@@ -189,7 +196,7 @@ export function loadMcpConfig(configPath) {
         }
       }
       servers[alias] = {
-        url: validateHttpUrl(cfg.url, `MCP server "${alias}" url`),
+        url: validateHttpUrl(rawUrl.trim(), `MCP server "${alias}" ${urlField}`),
         transport: normalizeHttpTransport(cfg.transport ?? cfg.type, alias),
         headers,
         timeout: resolveConfigTimeout(cfg, alias),
@@ -197,7 +204,13 @@ export function loadMcpConfig(configPath) {
       continue;
     }
     if (!hasCommand) {
-      throw new Error(`MCP server "${alias}" must specify a non-empty "command" or "url"`);
+      const reason = 'missing non-empty "command", "url", "serverUrl", or "httpUrl"';
+      if (typeof onSkip === 'function') {
+        onSkip({ alias, reason });
+      } else {
+        process.stderr.write(`[codemode] warning: skipping MCP server "${alias}" (${reason})\n`);
+      }
+      continue;
     }
     if (cfg.args !== undefined && !Array.isArray(cfg.args)) {
       throw new Error(`MCP server "${alias}" "args" must be an array`);

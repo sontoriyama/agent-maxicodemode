@@ -375,7 +375,10 @@ export function runDoctor({
   if (mcpConfigPath) {
     const resolvedConfig = resolve(mcpConfigPath);
     try {
-      const servers = loadMcpConfig(resolvedConfig);
+      const skipped = [];
+      const servers = loadMcpConfig(resolvedConfig, {
+        onSkip: (entry) => skipped.push(entry),
+      });
       const serverChecks = Object.entries(servers).map(([alias, cfg]) => {
         if (cfg.url) {
           return {
@@ -395,10 +398,15 @@ export function runDoctor({
           ...(foundPath ? { resolvedPath: foundPath } : { error: `command not found in PATH: ${cfg.command}` }),
         };
       });
+      const allSkipped = serverChecks.length === 0 && skipped.length > 0;
       mcpConfigCheck = {
         path: resolvedConfig,
-        ok: serverChecks.every((s) => s.found),
+        ok: !allSkipped && serverChecks.every((s) => s.found),
         servers: serverChecks,
+        ...(skipped.length > 0 ? { skipped } : {}),
+        ...(allSkipped
+          ? { hint: 'all MCP server entries were skipped (missing command/url/serverUrl/httpUrl)' }
+          : {}),
       };
     } catch (e) {
       mcpConfigCheck = {
@@ -453,7 +461,9 @@ export function runDoctor({
           : (entry.status === 'outdated' || entry.status === 'unreadable')
             ? 'pass --skills warn to ignore other harnesses, or --skill-path <path> to check one'
             : undefined
-        : undefined;
+        : entry.status === 'drift' && !blocking
+          ? 'same-version content drift (non-blocking); pass --skills strict for byte-for-byte CI enforcement'
+          : undefined;
       return {
         ...entry,
         blocking,
