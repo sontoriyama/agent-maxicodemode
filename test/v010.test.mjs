@@ -1235,3 +1235,67 @@ test('--doctor emits non-blocking hint suggesting --skills strict when drift is 
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test('v0.10.10: --doctor marks URL MCP servers as reachable: "unchecked" (config validated, network not probed)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v01010-doctor-'));
+  const cfgPath = join(dir, 'mcp.json');
+  writeFileSync(cfgPath, JSON.stringify({
+    mcpServers: {
+      remote: { serverUrl: 'http://127.0.0.1:9/mcp' },
+      local: { command: process.execPath, args: ['-e', ''] },
+    },
+  }), 'utf8');
+  try {
+    const doc = runDoctor({ version: '0.10.10', mcpConfigPath: cfgPath, skillsPolicy: 'off' });
+    const remote = doc.mcpConfig.servers.find((s) => s.alias === 'remote');
+    const local = doc.mcpConfig.servers.find((s) => s.alias === 'local');
+    assert.equal(remote.found, true);
+    assert.equal(remote.reachable, 'unchecked');
+    assert.equal('reachable' in local, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.10.10: file programs using an injected helper as a global get a run({ ... }) hint', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-v01010-file-'));
+  const programPath = join(dir, 'prog.mjs');
+  writeFileSync(programPath, 'export default async function run() {\n  return await mapBounded([1, 2], 2, async (x) => x);\n}\n', 'utf8');
+  try {
+    const res = await runCli([programPath], { CODEMODE_OUT_DIR: dir });
+    assert.notEqual(res.code, EXIT_CODES.OK);
+    const env = JSON.parse(res.stdout);
+    assert.equal(env.error.name, 'ReferenceError');
+    assert.match(env.error.message, /run\(\{ mapBounded/);
+    assert.match(env.error.message, /plain async bodies without import\/export/);
+
+    // Same hint for inline code that uses ESM syntax (helpers are not globals there either)
+    const esmInline = await runCli(['-e', 'export default async function run() { return await mapBounded([1], 1, async (x) => x); }'], { CODEMODE_OUT_DIR: dir });
+    assert.match(JSON.parse(esmInline.stdout).error.message, /run\(\{ mapBounded/);
+
+    // Plain -e body keeps globals: no false hint for unrelated identifiers
+    const plain = await runCli(['-e', 'return notAHelper;'], { CODEMODE_OUT_DIR: dir });
+    assert.doesNotMatch(JSON.parse(plain.stdout).error.message, /helpers are arguments/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.10.10: unfiltered --list-tools with a large catalog emits a stderr narrowing hint (stdout JSON unchanged)', async () => {
+  const BIG = resolve('test/fixtures/big-catalog-mcp-server.mjs');
+  const spec = `big="${process.execPath}" "${BIG}" 30`;
+  const unfiltered = await runCli(['--mcp', spec, '--list-tools'], { CODEMODE_QUIET: '' });
+  assert.equal(unfiltered.code, EXIT_CODES.OK);
+  assert.equal(JSON.parse(unfiltered.stdout).tools.length, 30);
+  assert.match(unfiltered.stderr, /list-tools: 30 tools; narrow with --list-tools <filter>/);
+
+  const filtered = await runCli(['--mcp', spec, '--list-tools', 'tool_1'], { CODEMODE_QUIET: '' });
+  assert.equal(filtered.code, EXIT_CODES.OK);
+  assert.ok(Array.isArray(JSON.parse(filtered.stdout).tools));
+  assert.doesNotMatch(filtered.stderr, /narrow with/);
+
+  const quiet = await runCli(['--mcp', spec, '--list-tools'], { CODEMODE_QUIET: '1' });
+  assert.equal(quiet.code, EXIT_CODES.OK);
+  assert.equal(JSON.parse(quiet.stdout).tools.length, 30);
+  assert.doesNotMatch(quiet.stderr, /narrow with/);
+});

@@ -273,6 +273,10 @@ function matchesUndeclaredAssignment(source, ident) {
   return false;
 }
 
+const FILE_MODE_HELPERS = new Set([
+  'tools', 'args', 'mapBounded', 'execTool', 'execJson', 'spill', 'listTools', 'callTool', 'signal',
+]);
+
 function appendHint(normalized, hint) {
   return {
     ...normalized,
@@ -286,6 +290,16 @@ function enrichExecutionError(err, normalized, { mode, source, registry, isModul
       ? 'file programs are ESM modules; export "export default async function run({ tools, args }) { ... }" (top-level return is only valid in -e / stdin body mode)'
       : 'ESM modules cannot use top-level return; export "export default async function run({ tools, args }) { ... }" (or remove import/export to use async body mode)';
     return appendHint(normalized, hint);
+  }
+  if (err instanceof ReferenceError && (mode === 'file' || isModuleSyntax)) {
+    const notDef = NOT_DEFINED_RE.exec(err.message);
+    const ident = notDef ? (notDef[1] || notDef[2]) : null;
+    if (ident && FILE_MODE_HELPERS.has(ident)) {
+      return appendHint(
+        normalized,
+        `in ESM modules (<program.mjs>, or code with import/export) helpers are arguments, not globals: export default async function run({ ${ident}, ... }) { ... } (globals only in plain async bodies without import/export)`,
+      );
+    }
   }
   if (err instanceof ReferenceError && mode !== 'file' && typeof source === 'string') {
     const notDef = NOT_DEFINED_RE.exec(err.message);

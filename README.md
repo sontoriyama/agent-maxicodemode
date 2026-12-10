@@ -69,7 +69,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (~140 ms direct cold start; pin @0.10.9 for deterministic CI)
+# 1. Install globally (~140 ms direct cold start; pin @0.10.10 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2. Wire it to your agent (REQUIRED in CLI mode so your agent actually invokes it)
@@ -87,7 +87,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "0.10.9",
+  "version": "0.10.10",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -144,8 +144,12 @@ mcp-code-mode --always-spill -e "return await mapBounded([1, 2, 3, 4], 4, async 
 # 2. Filter the spilled JSON from step 1 without re-running tools (pass spill.path or basename in parallel runs)
 mcp-code-mode -e "return spill.read().result.filter((x) => x.tag === 'b');"
 
-# 3. Discover tools from your own stdio MCP servers
+# 3. Discover tools from your own MCP servers (pass a filter to narrow big catalogs: --list-tools <alias>)
 mcp-code-mode --mcp-config .mcp.json --list-tools
+
+# 4. File programs (.mjs) receive helpers as arguments, not globals
+#    prog.mjs: export default async function run({ mapBounded, tools, args }) { return await mapBounded([1, 2], 2, async (x) => x * 2); }
+mcp-code-mode prog.mjs
 ```
 
 For **multiline programs** (portable across Windows, macOS, and Linux without shell-quoting issues), use `--body-file program.js` (top-level `return`) or a standard ESM `<program.mjs>`, or pipe via `stdin` (`-`):
@@ -171,7 +175,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.10.9",
+  "version": "0.10.10",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
@@ -253,8 +257,8 @@ Wire format: JSON-RPC 2.0 over NDJSON. Unsupported protocol versions fail with `
 - `--plugins <csv>` / `CODEMODE_PLUGINS`: opt-in built-in CLI plugins (`gh`, `engram`; default is none since `0.5.0`). Always quote CSV values in PowerShell (e.g. `--plugins "gh,engram"`), where an unquoted comma is parsed as an array. CLI flags override `CODEMODE_PLUGINS` (pass `--plugins=` to clear an inherited env var across POSIX, cmd, and PowerShell). `--no-default-plugins` remains as a deprecated alias for `--plugins=` (emits a deprecation warning to stderr).
 - `--always-spill`: force writing the JSON envelope to `CODEMODE_OUT_DIR` even when output is within `CODEMODE_MAX_OUTPUT_CHARS` (includes `spill.path` in the JSON envelope).
 - `--validate` / `--dry-run`: parse and syntax-check `<program.mjs>`, `--body-file <file>`, `--code`/`-e`, or `-`/`--stdin` without executing the program or spawning MCP upstreams; prints `{ ok, valid, syntax, ... }` and exits `0` (valid) or `1` (syntax error). Useful for CI/linting.
-- `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable?, unavailableReasons?, hint? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When `[filter]` does not target a specific MCP alias (`<alias>` or `mcp.<alias>`), all configured MCP upstreams are queried so unreachable ones are still reported in `unavailable` / `unavailableReasons` even when healthy tools matched; pass `<alias>` or `mcp.<alias>` to scope discovery to one server. When zero tools are returned and no tool sources are configured, includes an additive `hint` field.
-- `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]`: fast, read-only local diagnostic (< 50 ms work + Node startup; never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution (and any `skipped` incomplete entries), and SHA-256 skill drift against installed skills (`ok` / `drift` / `outdated` / `missing` / `unreadable`, with exact `fix` commands, `blocking` flags, and hints). Policy behavior: `warn` (default without `--skill-path`) never blocks on skills; `error` blocks on `outdated`/`unreadable`/explicit `missing` while allowing same-version `drift`; `strict` blocks on `drift` too (use `--skills strict` for byte-for-byte CI enforcement); `off` skips skill checks. Passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.
+- `--list-tools [filter]`: print compact JSON catalog `{ tools, unavailable?, unavailableReasons?, hint? }` (including compacted MCP schemas) and exit (`0` when healthy or partial; `1` when every queried MCP upstream failed and no tools were found, still emitting valid JSON). When `[filter]` does not target a specific MCP alias (`<alias>` or `mcp.<alias>`), all configured MCP upstreams are queried so unreachable ones are still reported in `unavailable` / `unavailableReasons` even when healthy tools matched; pass `<alias>` or `mcp.<alias>` to scope discovery to one server. When zero tools are returned and no tool sources are configured, includes an additive `hint` field. Unfiltered runs returning more than 20 tools print a one-line narrowing hint to `stderr` (stdout JSON is unchanged; silenced by `CODEMODE_QUIET=1`).
+- `--doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]`: fast, read-only local diagnostic (< 50 ms work + Node startup; never spawns MCP upstreams). Prints structured JSON checking Node >= 20, package version, effective `CODEMODE_CATALOG_TIMEOUT_MS`, `outDir` writability, optional `--mcp-config` command resolution (and any `skipped` incomplete entries; URL servers report `found: true` for a valid config plus `reachable: "unchecked"`, since `--doctor` never probes the network — use `--list-tools <alias>` to test connectivity), and SHA-256 skill drift against installed skills (`ok` / `drift` / `outdated` / `missing` / `unreadable`, with exact `fix` commands, `blocking` flags, and hints). Policy behavior: `warn` (default without `--skill-path`) never blocks on skills; `error` blocks on `outdated`/`unreadable`/explicit `missing` while allowing same-version `drift`; `strict` blocks on `drift` too (use `--skills strict` for byte-for-byte CI enforcement); `off` skips skill checks. Passing `--skill-path <file>` automatically scopes blocking checks to that explicit path. Exits `0` when healthy, `1` on environment/config errors or blocking skill issues.
 - `--install-skill <all|commandcode|antigravity|pig|default> [--skill-path <file>] [--force]`: explicitly install or update the packaged `SKILL.md` atomically in UTF-8 (no BOM) into the harness skill path (or `--skill-path`). Pass `all` to install/refresh all known harnesses (`commandcode`, `antigravity`, `pig`) in one command. Idempotent (`up-to-date` exits `0`); refuses to overwrite modified files without `--force` (`conflict`, exits `1`).
 - `--serve-mcp`: run as a dual-era stdio MCP server (see [1-Minute Setup](#1-minute-setup-for-mcp-hosts---serve-mcp) and [MCP Server Mode Details](#mcp-server-mode---serve-mcp-details)); never reads a program from stdin.
 - `--allow-tools <csv>`: enforce a tool allowlist (exact names or `prefix*`) across CLI execution, `--list-tools`, and `--serve-mcp` (`tools/list`, `await listTools()`, `tools.*`, `tools.call()`, `tools.mcp.<alias>.call()`, `await callTool()`, and `tools.describe()`). Always quote CSV values in PowerShell (e.g. `--allow-tools "mcp.github.get_*,gh.searchPRs"`), where an unquoted comma splits the argument into an array. Passing `--allow-tools ""` denies every tool.

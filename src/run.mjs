@@ -49,6 +49,7 @@ export const EXIT_CODES = Object.freeze({
 
 export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
+const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -632,6 +633,9 @@ async function main() {
           : {}),
       };
       console.log(safeJsonStringify(payload, 2));
+      if (!opts.listFilter && visible.length > LIST_TOOLS_NARROW_HINT_THRESHOLD && !parseQuietEnv()) {
+        console.error(`[codemode] list-tools: ${visible.length} tools; narrow with --list-tools <filter> (MCP alias, mcp.<alias>, or name substring)`);
+      }
       if (mcpResult.queriedCount > 0 && mcpResult.unavailable.length === mcpResult.queriedCount && visible.length === 0) {
         process.exitCode = EXIT_CODES.PROGRAM_ERROR;
       }

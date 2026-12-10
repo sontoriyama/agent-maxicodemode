@@ -385,7 +385,9 @@ export function runDoctor({
             alias,
             transport: cfg.transport || 'http',
             url: redactUrl(cfg.url),
+            // `found` means "valid URL config"; --doctor never probes the network.
             found: true,
+            reachable: 'unchecked',
           };
         }
         const mergedEnv = cfg.inheritEnv === false ? (cfg.env ?? {}) : { ...env, ...(cfg.env ?? {}) };

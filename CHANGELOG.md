@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.10] - 2026-12-10
+
+Strictly additive UX patch from pre-announcement dogfooding of the published global binary.
+
+### Changed
+
+- **`--doctor` no longer implies network reachability for URL servers (`src/doctor.mjs`):** HTTP/SSE entries keep `found: true` (valid config) and now add `reachable: "unchecked"`, making explicit that `--doctor` validates configuration without probing the network.
+- **Actionable hint for helpers used as globals in ESM programs (`src/executor.mjs`):** a `ReferenceError` on an injected helper (`mapBounded`, `tools`, `args`, `spill`, `execTool`, `execJson`, `listTools`, `callTool`, `signal`) inside a `<program.mjs>` or ESM-syntax code now appends a hint pointing to `export default async function run({ <helper>, ... })`.
+- **Narrowing hint for large unfiltered catalogs (`src/run.mjs`):** `--list-tools` without a filter returning more than 20 tools prints a one-line `stderr` hint suggesting `--list-tools <filter>`. `stdout` JSON is unchanged; `CODEMODE_QUIET=1` silences it.
+
+### Documentation
+
+- **CLI Quick Start (`README.md`):** added a `<program.mjs>` example showing helpers destructured from `run({ ... })`, and documented `reachable: "unchecked"` plus the `--list-tools` narrowing hint.
+
 ## [0.10.9] - 2026-12-10
 
 Patch release improving MCP config compatibility for Google ecosystem harnesses (Antigravity `serverUrl`, Gemini CLI `httpUrl`), resilient config loading, clearer `--doctor` diagnostics, and honest README framing.
