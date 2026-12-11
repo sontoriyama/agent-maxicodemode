@@ -117,6 +117,16 @@ function paramHeaderValue(value) {
   return undefined;
 }
 
+/** Stable fingerprint of the Mcp-Param-* headers a call would send, used to detect real changes. */
+function headerSignature(bindings, args) {
+  const headers = bindings && bindings.length > 0 ? toolParamHeaders(bindings, args) : undefined;
+  if (!headers) return '';
+  return Object.keys(headers)
+    .sort()
+    .map((key) => `${key}=${headers[key]}`)
+    .join('&');
+}
+
 function toolParamHeaders(bindings, args) {
   const headers = {};
   for (const { path, header } of bindings) {
@@ -974,6 +984,11 @@ export class McpHttpClient {
   async listTools(opts) {
     await this.ensureReady(opts);
     const items = [];
+    // Bindings are built aside and swapped in only when the whole listing succeeded, so a failed
+    // re-list keeps the previous cache instead of wiping it mid-flight, and a tool that dropped its
+    // annotations loses its stale entry.
+    const nextToolHeaders = new Map();
+    const nextInvalidTools = new Map();
     let cursor;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const res = await this._request(
@@ -988,12 +1003,12 @@ export class McpHttpClient {
           if (this.era === 'modern') {
             const bindings = toolHeaderBindings(t.inputSchema);
             if (bindings.kind === 'invalid') {
-              throw new ToolCallError(
-                `mcp.${this.alias}`,
-                `Excluded MCP tool "${t.name}": ${bindings.reason} (MCP 2026-07-28 server)`,
-              );
+              // One bad annotation must not cost the whole server: remember why and fail only when
+              // that specific tool is invoked.
+              nextInvalidTools.set(t.name, bindings.reason);
+            } else if (bindings.bindings.length > 0) {
+              nextToolHeaders.set(t.name, bindings.bindings);
             }
-            if (bindings.bindings.length > 0) this.toolHeaders.set(t.name, bindings.bindings);
           }
           items.push({
             name: `mcp.${this.alias}.${t.name}`,
@@ -1008,11 +1023,20 @@ export class McpHttpClient {
       if (!res?.nextCursor || res.nextCursor === cursor) break;
       cursor = res.nextCursor;
     }
+    this.toolHeaders = nextToolHeaders;
+    this.invalidTools = nextInvalidTools;
     return items;
   }
 
   async callTool(rawToolName, args = {}, opts) {
     await this.ensureReady(opts);
+    const excluded = this.invalidTools?.get(rawToolName);
+    if (excluded !== undefined) {
+      throw new ToolCallError(
+        `mcp.${this.alias}`,
+        `Excluded MCP tool "${rawToolName}": ${excluded} (MCP 2026-07-28 server)`,
+      );
+    }
     const fullName = `mcp.${this.alias}.${rawToolName}`;
     const callOnce = async () => {
       const bindings = this.toolHeaders.get(rawToolName);
@@ -1026,11 +1050,12 @@ export class McpHttpClient {
     try {
       return await callOnce();
     } catch (err) {
-      // The server says our Mcp-* headers do not match the tool's current annotations:
-      // re-list tools once for fresh bindings, then retry a single time.
+      // The server says our Mcp-* headers do not match the tool's current annotations: re-list tools
+      // once for fresh bindings and retry a single time, but only when the bindings actually changed.
       if (this.era !== 'modern' || err?.code !== HEADER_MISMATCH_ERROR_CODE) throw err;
-      this.toolHeaders.clear();
+      const before = headerSignature(this.toolHeaders?.get(rawToolName), args);
       await this.listTools(opts);
+      if (headerSignature(this.toolHeaders?.get(rawToolName), args) === before) throw err;
       return callOnce();
     }
   }
