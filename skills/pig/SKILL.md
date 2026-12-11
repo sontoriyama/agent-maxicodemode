@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "2"
+skill_version: "3"
 description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
@@ -21,13 +21,20 @@ description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger
    async function mapBounded(items, limit, fn) {
      const out = new Array(items.length);
      let next = 0;
-     const n = Math.min(Math.max(1, limit), items.length);
-     await Promise.all(Array.from({ length: n }, async () => {
-       while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
-     }));
-     return out;
+     const worker = async () => {
+       while (next < items.length) {
+         const i = next++;
+         try { out[i] = { ok: true, value: await fn(items[i], i) }; }
+         catch (error) { out[i] = { ok: false, error }; } // one failure never discards the rest
+       }
+     };
+     await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+     return out; // [{ ok, value } | { ok, error }] in the original order
    }
    ```
+
+   Result order matches `items`; a rejected item comes back as `{ ok: false, error }`, so one failed
+   read never discards the successes. Dropping the `try`/`catch` would reject the whole batch.
 
 3. **Return a summary, never a payload.** Counts, statuses, short excerpts. The model sees the
    script's output, not the tool results.

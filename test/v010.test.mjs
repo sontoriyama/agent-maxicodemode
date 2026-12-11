@@ -188,7 +188,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
   // commandcode moved to "3" when the false "no native Code Mode" claim was corrected.
   assert.equal(parseSkillVersion(renderSkill('commandcode')), '3');
   assert.equal(parseSkillVersion(renderSkill('antigravity')), '2');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '2');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '3');
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
