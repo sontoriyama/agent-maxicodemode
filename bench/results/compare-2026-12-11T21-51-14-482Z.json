@@ -1,0 +1,128 @@
+{
+  "task": {
+    "id": "s3-fixed-task",
+    "catalogTools": 20,
+    "payloads": 10,
+    "payloadBytes": 4096,
+    "keep": "row.id % 3 === 0"
+  },
+  "machine": {
+    "date": "2026-12-11T21:51:14.482Z",
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64",
+    "node": "v24.22.1",
+    "cpu": "Intel(R) Core(TM) i7-7700HQ CPU @ 2.80GHz",
+    "cores": 8,
+    "totalMemGiB": 16
+  },
+  "repeat": 3,
+  "variationLimitPct": 15,
+  "reproducible": false,
+  "reproducibleContext": true,
+  "comparison": {
+    "contextCharsDirect": 47308,
+    "contextCharsCodemoDe": 6857,
+    "reductionPct": 85.5,
+    "turnReduction": 9
+  },
+  "tools": [
+    {
+      "id": "direct-mcp",
+      "status": "ok",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 136
+        },
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 126
+        },
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 120
+        }
+      ],
+      "medians": {
+        "schemaChars": 5195,
+        "resultChars": 42113,
+        "turns": 10,
+        "ms": 126
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 13.3
+      }
+    },
+    {
+      "id": "mcp-code-mode",
+      "status": "ok",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 804,
+          "turns": 1,
+          "ms": 349,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 804,
+          "turns": 1,
+          "ms": 294,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 804,
+          "turns": 1,
+          "ms": 312,
+          "resultRows": 4
+        }
+      ],
+      "medians": {
+        "schemaChars": 6053,
+        "resultChars": 804,
+        "turns": 1,
+        "ms": 312
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 18.7
+      }
+    },
+    {
+      "id": "context-mode",
+      "status": "not-run",
+      "reason": "not installed on this machine. Install with `npm i -g context-mode` and add its runner below measuring the same fixed task; until then this row stays not-run.",
+      "note": "npm context-mode (plugin for 11 agents); its gateway owns the payload index."
+    },
+    {
+      "id": "elusznik",
+      "status": "not-run",
+      "reason": "requires Python + Docker; not measured on win32. Run bench/compare.mjs on the Linux CI job.",
+      "note": "rootless containers; needs Python and Docker, so it runs only on Linux CI."
+    }
+  ]
+}
