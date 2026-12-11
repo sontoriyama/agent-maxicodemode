@@ -9,6 +9,10 @@ const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_LIST_PAGES = 20;
 const MAX_BUFFER_CHARS = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS = 1024;
+// The 1 KB above is the budget for the *human-readable snippet*. Parsing happens on a much larger
+// body, because truncating valid JSON-RPC before JSON.parse silently drops `err.code` and turns the
+// -32020 retry and the -32022 negotiation into dead code.
+const MAX_ERROR_BODY_CHARS_FOR_PARSE = 64 * 1024;
 const MODERN_PROTOCOL_VERSION = '2026-07-28';
 const LEGACY_PROTOCOL_VERSION = '2025-11-25';
 const LEGACY_FALLBACK_VERSIONS = [LEGACY_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -76,7 +80,7 @@ function toolHeaderBindings(inputSchema) {
       return;
     }
     if (!isPlainObject(schema)) return;
-    if (HEADER_ANNOTATION in schema) {
+    if (Object.hasOwn(schema, HEADER_ANNOTATION)) {
       const header = schema[HEADER_ANNOTATION];
       const types = Array.isArray(schema.type) ? schema.type.filter((t) => t !== 'null') : [schema.type];
       if (!path) problem = `${HEADER_ANNOTATION} outside of nested properties`;
@@ -118,20 +122,21 @@ function paramHeaderValue(value) {
 }
 
 /** Stable fingerprint of the Mcp-Param-* headers a call would send, used to detect real changes. */
-function headerSignature(bindings, args) {
+export function headerSignature(bindings, args) {
   const headers = bindings && bindings.length > 0 ? toolParamHeaders(bindings, args) : undefined;
   if (!headers) return '';
-  return Object.keys(headers)
-    .sort()
-    .map((key) => `${key}=${headers[key]}`)
-    .join('&');
+  const keys = Object.keys(headers).sort();
+  if (keys.length === 0) return '';
+  // Serialized rather than joined with `&`/`=`: a header value may itself contain those, and two
+  // different sets must never collapse into the same fingerprint (that decision gates a retry).
+  return JSON.stringify(keys.map((key) => [key, headers[key]]));
 }
 
 function toolParamHeaders(bindings, args) {
   const headers = {};
   for (const { path, header } of bindings) {
     let value = args;
-    for (const key of path) value = isPlainObject(value) ? value[key] : undefined;
+    for (const key of path) value = isPlainObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
     const encoded = paramHeaderValue(value);
     if (encoded !== undefined) headers[`Mcp-Param-${header}`] = encoded;
   }
@@ -175,6 +180,40 @@ export function parseSseEvents(text, onEvent) {
     if (field === 'event') eventName = value || 'message';
     else if (field === 'data') dataLines.push(value);
   }
+}
+
+/** Extract the JSON-RPC error object from a raw response body, if there is one. */
+function parseJsonRpcError(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+      // Strict JSON-RPC 2.0 only: proxies, routers and OAuth endpoints also answer with `{error}`
+      // shapes, and a stray integer-less `error.code` must never drive a retry or a negotiation.
+      if (item
+        && typeof item === 'object'
+        && item.jsonrpc === '2.0'
+        && item.error
+        && typeof item.error === 'object'
+        && Number.isInteger(item.error.code)) return item.error;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Whether a failed request may be retried or renegotiated.
+ *
+ * A conforming server can answer a JSON-RPC error in-band, under HTTP 200 (or an SSE event), and then
+ * `err.httpStatus` is `undefined` because the transport never saw an error status. Treating that as
+ * unrecoverable silently kills both the -32020 re-list and the -32022 version fallback, which is where
+ * every stateless server lives. 401/403 and 5xx are never a stale-cache or a version problem.
+ */
+function isRecoverableRpcStatus(status) {
+  if (status === undefined || status === null) return true;
+  if (status >= 200 && status < 300) return true;
+  if (status >= 400 && status < 500) return status !== 401 && status !== 403;
+  return false;
 }
 
 async function readBoundedText(body, maxChars = MAX_BUFFER_CHARS, { truncate = false } = {}) {
@@ -392,6 +431,11 @@ export class McpHttpClient {
     this.pending = new Map();
     // `x-mcp-header` bindings per tool, on the stateless revision.
     this.toolHeaders = new Map();
+    // Tools whose annotation is unusable, with the reason. Initialized here so a call before the
+    // first tools/list sees an empty map instead of `undefined`.
+    this.invalidTools = new Map();
+    // Single-flight for tools/list: N concurrent cold calls must share one listing.
+    this._listToolsInFlight = null;
   }
 
   _baseHeaders({ accept = 'application/json, text/event-stream', contentType = 'application/json', extra } = {}) {
@@ -678,14 +722,36 @@ export class McpHttpClient {
     }
 
     if (!res.ok) {
-      let snippet = '';
-      try { snippet = await readBoundedText(res.body, MAX_ERROR_BODY_CHARS, { truncate: true }); } catch {}
+      let rawBody = '';
+      try { rawBody = await readBoundedText(res.body, MAX_ERROR_BODY_CHARS_FOR_PARSE, { truncate: true }); } catch {}
       guard.cleanup();
+      // Parse the (large) body first; only the fallback message gets the 1 KB snippet.
+      const jsonRpcError = parseJsonRpcError(rawBody);
+      const snippet = rawBody.length > MAX_ERROR_BODY_CHARS
+        ? `${rawBody.slice(0, MAX_ERROR_BODY_CHARS)}…[truncated]`
+        : rawBody;
+      // The server text goes into the message the model reads, so it needs the same 1 KB ceiling as
+      // the fallback snippet: a 40 KiB stack trace would push the envelope out of the context window.
+      // An empty or non-string message is omitted instead of leaving a dangling `: `.
+      const rpcMessageText = typeof jsonRpcError?.message === 'string'
+        ? jsonRpcError.message.slice(0, MAX_ERROR_BODY_CHARS)
+        : (jsonRpcError?.message === undefined || jsonRpcError?.message === null ? '' : String(jsonRpcError.message).slice(0, MAX_ERROR_BODY_CHARS));
       const err = new ToolCallError(
         toolName,
-        `MCP HTTP ${res.status} for "${payload.method}"${snippet ? `: ${snippet}` : ''}`,
+        jsonRpcError
+          ? `MCP HTTP ${res.status} for "${payload.method}" (JSON-RPC ${jsonRpcError.code})${rpcMessageText ? `: ${rpcMessageText}` : ''}`
+          : `MCP HTTP ${res.status} for "${payload.method}"${snippet ? `: ${snippet}` : ''}`,
       );
       err.httpStatus = res.status;
+      // A stateless server may answer a JSON-RPC error with a non-2xx status, so the code travels in
+      // the body. Negotiation (-32022) and the header-mismatch retry (-32020) both key on err.code:
+      // dropping it here turns every one of those recovery paths into dead code.
+      if (jsonRpcError) {
+        err.code = jsonRpcError.code;
+        if (jsonRpcError.data !== undefined) err.data = jsonRpcError.data;
+        // The raw server text stays available even though the message is now composed.
+        if (jsonRpcError.message !== undefined) err.rpcMessage = String(jsonRpcError.message);
+      }
       throw err;
     }
 
@@ -910,7 +976,12 @@ export class McpHttpClient {
         await this._initializeLegacy(toolName, { signal });
         return;
       }
-      if (err?.code === -32022 && Array.isArray(err?.data?.supported)) {
+      // Protocol negotiation is a client-input problem: acting on it only makes sense when the
+      // server rejected the request itself. A 5xx or a proxy error that happens to carry
+      // -32022 must not make us re-probe with a different version. An in-band error (HTTP 200 /
+      // SSE) has no status at all, and that is the common case for a stateless server.
+      const recoverable = isRecoverableRpcStatus(err?.httpStatus);
+      if (recoverable && err?.code === -32022 && Array.isArray(err?.data?.supported)) {
         const chosen = err.data.supported.find((v) => isModernVersion(v));
         if (chosen) {
           const res = await this._request(
@@ -929,7 +1000,7 @@ export class McpHttpClient {
           if (typeof res?.instructions === 'string') this.instructions = res.instructions;
           return;
         }
-      } else if (err?.code === -32020 || err?.code === -32021) {
+      } else if (recoverable && (err?.code === -32020 || err?.code === -32021)) {
         this.era = 'modern';
         this.protocolVersion = MODERN_PROTOCOL_VERSION;
         return;
@@ -982,6 +1053,20 @@ export class McpHttpClient {
   }
 
   async listTools(opts) {
+    // Single-flight: concurrent cold callers share one tools/list instead of each firing its own
+    // (which under mapBounded produced a thundering herd and out-of-order cache swaps).
+    // Only the promise is shared: it runs without any one caller's signal, so a caller that aborts
+    // must not cancel the listing the others are waiting for, and each waiter races its own signal.
+    if (!this._listToolsInFlight) {
+      const run = this._listTools({ ...opts, signal: undefined }).finally(() => {
+        if (this._listToolsInFlight === run) this._listToolsInFlight = null;
+      });
+      this._listToolsInFlight = run;
+    }
+    return raceWithAbort(this._listToolsInFlight, `mcp.${this.alias}`, opts);
+  }
+
+  async _listTools(opts) {
     await this.ensureReady(opts);
     const items = [];
     // Bindings are built aside and swapped in only when the whole listing succeeded, so a failed
@@ -1030,17 +1115,24 @@ export class McpHttpClient {
 
   async callTool(rawToolName, args = {}, opts) {
     await this.ensureReady(opts);
+    const rejected = (reason) => new ToolCallError(
+      `mcp.${this.alias}`,
+      `Excluded MCP tool "${rawToolName}": ${reason} (MCP 2026-07-28 server)`,
+    );
     const excluded = this.invalidTools?.get(rawToolName);
-    if (excluded !== undefined) {
-      throw new ToolCallError(
-        `mcp.${this.alias}`,
-        `Excluded MCP tool "${rawToolName}": ${excluded} (MCP 2026-07-28 server)`,
-      );
-    }
+    if (excluded !== undefined) throw rejected(excluded);
     const fullName = `mcp.${this.alias}.${rawToolName}`;
+    let sentSignature = '';
     const callOnce = async () => {
       const bindings = this.toolHeaders.get(rawToolName);
       const extraHeaders = bindings ? toolParamHeaders(bindings, args) : undefined;
+      // Re-checked here, not only at entry: a tool can lose its annotations between the listing we
+      // started with and the re-list that a -32020 triggers.
+      const nowExcluded = this.invalidTools?.get(rawToolName);
+      if (nowExcluded !== undefined) throw rejected(nowExcluded);
+      // Captured before the request goes out. Reading it after the await would compare against a
+      // cache another concurrent call already refreshed, and wrongly conclude "nothing changed".
+      sentSignature = headerSignature(bindings, args);
       const res = await this._request(fullName, 'tools/call', {
         name: rawToolName,
         arguments: args && typeof args === 'object' ? args : {},
@@ -1053,9 +1145,20 @@ export class McpHttpClient {
       // The server says our Mcp-* headers do not match the tool's current annotations: re-list tools
       // once for fresh bindings and retry a single time, but only when the bindings actually changed.
       if (this.era !== 'modern' || err?.code !== HEADER_MISMATCH_ERROR_CODE) throw err;
-      const before = headerSignature(this.toolHeaders?.get(rawToolName), args);
+      // Auth and server-side failures are not a stale-cache problem: never re-list or replay them.
+      // An in-band error under HTTP 200 carries no status, and that is recoverable by definition.
+      if (!isRecoverableRpcStatus(err?.httpStatus)) throw err;
+      // A concurrent caller may have already re-listed and demoted this tool. Re-listing here would be
+      // a wasted round trip whose only outcome is the same exclusion, so fail before touching the wire.
+      const demoted = this.invalidTools?.get(rawToolName);
+      if (demoted !== undefined) throw rejected(demoted);
+      // Another call already refreshed the cache while this one was in flight: just retry.
+      if (headerSignature(this.toolHeaders?.get(rawToolName), args) !== sentSignature) return callOnce();
       await this.listTools(opts);
-      if (headerSignature(this.toolHeaders?.get(rawToolName), args) === before) throw err;
+      // The re-list may have demoted the tool to "excluded": calling it again would be the bug.
+      const after = this.invalidTools?.get(rawToolName);
+      if (after !== undefined) throw rejected(after);
+      if (headerSignature(this.toolHeaders?.get(rawToolName), args) === sentSignature) throw err;
       return callOnce();
     }
   }

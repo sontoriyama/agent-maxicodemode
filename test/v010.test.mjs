@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
+import { normalizeError } from '../src/executor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
 import { EXIT_CODES, formatBoundedEnvelope, parseCliArgs, parseQuietEnv } from '../src/run.mjs';
 import { pruneSpillDir } from '../src/spill.mjs';
@@ -184,11 +185,16 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 });
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
-  assert.equal(parseSkillVersion(renderSkill('default')), '2');
-  // commandcode moved to "3" when the false "no native Code Mode" claim was corrected.
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '3');
-  assert.equal(parseSkillVersion(renderSkill('antigravity')), '2');
-  assert.equal(parseSkillVersion(renderSkill('pig')), '3');
+  // default moved to "3" and pig to "4" in round 2: both ship executable snippets that changed
+  // (spill.grep documented in default, error.message serialized in pig), so --doctor must flag
+  // installs still holding the previous text.
+  assert.equal(parseSkillVersion(renderSkill('default')), '3');
+  // commandcode moved to "4" and antigravity to "3": both ship the round-2 grep snippet that guards
+  // `hits.matches[0]` before paging (it used to throw on an empty result), so --doctor must flag
+  // installs still holding the previous text.
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '4');
+  assert.equal(parseSkillVersion(renderSkill('antigravity')), '3');
+  assert.equal(parseSkillVersion(renderSkill('pig')), '4');
 
   const fakeHome = mkdtempSync(join(tmpdir(), 'codemode-v010-skillver-'));
   try {
@@ -205,7 +211,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '3');
+    assert.equal(ccEntry.skillVersion, '4');
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -229,7 +235,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '3');
+    assert.equal(oldEntry.expectedSkillVersion, '4');
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
@@ -1487,5 +1493,518 @@ test('McpHttpClient speaks MCP 2026-07-28 stateless HTTP: Mcp-Method/Mcp-Name he
   } finally {
     await bridge.closeAll();
     await closeServer(server);
+  }
+});
+
+// A stateless 2026-07-28 server may report a JSON-RPC error with a non-2xx HTTP status
+// instead of HTTP 200 + error body. The client keys every negotiation and retry decision on
+// err.code, so the code has to survive the transport layer.
+function modernStatelessServer({ onCall, supportedVersions = ['2026-07-28'], errorStatus = 400, listDelayMs = 0 }) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const msg = JSON.parse(body);
+      seen.push({ method: msg.method, tenant: req.headers['mcp-param-x-tenant'] });
+      const send = (status, payload) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, ...payload }));
+      };
+      const version = msg.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+      if (msg.method === 'server/discover' && !supportedVersions.includes(version)) {
+        return send(errorStatus, { error: { code: -32022, message: 'Unsupported protocol version', data: { supported: supportedVersions } } });
+      }
+      if (msg.method === 'server/discover') {
+        return send(200, { result: { supportedVersions, capabilities: { tools: {} } } });
+      }
+      if (msg.method === 'tools/list') {
+        const reply = () => send(200, { result: { tools: onCall.tools } });
+        if (listDelayMs > 0) setTimeout(reply, listDelayMs);
+        else reply();
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        return onCall.handle(msg, req, send);
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  return { server, seen };
+}
+
+test('cold tools/call rejected with -32020 in an HTTP 400 body re-lists tools once and retries', async () => {
+  let calls = 0;
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+      handle: (msg, req, send) => {
+        calls += 1;
+        if (calls === 1) {
+          return send(400, { error: { code: -32020, message: 'Mcp-Param-X-Tenant header does not match body' } });
+        }
+        return send(200, { result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tenant: msg.params.arguments.tenant }) }] } });
+      },
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ cold: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('cold');
+    // No listTools() first: this is the CLI cold path, where err.code decides everything.
+    const out = await client.callTool('lookup', { tenant: 'acme' });
+    assert.equal(out.tenant, 'acme');
+    assert.equal(calls, 2, 'the failed call is retried exactly once');
+    assert.equal(seen.filter((s) => s.method === 'tools/list').length, 1, 'the retry re-lists once');
+    assert.equal(seen.filter((s) => s.method === 'tools/call')[1].tenant, 'acme', 'the retry carries the mirrored header');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a persistent -32020 stops after one retry and keeps the JSON-RPC code on the error', async () => {
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+      handle: (msg, req, send) => send(400, { error: { code: -32020, message: 'still wrong' } }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ stubborn: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('stubborn');
+    await assert.rejects(() => client.callTool('lookup', { tenant: 'acme' }), (err) => {
+      assert.equal(err.code, -32020, 'the JSON-RPC code survives the HTTP 400 body');
+      // Composed message: the HTTP status and the method stay visible ("Bad Request" alone is
+      // useless to a log or a model), and the raw server text travels in err.rpcMessage.
+      assert.equal(err.message, 'MCP HTTP 400 for "tools/call" (JSON-RPC -32020): still wrong');
+      assert.equal(err.rpcMessage, 'still wrong');
+      assert.equal(err.httpStatus, 400);
+      return true;
+    });
+    assert.equal(seen.filter((s) => s.method === 'tools/call').length, 2, 'no loop: one call, one retry');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a -32020 with unchanged headers rethrows the first error without a duplicate request', async () => {
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      // No x-mcp-header annotation: a re-list cannot change the headers, so the retry would be identical.
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string' } } } }],
+      handle: (msg, req, send) => send(400, { error: { code: -32020, message: 'unfixable' } }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ stuck: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('stuck');
+    await assert.rejects(() => client.callTool('lookup', { tenant: 'acme' }), (err) => err.code === -32020);
+    assert.equal(seen.filter((s) => s.method === 'tools/call').length, 1, 'the doomed request is not sent twice');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a -32022 in an HTTP 200 body drives the protocol-version fallback', async () => {
+  // Conforming stateless servers answer a JSON-RPC error with 200 OK and an error body: the transport
+  // sets no httpStatus, so a numeric-4xx-only guard made this path dead code.
+  const { server } = modernStatelessServer({
+    supportedVersions: ['2026-09-15'],
+    errorStatus: 200,
+    onCall: { tools: [], handle: (msg, req, send) => send(200, { result: { content: [] } }) },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ newer200: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('newer200');
+    assert.deepEqual(await client.listTools({}), []);
+    assert.equal(client.era, 'modern');
+    assert.equal(client.protocolVersion, '2026-09-15', 'the version in the 200 body is adopted');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('cold tools/call rejected with -32020 in an HTTP 200 body re-lists tools once and retries', async () => {
+  let calls = 0;
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+      handle: (msg, req, send) => {
+        calls += 1;
+        if (calls === 1) {
+          return send(200, { error: { code: -32020, message: 'Mcp-Param-X-Tenant header does not match body' } });
+        }
+        return send(200, { result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tenant: msg.params.arguments.tenant }) }] } });
+      },
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ cold200: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('cold200');
+    const out = await client.callTool('lookup', { tenant: 'acme' });
+    assert.equal(out.tenant, 'acme');
+    assert.equal(calls, 2, 'the failed call is retried exactly once');
+    assert.equal(seen.filter((s) => s.method === 'tools/list').length, 1, 'the retry re-lists once');
+    assert.equal(seen.filter((s) => s.method === 'tools/call')[1].tenant, 'acme', 'the retry carries the mirrored header');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('aborting one caller of a shared tools/list does not cancel the other', async () => {
+  // Single-flight must share the promise, not the first caller's signal: with the signal shared, the
+  // abort of whichever caller started the listing used to kill the request every other caller needs.
+  const { server } = modernStatelessServer({
+    listDelayMs: 150,
+    onCall: { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }], handle: (msg, req, send) => send(200, { result: { content: [] } }) },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ shared: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('shared');
+    const ctrl = new AbortController();
+    const first = client.listTools({ signal: ctrl.signal });
+    const second = client.listTools({});
+    setTimeout(() => ctrl.abort(), 20);
+    await assert.rejects(() => first, (err) => /aborted/.test(String(err?.message)), 'the aborted caller fails with its own signal');
+    const tools = await second;
+    assert.deepEqual(tools.map((t) => t.rawName), ['lookup'], 'the surviving caller still gets the listing');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a tool already demoted by a concurrent caller is rejected without a second listing', async () => {
+  // Cold callers have no cached bindings, so their signature is '' both before the request and at the
+  // catch: the fast path cannot tell that the cache never had anything. Without an explicit
+  // `invalidTools` check at the top of the catch, that caller fires a redundant tools/list whose only
+  // outcome is the exclusion it could already have thrown.
+  let listed = 0;
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      get tools() {
+        listed += 1;
+        // First listing: a plain, valid tool with no header bindings. Later listings: the annotation
+        // became invalid, so the tool is demoted while `toolHeaders` stays empty.
+        return listed === 1
+          ? [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string' } } } }]
+          : [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'not a header!' } } } }];
+      },
+      handle: (msg, req, send) => {
+        // Both cold calls are rejected before any listing happened.
+        if (seen.filter((s) => s.method === 'tools/call').length === 2) {
+          return setTimeout(() => send(400, { error: { code: -32020, message: 'cold' } }), 100);
+        }
+        return send(400, { error: { code: -32020, message: 'cold' } });
+      },
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ demoted: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('demoted');
+    await client.listTools();
+    const results = await Promise.allSettled([
+      client.callTool('lookup', { tenant: 'acme' }),
+      client.callTool('lookup', { tenant: 'globex' }),
+    ]);
+    for (const r of results) {
+      assert.equal(r.status, 'rejected');
+      assert.match(String(r.reason?.message), /Excluded MCP tool "lookup"/);
+    }
+    assert.equal(
+      seen.filter((s) => s.method === 'tools/list').length,
+      2,
+      'the prime plus a single re-list: the demoted tool must not trigger another',
+    );
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a 40 KiB JSON-RPC error message is capped inside err.message and kept whole in err.rpcMessage', async () => {
+  const { server } = modernStatelessServer({
+    onCall: {
+      tools: [],
+      handle: (msg, req, send) => send(400, { error: { code: -32603, message: 'X'.repeat(40000) } }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ bigmsg: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('bigmsg');
+    await assert.rejects(() => client.callTool('lookup', {}), (err) => {
+      assert.ok(err.message.length < 2000, `err.message must stay small, got ${err.message.length}`);
+      assert.match(err.message, /^MCP HTTP 400 for "tools\/call" \(JSON-RPC -32603\): X+/);
+      assert.equal(err.rpcMessage.length, 40000, 'the raw server text stays available verbatim');
+      // The envelope the model reads is built from normalizeError, which whitelists its fields: the
+      // 40 KiB copy must never leak through to stdout just because it lives on the error object.
+      const payload = normalizeError(err);
+      assert.equal(Object.hasOwn(payload, 'rpcMessage'), false, 'the envelope must not serialize rpcMessage');
+      assert.ok(JSON.stringify(payload).length < 2000, 'the serialized error payload must stay small');
+      return true;
+    });
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('an empty JSON-RPC error message leaves no dangling colon in err.message', async () => {
+  const { server } = modernStatelessServer({
+    onCall: {
+      tools: [],
+      handle: (msg, req, send) => send(400, { error: { code: -32603, message: '' } }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ emptymsg: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('emptymsg');
+    await assert.rejects(() => client.callTool('lookup', {}), (err) => {
+      assert.equal(err.message, 'MCP HTTP 400 for "tools/call" (JSON-RPC -32603)');
+      return true;
+    });
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a -32022 in an HTTP 400 body drives the protocol-version fallback', async () => {
+  const { server } = modernStatelessServer({
+    supportedVersions: ['2026-09-15'],
+    onCall: { tools: [], handle: (msg, req, send) => send(200, { result: { content: [] } }) },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ newer: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('newer');
+    assert.deepEqual(await client.listTools({}), []);
+    assert.equal(client.era, 'modern');
+    assert.equal(client.protocolVersion, '2026-09-15', 'the version advertised in the 400 body is adopted');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('one tool with an invalid x-mcp-header does not cost the server its other tools', async () => {
+  const { server } = modernStatelessServer({
+    onCall: {
+      tools: [
+        { name: 'broken', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'not a header!' } } } },
+        { name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } },
+      ],
+      handle: (msg, req, send) => send(200, { result: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] } }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ mixed: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('mixed');
+    const tools = await client.listTools({});
+    assert.deepEqual(tools.map((t) => t.rawName), ['broken', 'lookup'], 'both tools stay listed');
+    await assert.rejects(() => client.callTool('broken', { tenant: 'acme' }), /Excluded MCP tool "broken"/);
+    const out = await client.callTool('lookup', { tenant: 'acme' });
+    assert.equal(out.ok, true, 'the healthy tool keeps working');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('two cold concurrent calls rejected with -32020 both succeed and list tools exactly once', async () => {
+  // The stateless server refuses any call whose Mcp-Param-* header does not mirror the body, which is
+  // the exact shape of the cold `mapBounded` fan-out. The mock is strict on purpose: a mock that only
+  // rejected the first request and then returned 200 to everything used to pass even with `sentSignature`
+  // read after the await, because the second call never entered the retry path at all.
+  let calls = 0;
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+      handle: (msg, req, send) => {
+        calls += 1;
+        const mismatch = req.headers['mcp-param-x-tenant'] !== msg.params.arguments.tenant;
+        if (!mismatch) {
+          return send(200, { result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tenant: msg.params.arguments.tenant }) }] } });
+        }
+        const reject = () => send(400, { error: { code: -32020, message: 'Mcp-Param-X-Tenant header does not match body' } });
+        // The second rejection is delayed on purpose: that way its catch runs after the first caller
+        // has already refreshed the cache, which is the only window where reading the header signature
+        // after the await changes the outcome (it would see "nothing changed" and re-list again).
+        if (calls === 2) setTimeout(reject, 100);
+        else reject();
+      },
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ fanout: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('fanout');
+    // Both go out before any listing happened. With `before` measured after the await, the second
+    // call would read the cache the first one already refreshed and never retry.
+    const [a, b] = await Promise.all([
+      client.callTool('lookup', { tenant: 'acme' }),
+      client.callTool('lookup', { tenant: 'globex' }),
+    ]);
+    assert.deepEqual([a.tenant, b.tenant], ['acme', 'globex']);
+    assert.equal(
+      seen.filter((s) => s.method === 'tools/list').length,
+      1,
+      'the re-list is single-flight: one tools/list for both callers',
+    );
+    // Two cold rejections + two retries: the second caller must actually replay, not just ride along
+    // on the 200 the old mock handed out for free.
+    assert.equal(seen.filter((s) => s.method === 'tools/call').length, 4, 'both callers are rejected once and retried once');
+    assert.equal(
+      seen.filter((s) => s.method === 'tools/call' && s.tenant === undefined).length,
+      2,
+      'both cold calls go out without the mirrored header',
+    );
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a tool that loses its annotation after the re-list is excluded instead of being called again', async () => {
+  let listed = 0;
+  let calls = 0;
+  const { server, seen } = modernStatelessServer({
+    onCall: {
+      // First listing: a valid binding. Every later listing: the annotation became invalid, so the
+      // tool is excluded while `toolHeaders` has an entry from the first listing still in flight.
+      get tools() {
+        listed += 1;
+        return [{
+          name: 'lookup',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tenant: listed === 1
+                ? { type: 'string', 'x-mcp-header': 'X-Tenant' }
+                : { type: 'string', 'x-mcp-header': 'not a header!' },
+            },
+          },
+        }];
+      },
+      handle: (msg, req, send) => {
+        calls += 1;
+        return send(400, { error: { code: -32020, message: 'stalest annotations' } });
+      },
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ drops: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('drops');
+    // Prime the cache with the valid binding, then let the server invalidate it.
+    await client.listTools({});
+    await assert.rejects(() => client.callTool('lookup', { tenant: 'acme' }), (err) => {
+      assert.match(err.message, /Excluded MCP tool "lookup"/);
+      return true;
+    });
+    assert.equal(seen.filter((s) => s.method === 'tools/call').length, 1, 'the excluded tool is not called a second time');
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('headerSignature does not collide when a header value contains & or =', async () => {
+  // Two distinct tenant values must produce two distinct fingerprints, otherwise the retry decision
+  // ("did the bindings change?") reads a real change as no change.
+  const { headerSignature } = await import('../src/mcp-http-client.mjs');
+  const bindings = [{ path: ['tenant'], header: 'X-Tenant' }];
+  assert.notEqual(
+    headerSignature(bindings, { tenant: 'a&b=c' }),
+    headerSignature(bindings, { tenant: 'a' }),
+    'a value containing & and = must not collide with another value',
+  );
+  assert.notEqual(
+    headerSignature(bindings, { tenant: 'a&b=c' }),
+    headerSignature(bindings, { tenant: 'a&b' }),
+    'the "=c" tail must change the fingerprint',
+  );
+  // Same bindings, same args: stable, or every call would look changed and retry.
+  assert.equal(headerSignature(bindings, { tenant: 'x' }), headerSignature(bindings, { tenant: 'x' }));
+  assert.equal(headerSignature(undefined, {}), '');
+});
+
+test('toolParamHeaders ignores inherited properties on the argument path (D2-5 Object.hasOwn)', async () => {
+  const { headerSignature } = await import('../src/mcp-http-client.mjs');
+  const bindings = [{ path: ['tenant'], header: 'X-Tenant' }];
+  // `toString` lives on Object.prototype: reading it must not fabricate an Mcp-Param-* header.
+  const args = Object.create({ tenant: 'inherited' });
+  assert.equal(headerSignature(bindings, args), '', 'an inherited path segment yields no header');
+  assert.notEqual(headerSignature(bindings, { tenant: 'own' }), '');
+});
+
+test('a JSON-RPC error body larger than MAX_ERROR_BODY_CHARS still yields err.code', async () => {
+  // The 1 KB cap belongs to the human-readable snippet. Truncating before JSON.parse cut the JSON
+  // mid-object, parseJsonRpcError returned null and err.code went back to undefined.
+  const filler = 'x'.repeat(4000);
+  const { server } = modernStatelessServer({
+    onCall: {
+      tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+      handle: (msg, req, send) => send(400, {
+        error: { code: -32020, message: 'detail', data: { explanation: filler, nested: { more: filler } } },
+      }),
+    },
+  });
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ big: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('big');
+    await assert.rejects(() => client.callTool('lookup', { tenant: 'acme' }), (err) => {
+      assert.equal(err.code, -32020, 'the code survives a body much larger than 1 KB');
+      assert.equal(err.rpcMessage, 'detail');
+      assert.ok(err.message.length < 1024, 'the composed message stays short even with a huge body');
+      return true;
+    });
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
+
+test('a 401 or 5xx carrying -32020 never triggers a tools/list or a call replay', async () => {
+  for (const status of [401, 403, 502]) {
+    const { server, seen } = modernStatelessServer({
+      onCall: {
+        tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } } } }],
+        handle: (msg, req, send) => send(status, { error: { code: -32020, message: `forbidden-ish ${status}` } }),
+      },
+    });
+    const { url } = await listen(server);
+    const bridge = createMcpBridge({ [`s${status}`]: { url: `${url}/mcp`, transport: 'http' } });
+    try {
+      const client = bridge.getClient(`s${status}`);
+      await client.listTools({});
+      const listsBefore = seen.filter((s) => s.method === 'tools/list').length;
+      await assert.rejects(() => client.callTool('lookup', { tenant: 'acme' }), (err) => {
+        assert.equal(err.code, -32020, `the code is still reported for HTTP ${status}`);
+        assert.equal(err.httpStatus, status);
+        return true;
+      });
+      assert.equal(seen.filter((s) => s.method === 'tools/list').length, listsBefore, `no re-list after HTTP ${status}`);
+      assert.equal(seen.filter((s) => s.method === 'tools/call').length, 1, `no replay after HTTP ${status}`);
+    } finally {
+      await bridge.closeAll();
+      await closeServer(server);
+    }
   }
 });
