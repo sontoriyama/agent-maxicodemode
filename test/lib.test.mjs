@@ -1,9 +1,9 @@
 // M6 · library API. Contract: odd/tasks/sprint-3-final.md, S3.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 
 import { runProgram } from '../src/lib.mjs';
@@ -105,11 +105,11 @@ test('M6: config.outDir is honoured for spilled output', { timeout: 120000 }, as
       config: { outDir: spills, maxChars: 500, alwaysSpill: true },
     });
     assert.ok(envelope.spill?.path, 'must spill');
-    // Windows folds path case (mkdtemp keeps the TEMP casing, realpath does not).
-    assert.ok(
-      envelope.spill.path.toLowerCase().startsWith(spills.toLowerCase()),
-      `spill must land under config.outDir, got ${envelope.spill.path}`,
-    );
+    // Compare locations, not strings: on the Windows runner tmpdir() is a junction
+    // (D:\a\_temp) whose realpath is elsewhere, and case follows the disk.
+    const landedIn = realpathSync(dirname(envelope.spill.path)).toLowerCase();
+    const expected = realpathSync(spills).toLowerCase();
+    assert.equal(landedIn, expected, `spill must land under config.outDir, got ${envelope.spill.path}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
