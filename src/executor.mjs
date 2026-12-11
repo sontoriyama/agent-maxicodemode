@@ -446,6 +446,16 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       }
       return JSON.parse(readFileSync(target, 'utf8'));
     },
+    // spill.grep({ pattern, name?, path?, flags?, maxMatches?, contextChars? })
+    // Streams the spill file and returns matches with absolute offsets, so a
+    // huge payload can be searched without loading it or re-running the program.
+    grep(opts = {}) {
+      if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
+        throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, flags?, maxMatches?, contextChars? }');
+      }
+      if (opts.name !== undefined || opts.path !== undefined) onExplicitRead?.();
+      return grepSpill(config, { ...opts, onImplicitRead });
+    },
   };
   Object.defineProperty(helper, SPILL_OUT_CONFIG, {
     value: config,
@@ -516,6 +526,158 @@ export function readSpillPage(outDirOrConfig, { name, path, offset = 0, maxChars
     offset: pageOffset,
     truncated: nextOffset !== null,
     nextOffset,
+  };
+}
+
+const DEFAULT_GREP_MAX_MATCHES = 50;
+const MAX_GREP_MAX_MATCHES = 500;
+const DEFAULT_GREP_CONTEXT_CHARS = 120;
+const MAX_GREP_CONTEXT_CHARS = 2000;
+// Above this size the file is searched through a sliding window instead of being
+// read whole. Anchors (^ / $) are then relative to the window, which is why the
+// result says so; ordinary patterns are unaffected (the window carries over).
+const GREP_INMEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
+const GREP_WINDOW_KEEP_CHARS = 8192;
+
+function compileGrepRegExp(pattern, flags) {
+  const extra = typeof flags === 'string' ? flags.replace(/g/g, '') : '';
+  if (!/^[imsu]*$/.test(extra)) {
+    throw new TypeError('spill.grep flags must be a subset of "imsu"');
+  }
+  try {
+    return new RegExp(pattern, `${extra}g`);
+  } catch (err) {
+    throw new TypeError(`spill.grep pattern is not a valid regular expression: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// A regex anchored at the text start/end only tells the truth against the whole file.
+function hasEdgeAnchors(source) {
+  return /(^|[^\\])(\\\^|\$)/.test(source);
+}
+
+// Search inside a spilled output without re-running the program and without
+// loading the whole file into the caller's context: return the matches with
+// their absolute offsets and let the caller page with spill.read.
+export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead } = {}) {
+  const target = resolveSpillTarget(outDirOrConfig, name ?? path);
+  if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
+    onImplicitRead({ path: target, name: basename(target) });
+  }
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    throw new TypeError('spill.grep expects a non-empty string pattern (a regex source)');
+  }
+  const re = compileGrepRegExp(pattern, flags);
+  const limit = Number.isInteger(maxMatches) && maxMatches > 0
+    ? Math.min(Math.floor(maxMatches), MAX_GREP_MAX_MATCHES)
+    : DEFAULT_GREP_MAX_MATCHES;
+  const context = Number.isInteger(contextChars) && contextChars >= 0
+    ? Math.min(Math.floor(contextChars), MAX_GREP_CONTEXT_CHARS)
+    : DEFAULT_GREP_CONTEXT_CHARS;
+
+  const size = fstatSync(openSync(target, 'r')).size;
+  const streamed = size > GREP_INMEMORY_LIMIT_BYTES && hasEdgeAnchors(pattern);
+  const matches = [];
+  let hitLimit = false;
+  let totalChars = null;
+  let windowed = false;
+
+  const collect = (haystack, baseOffset) => {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(haystack)) !== null) {
+      const absStart = baseOffset + m.index;
+      const from = Math.max(0, absStart - context);
+      const to = absStart + m[0].length + context;
+      matches.push({
+        offset: absStart,
+        match: m[0],
+        before: haystack.slice(from - baseOffset, m.index),
+        after: haystack.slice(m.index + m[0].length, to - baseOffset),
+      });
+      if (matches.length >= limit) {
+        hitLimit = true;
+        return;
+      }
+      if (m[0].length === 0) {
+        if (re.lastIndex >= haystack.length) return;
+        re.lastIndex += 1;
+      }
+    }
+  };
+
+  if (!streamed) {
+    const text = readFileSync(target, 'utf8');
+    totalChars = text.length;
+    collect(text, 0);
+    return {
+      matches,
+      returned: matches.length,
+      truncated: hitLimit,
+      totalChars,
+      windowed: false,
+      hint: hitLimit ? `stopped at maxMatches=${limit}; raise it or narrow the pattern` : undefined,
+    };
+  }
+
+  // Huge file: stream with a carried-over window. Good for substrings, approximate for anchors.
+  windowed = true;
+  const fd = openSync(target, 'r');
+  const decoder = new StringDecoder('utf8');
+  const buffer = Buffer.allocUnsafe(SPILL_READ_CHUNK_BYTES);
+  let window = '';
+  let windowStart = 0;
+  let scanned = 0;
+  let readBytes = 0;
+  try {
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, readBytes);
+      readBytes += bytes;
+      window += bytes === 0 ? decoder.end() : decoder.write(buffer.subarray(0, bytes));
+      const end = windowStart + window.length;
+      re.lastIndex = Math.max(0, scanned - windowStart);
+      let m;
+      while ((m = re.exec(window)) !== null) {
+        const absStart = windowStart + m.index;
+        const from = Math.max(0, absStart - context);
+        const to = absStart + m[0].length + context;
+        matches.push({
+          offset: absStart,
+          match: m[0],
+          before: window.slice(from - windowStart, m.index),
+          after: window.slice(m.index + m[0].length, to - windowStart),
+        });
+        scanned = absStart + Math.max(m[0].length, 1);
+        if (matches.length >= limit) {
+          hitLimit = true;
+          break;
+        }
+        re.lastIndex = scanned - windowStart;
+      }
+      if (hitLimit) break;
+      if (bytes === 0) {
+        totalChars = end;
+        break;
+      }
+      if (window.length > GREP_WINDOW_KEEP_CHARS) {
+        const dropTo = Math.min(Math.max(scanned, end - GREP_WINDOW_KEEP_CHARS), end);
+        window = window.slice(dropTo - windowStart);
+        windowStart = dropTo;
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  return {
+    matches,
+    returned: matches.length,
+    truncated: hitLimit,
+    totalChars,
+    windowed,
+    hint: hitLimit
+      ? `stopped at maxMatches=${limit}; raise it or narrow the pattern`
+      : 'file is huge: searched through a sliding window, so ^ and $ are window-relative',
   };
 }
 

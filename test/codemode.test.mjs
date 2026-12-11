@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { boundOutput, DEFAULT_MAX_CHARS, EXIT_CODES, isDirectCliRun, MIN_MAX_CHARS, parseCliArgs, parseMaxChars, safeJsonStringify, VERSION } from '../src/run.mjs';
@@ -1919,6 +1919,96 @@ test('CLI --allow-tools enforces allowlist across --list-tools, tools.*, tools.c
     assert.deepEqual(hungPayload.tools, []);
     assert.deepEqual(hungPayload.unavailable, ['hung']);
     assert.ok(elapsed < 5000, `expected --list-tools to time out near 300ms, took ${elapsed}ms`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep searches a spilled payload by regex without re-running the program', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-grep-'));
+  const runCli = async (cliArgs, extraEnv = {}) => {
+    try {
+      const r = await execFileAsync(process.execPath, [RUNNER, ...cliArgs], { env: { ...process.env, ...extraEnv } });
+      return r;
+    } catch (e) {
+      return { stdout: e.stdout ?? '', stderr: e.stderr ?? '', code: e.code };
+    }
+  };
+  try {
+    const rows = Array.from({ length: 2500 }, (_, i) => `row-${i} ${i % 400 === 0 ? 'NEEDLE_HERE' : 'noise'}`);
+    const program = join(dir, 'gen.mjs');
+    writeFileSync(program, `export default async function run() {\n  return { text: ${JSON.stringify(rows.join('\n'))} };\n}\n`);
+    const first = await runCli([program, '--always-spill'], { CODEMODE_OUT_DIR: dir, CODEMODE_MAX_OUTPUT_CHARS: '500' });
+    const envelope = JSON.parse(first.stdout);
+    assert.equal(envelope.ok, true);
+    assert.ok(envelope.spill?.path, 'expected a spill path');
+    const spillName = basename(envelope.spill.path);
+
+    // Same spill, searched: matches carry absolute offsets usable with spill.read.
+    const grep = await runCli(
+      ['-e', `const g = spill.grep({ name: ${JSON.stringify(spillName)}, pattern: "NEEDLE_HERE", maxMatches: 2, contextChars: 8 }); return g;`, '--always-spill'],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    const found = JSON.parse(grep.stdout).result;
+    assert.equal(found.returned, 2);
+    assert.equal(found.truncated, true);
+    assert.equal(found.windowed, false);
+    assert.ok(found.matches.every((m) => m.match === 'NEEDLE_HERE'));
+    assert.match(found.matches[0].before, /row-0 $/);
+
+    const page = await runCli(
+      ['-e', `const r = spill.read({ name: ${JSON.stringify(spillName)}, offset: ${found.matches[0].offset}, maxChars: 11 }); return r.text;`, '--always-spill'],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    assert.equal(JSON.parse(page.stdout).result, 'NEEDLE_HERE');
+
+    // Bad regex and bad flags fail loudly instead of silently matching nothing.
+    const badRe = await runCli(['-e', 'return spill.grep({ pattern: "(" });'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(JSON.parse(badRe.stdout).ok, false);
+    assert.match(JSON.parse(badRe.stdout).error.message, /not a valid regular expression/);
+
+    const badFlags = await runCli(['-e', 'return spill.grep({ pattern: "x", flags: "zz" });'], { CODEMODE_OUT_DIR: dir });
+    assert.equal(JSON.parse(badFlags.stdout).ok, false);
+    assert.match(JSON.parse(badFlags.stdout).error.message, /subset of "imsu"/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep finds a match straddling internal read windows and survives UTF-8 chunk borders', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-grep2-'));
+  const runCli = async (cliArgs, extraEnv = {}) => {
+    try {
+      const r = await execFileAsync(process.execPath, [RUNNER, ...cliArgs], { env: { ...process.env, ...extraEnv } });
+      return r;
+    } catch (e) {
+      return { stdout: e.stdout ?? '', stderr: e.stderr ?? '', code: e.code };
+    }
+  };
+  try {
+    // A long multi-byte prefix puts NEEDLE far from the start, across chunk borders.
+    const big = `ñ${'é'.repeat(200000)}NEEDLE${'ü'.repeat(5)}`;
+    const program = join(dir, 'gen.mjs');
+    writeFileSync(program, `export default async function run() {\n  return { text: ${JSON.stringify(big)} };\n}\n`);
+    const first = await runCli([program, '--always-spill'], { CODEMODE_OUT_DIR: dir, CODEMODE_MAX_OUTPUT_CHARS: '500' });
+    assert.equal(JSON.parse(first.stdout).ok, true);
+    const spillName = basename(JSON.parse(first.stdout).spill.path);
+
+    const grep = await runCli(
+      ['-e', `return spill.grep({ name: ${JSON.stringify(spillName)}, pattern: "NEEDLE", contextChars: 6 });`],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    const found = JSON.parse(grep.stdout).result;
+    assert.equal(found.returned, 1);
+    assert.equal(found.matches[0].match, 'NEEDLE');
+    assert.match(found.matches[0].before, /é{6}$/);
+    assert.match(found.matches[0].after, /^ü{5}/);
+    // The offset is in characters, so slicing by it lands exactly on the match.
+    const page = await runCli(
+      ['-e', `return spill.read({ name: ${JSON.stringify(spillName)}, offset: ${found.matches[0].offset}, maxChars: 6 }).text;`, '--always-spill'],
+      { CODEMODE_OUT_DIR: dir },
+    );
+    assert.equal(JSON.parse(page.stdout).result, 'NEEDLE');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -6,7 +6,7 @@
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
-import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
@@ -77,6 +77,10 @@ function schemaReadSpill() {
       path: { type: 'string', description: 'Absolute path inside CODEMODE_OUT_DIR (from envelope spill.path).' },
       offset: { type: 'integer', minimum: 0, description: 'Character offset to start reading from.' },
       maxChars: { type: 'integer', minimum: 1, description: 'Maximum characters to return (default 20000).' },
+      query: { type: 'string', description: 'Regex source; when set, returns matching excerpts with absolute offsets instead of a page.' },
+      flags: { type: 'string', description: 'Regex flags for query, a subset of "imsu" (default none).' },
+      maxMatches: { type: 'integer', minimum: 1, description: 'Maximum matches to return with query (default 50, max 500).' },
+      contextChars: { type: 'integer', minimum: 0, description: 'Characters of context before/after each match (default 120, max 2000).' },
     },
     additionalProperties: false,
   };
@@ -432,8 +436,8 @@ export async function runMcpServer({
       },
       {
         name: 'read_spill',
-        title: 'Page spilled output',
-        description: 'Read a spilled envelope in chunks. Last resort: prefer returning summaries from run_code. Returns { text, totalChars, offset, truncated, nextOffset }; nextOffset is null at the end.',
+        title: 'Read or search spilled output',
+        description: 'Read a spilled envelope in chunks, or pass `query` (a regex) to get matching excerpts with absolute offsets without loading the whole file. Returns { text, totalChars, offset, truncated, nextOffset } for a page, or { matches, returned, truncated, totalChars } for a query.',
         inputSchema: schemaReadSpill(),
       },
     ];
@@ -580,9 +584,22 @@ export async function runMcpServer({
 
   async function handleReadSpill(id, args) {
     try {
-      const page = readSpillPage(outDir, {
+      const target = {
         name: typeof args?.name === 'string' ? args.name : undefined,
         path: typeof args?.path === 'string' ? args.path : undefined,
+      };
+      if (typeof args?.query === 'string' && args.query.length > 0) {
+        const found = grepSpill(outDir, {
+          ...target,
+          pattern: args.query,
+          flags: typeof args?.flags === 'string' ? args.flags : undefined,
+          maxMatches: args?.maxMatches,
+          contextChars: args?.contextChars,
+        });
+        return toolText(id, JSON.stringify(found));
+      }
+      const page = readSpillPage(outDir, {
+        ...target,
         offset: args?.offset,
         maxChars: args?.maxChars,
       });

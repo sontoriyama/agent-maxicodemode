@@ -968,3 +968,52 @@ test('serve-mcp clarifies await listTools() and cuts off hanging upstreams via C
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('read_spill with query searches the spilled payload instead of paging it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      // `\\n` so the generated program joins on a newline escape, not a raw line break.
+      arguments: { code: "const rows = Array.from({ length: 500 }, (_, i) => `r${i} ${i % 100 === 0 ? 'NEEDLE' : 'noise'}`); return { text: rows.join('\\n') };" },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.ok(envelope.spill?.path, 'expected a spill path');
+
+    const searched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'NEEDLE', maxMatches: 3, contextChars: 6 },
+    }).promise;
+    const found = JSON.parse(searched.result.content[0].text);
+    assert.equal(found.returned, 3);
+    assert.equal(found.truncated, true);
+    assert.ok(found.matches.every((m) => m.match === 'NEEDLE'));
+    assert.match(found.matches[0].before, /r0 $/);
+    // The spill is JSON, so the row separator arrives escaped; context is capped at 6 chars.
+    assert.equal(found.matches[0].after.length, 6);
+    assert.match(found.matches[0].after, /^\\nr1 n$/);
+
+    // The reported offset is usable as a page offset on the same spill.
+    const pageMsg = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, offset: found.matches[0].offset, maxChars: 6 },
+    }).promise;
+    assert.equal(JSON.parse(pageMsg.result.content[0].text).text, 'NEEDLE');
+
+    const badQuery = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: '(' },
+    }).promise;
+    assert.equal(badQuery.result.isError, true);
+    assert.match(badQuery.result.content[0].text, /not a valid regular expression/);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
