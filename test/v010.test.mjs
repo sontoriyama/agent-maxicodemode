@@ -185,7 +185,8 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
 
 test('skill_version frontmatter prevents false outdated drift and --doctor reports Windows direct entrypoint', () => {
   assert.equal(parseSkillVersion(renderSkill('default')), '2');
-  assert.equal(parseSkillVersion(renderSkill('commandcode')), '2');
+  // commandcode moved to "3" when the false "no native Code Mode" claim was corrected.
+  assert.equal(parseSkillVersion(renderSkill('commandcode')), '3');
   assert.equal(parseSkillVersion(renderSkill('antigravity')), '2');
   assert.equal(parseSkillVersion(renderSkill('pig')), '2');
 
@@ -194,7 +195,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const ccDir = join(fakeHome, '.commandcode', 'skills', 'mcp-code-mode');
     mkdirSync(ccDir, { recursive: true });
     const ccPath = join(ccDir, 'SKILL.md');
-    // Same skill_version: "2", slightly edited body => status: "drift" with contentDrift: true + fix (non-blocking under --skills error, blocking under --skills strict)
+    // Same skill_version, slightly edited body => status: "drift" with contentDrift: true + fix (non-blocking under --skills error, blocking under --skills strict)
     writeFileSync(ccPath, `${renderSkill('commandcode')}\n<!-- local user note -->\n`, 'utf8');
 
     const report = runDoctor({ version: '0.10.5', homeDir: fakeHome, skillsPolicy: 'error' });
@@ -204,7 +205,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     assert.match(report.entrypoint.directCommand, /run\.mjs/);
     const ccEntry = report.skills.find((s) => s.target === 'commandcode');
     assert.equal(ccEntry.status, 'drift');
-    assert.equal(ccEntry.skillVersion, '2');
+    assert.equal(ccEntry.skillVersion, '3');
     assert.equal(ccEntry.contentDrift, true);
     assert.match(ccEntry.fix, /--install-skill commandcode --force/);
     assert.equal(ccEntry.blocking, false);
@@ -228,7 +229,7 @@ test('skill_version frontmatter prevents false outdated drift and --doctor repor
     const oldEntry = oldReport.skills.find((s) => s.target === 'commandcode');
     assert.equal(oldEntry.status, 'outdated');
     assert.equal(oldEntry.skillVersion, '1');
-    assert.equal(oldEntry.expectedSkillVersion, '2');
+    assert.equal(oldEntry.expectedSkillVersion, '3');
     assert.equal(oldEntry.blocking, true);
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });

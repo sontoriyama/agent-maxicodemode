@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **MCP `2026-07-28` stateless servers were unreachable over HTTP (`src/mcp-http-client.mjs`).**
+  `server/discover` succeeded, then every `tools/list` and `tools/call` failed with
+  `MCP HTTP 400 {"code":-32020,"message":"Missing required Mcp-Method header."}`. The stateless revision
+  mirrors request identity into HTTP headers and the client only sent `_meta`. Now every request carries
+  `Mcp-Method` (including the `server/discover` probe), `Mcp-Name` for `tools/call` / `prompts/get` /
+  `resources/read`, and `Mcp-Param-*` for arguments a tool marks with `x-mcp-header` (tools with an invalid
+  annotation are excluded with an explicit error, matching the reference implementation). A `-32020` on
+  `tools/call` re-lists tools once and retries, so stale bindings self-heal. Verified against a real
+  stateless HTTP/SSE server (OAuth): three tool calls in one turn, 713 ms.
+
+### Added
+
+- **`spill.grep({ name?, path?, pattern, flags?, maxMatches?, contextChars? })`** — search a spilled payload
+  by regex without loading it or re-running the program. Returns
+  `{ matches: [{ offset, match, before, after }], returned, truncated, totalChars, windowed }`; `offset` is an
+  absolute character offset usable directly in `spill.read({ offset })`. In-memory up to 64 MB (so `^`/`$` stay
+  exact); above that it streams through a sliding window and reports `windowed: true`. Invalid regexes, unknown
+  flags and paths outside `CODEMODE_OUT_DIR` fail loudly.
+- **MCP `read_spill({ query, flags?, maxMatches?, contextChars? })`** — the same search over `--serve-mcp`.
+- **`skills/commandcode/SKILL.md` corrected:** Command Code ships a native `codemode`, so the skill no longer
+  claims the harness has no Code Mode. It now says what this CLI adds on top of `codemode`: CLI plugins
+  (`gh`, `engram`), searchable spill, `--serve-mcp` catalog collapse, and cross-harness portability.
+
 ## [0.10.12] - 2026-12-10
 
 Patch release with actionable error messages found while dogfooding the published global binary. No

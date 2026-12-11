@@ -45,10 +45,13 @@ mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me
 
 # 4. Re-filter a spilled output without re-running tools (in parallel runs, pass your own spill.path or basename)
 mcp-code-mode -e "return spill.read().result.slice(0, 10);"
+
+# 5. Search a spilled output by regex: { offset, match, before, after } with no reload and no re-run
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text;"
 ```
 
 Program modes & scope:
-- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill` (`spill.read` to page, `spill.grep` to search), `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
 - **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
 Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; opt-in via `--include-stack` / `CODEMODE_INCLUDE_STACK=1`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams, and `spill.path` whenever output is spilled (truncated or `--always-spill`).  

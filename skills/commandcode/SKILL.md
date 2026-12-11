@@ -1,13 +1,19 @@
 ---
 name: mcp-code-mode
-skill_version: "2"
+skill_version: "3"
 description: Use when a task needs 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries (gh, engram, external APIs, several MCP servers) or multi-step chaining/filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Runs one JS program in one shell turn via the published @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.
 ---
 
 # mcp-code-mode (Command Code)
 
-This harness has a shell tool but **no native Code Mode**, so this CLI is the default path for batched
-external reads. It is **not** the tool for local files: reading, searching and editing stay on the native tools.
+This harness ships a native **`codemode`** tool (`cmdc` >= 1.96, QuickJS sandbox, MCP-scope, read-only) — so for a pure MCP fan-out, prefer it. Use this CLI when you need what `codemode` does not cover:
+
+- **CLI plugins** — `gh` and `engram` batches (`codemode` scripts cannot run shell commands).
+- **`spill.grep()`** — regex search inside a spilled payload with absolute offsets, without reloading or re-running it (`codemode` caps output and spills, but its spill is only reachable with `read_file` offset/limit, not searchable in-process).
+- **Portability** — the same program runs on Cursor, Codex, Claude Code, Antigravity and CI; `codemode` code does not.
+- **`--serve-mcp`** — collapses upstream catalogs into `run_code` + `read_spill` for hosts that do not have `codemode`.
+
+It is **not** the tool for local files: reading, searching and editing stay on the native tools.
 
 Installed globally: `mcp-code-mode` (Node >= 20, zero dependencies). On demand:
 `npx @sontoriyama/mcp-code-mode --version`. From the repo clone, `node src/run.mjs` is equivalent.
@@ -36,11 +42,14 @@ mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me
 
 # 4. Filter a spilled output without re-running anything (in parallel runs, pass your own spill.path or basename)
 mcp-code-mode -e "return spill.read().result.slice(0, 10);"
+
+# 5. Search a spilled output by regex: returns { offset, match, before, after }, no reload, no re-run
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text;"
 ```
 
 Program modes & scope:
-- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
-- **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill` (`spill.read(...)` to page, `spill.grep({ pattern, name?, flags?, maxMatches?, contextChars? })` to search), `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules. Prefer a file when the program is long: on Windows a huge `-e` payload exits with `ENAMETOOLONG`.
 
 Envelope: `ok`, `version`, `result` (or `error: { kind, name?, message, stack? }` on failure; pass `--include-stack` or `CODEMODE_INCLUDE_STACK=1` for `error.stack`), `stats: { toolCalls, turnsSaved, durationMs }`; carries `unavailable` whenever `await listTools()` saw failed/backoff upstreams during that run, and `spill.path` whenever output is spilled (truncated or `--always-spill`).
 Exit codes: `0` ok, `1` program/syntax error (or `--doctor --skills strict` drift / `--skills error` outdated / `--list-tools` total upstream failure), `2` bad usage (nothing runs, no spill), `3` `process.exit()` blocked, `124` timeout.
@@ -63,7 +72,7 @@ Maintenance: run `mcp-code-mode --doctor` (defaults to `--skills warn`; also pri
 ## Hosts that speak MCP
 
 An alternative to the CLI is registering the runner as one stdio MCP server, which exposes `run_code`,
-`read_spill` and (only when the catalog overflows) `list_tools`:
+`read_spill` (paging **or** `query`-based search) and (only when the catalog overflows) `list_tools`:
 
 ```json
 {
