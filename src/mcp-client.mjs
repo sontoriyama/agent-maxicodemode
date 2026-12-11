@@ -851,6 +851,10 @@ export class McpStdioClient {
             description: typeof t.description === 'string' ? t.description.trim().slice(0, 140) : '',
             params: compactInputSchema(t.inputSchema),
             parse: 'mcp',
+            // Kept so the call cache can tell a declared read-only tool from anything else.
+            ...(t.annotations && typeof t.annotations === 'object'
+              ? { annotations: { ...t.annotations } }
+              : {}),
           });
         }
       }
@@ -934,6 +938,11 @@ export function createMcpBridge(servers = {}, opts) {
     configs[alias] = cfg;
   }
 
+  // Optional read-only call cache (M5): { key(alias, tool, args), get(key), set(key, value),
+  // isCacheable(fullName) }. `isCacheable` is synchronous by contract: the caller resolves
+  // the read-only catalog once, before the program runs.
+  const callCache = opts?.callCache ?? null;
+
   function getClient(alias) {
     if (!Object.prototype.hasOwnProperty.call(configs, alias)) {
       throw new ToolCallError(`mcp.${alias}`, `unknown MCP server: ${alias}`);
@@ -954,10 +963,22 @@ export function createMcpBridge(servers = {}, opts) {
   }
 
   const serverProxies = Object.create(null);
+
+  const invokeTool = async (alias, toolName, args = {}, callOpts) => {
+    if (!callCache || typeof callCache.isCacheable !== 'function' || !callCache.isCacheable(`mcp.${alias}.${toolName}`)) {
+      return getClient(alias).callTool(toolName, args, callOpts);
+    }
+    const key = callCache.key(`mcp.${alias}`, toolName, args ?? {});
+    const hit = callCache.get(key);
+    if (hit.hit) return hit.value;
+    const res = await getClient(alias).callTool(toolName, args, callOpts);
+    callCache.set(key, res);
+    return res;
+  };
   for (const alias of Object.keys(configs)) {
     const base = Object.create(null);
     base.list = (callOpts) => getClient(alias).listTools(callOpts);
-    base.call = (toolName, args = {}, callOpts) => getClient(alias).callTool(toolName, args, callOpts);
+    base.call = (toolName, args = {}, callOpts) => invokeTool(alias, toolName, args, callOpts);
     base.close = () => (clients.has(alias) ? clients.get(alias).close() : Promise.resolve());
 
     serverProxies[alias] = new Proxy(Object.freeze(base), {
@@ -965,7 +986,7 @@ export function createMcpBridge(servers = {}, opts) {
         if (typeof prop !== 'string') return undefined;
         if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
         if (IGNORED_PROXY_PROPS.has(prop)) return undefined;
-        return (args = {}, callOpts) => getClient(alias).callTool(prop, args, callOpts);
+        return (args = {}, callOpts) => invokeTool(alias, prop, args, callOpts);
       },
     });
   }

@@ -11,7 +11,7 @@ import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
-import { VERSION } from './version.mjs';
+import { cacheKey, createCallCache } from './cache.mjs';import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
@@ -101,6 +101,12 @@ function parsePortFlag(raw) {
   return n;
 }
 
+export function parseCacheTtlSeconds(raw) {
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) throw new Error('--cache-ttl requires a non-negative integer number of seconds');
+  return Number(text) * 1000;
+}
+
 export function parseCliArgs(argv, env = process.env) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
@@ -130,6 +136,9 @@ export function parseCliArgs(argv, env = process.env) {
     skillsPolicyExplicit: false,
     force: false,
     allowTools: null,
+    cacheDir: (env.CODEMODE_CACHE_DIR ?? '').trim() || null,
+    cacheTtlMs: 0,
+    noCache: false,
     timeoutMs: DEFAULT_MCP_TIMEOUT_MS,
     catalogLimit: DEFAULT_CATALOG_LIMIT_CHARS,
     validate: false,
@@ -202,6 +211,24 @@ export function parseCliArgs(argv, env = process.env) {
       opts.spillDir = dir;
     } else if (arg === '--spill-index') {
       opts.spillIndex = true;
+    } else if (arg === '--cache') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--cache requires a directory path');
+      }
+      opts.cacheDir = argv[++i];
+    } else if (arg.startsWith('--cache=')) {
+      const cacheDir = arg.slice('--cache='.length);
+      if (cacheDir.trim() === '' || cacheDir.startsWith('-')) {
+        throw new Error('--cache requires a directory path');
+      }
+      opts.cacheDir = cacheDir;
+    } else if (arg === '--cache-ttl') {
+      if (i + 1 >= argv.length) throw new Error('--cache-ttl requires a non-negative integer number of seconds');
+      opts.cacheTtlMs = parseCacheTtlSeconds(argv[++i]);
+    } else if (arg.startsWith('--cache-ttl=')) {
+      opts.cacheTtlMs = parseCacheTtlSeconds(arg.slice('--cache-ttl='.length));
+    } else if (arg === '--no-cache') {
+      opts.noCache = true;
     } else if (arg === '--include-stack') {
       opts.includeStack = true;
     } else if (arg === '--validate' || arg === '--dry-run') {
@@ -448,10 +475,10 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--cache <dir>] [--cache-ttl <s>] [--no-cache] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
     '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill] [--include-stack]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
@@ -464,6 +491,7 @@ function usageText() {
     '',
     'exit codes: 0 ok | 1 program/runtime error | 2 CLI/config error | 3 process.exit() blocked | 124 timeout',
     'plugins: opt-in since 0.5.0 via --plugins gh,engram or CODEMODE_PLUGINS=gh,engram (--no-default-plugins is a deprecated alias for --plugins=).',
+    'cache: --cache <dir> reuses read-only tool results across runs (only tools whose upstream declares readOnlyHint: true); --cache-ttl <s> expires them; --no-cache bypasses; CODEMODE_CACHE_DIR is the env equivalent of --cache.',
   ].join('\n');
 }
 
@@ -471,7 +499,7 @@ function printUsage() {
   console.error(usageText());
 }
 
-export function buildRuntime(opts) {
+export function buildRuntime(opts, { callCache } = {}) {
   const mcpServers = Object.create(null);
   if (opts.mcpConfigPath) {
     Object.assign(mcpServers, loadMcpConfig(opts.mcpConfigPath));
@@ -480,7 +508,7 @@ export function buildRuntime(opts) {
     const { alias, config } = parseMcpInlineSpec(spec);
     mcpServers[alias] = config;
   }
-  const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers) : null;
+  const mcpBridge = Object.keys(mcpServers).length > 0 ? createMcpBridge(mcpServers, callCache ? { callCache } : undefined) : null;
   const registry = createRegistry({
     plugins: opts.plugins,
     manifestPath: opts.manifestPath || undefined,
@@ -525,6 +553,11 @@ async function main() {
   } catch (e) {
     console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
     printUsage();
+    process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+
+  if (opts.cacheTtlMs > 0 && !opts.cacheDir && !opts.noCache) {
+    console.error('[codemode] --cache-ttl requires --cache <dir> or CODEMODE_CACHE_DIR');
     process.exit(EXIT_CODES.USAGE_ERROR);
   }
 
@@ -637,9 +670,25 @@ async function main() {
   }
 
   let mcpBridge = null;
+  // M5: only tools whose upstream declares readOnlyHint are cacheable. The set is filled
+  // once per run from the upstream catalog, before the program starts.
+  const cache = opts.cacheDir && !opts.noCache
+    ? createCallCache({ dir: opts.cacheDir, ttlMs: opts.cacheTtlMs })
+    : null;
+  const cacheableTools = new Set();
+  let cacheableLoaded = false;
+  const callCacheHook = cache
+    ? {
+      key: cacheKey,
+      get: (key) => cache.get(key),
+      set: (key, value) => cache.set(key, value),
+      isCacheable: (fullName) => cacheableTools.has(fullName),
+    }
+    : null;
+
   let registry;
   try {
-    ({ mcpBridge, registry } = buildRuntime(opts));
+    ({ mcpBridge, registry } = buildRuntime(opts, { callCache: callCacheHook }));
   } catch (e) {
     await mcpBridge?.closeAll();
     console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -816,6 +865,22 @@ async function main() {
     onToolResult: (_name, val) => { cliUpstreamChars += measurePayloadChars(val); },
   });
   const runUnavailable = new Set();
+  const loadCacheableTools = async () => {
+    if (!cache || !mcpBridge || cacheableLoaded) return cacheableTools;
+    cacheableLoaded = true;
+    try {
+      const listed = await mcpBridge.listAllWithStatus(undefined, {
+        timeout: parseCatalogTimeoutMs(),
+        signal: cliController.signal,
+      });
+      for (const entry of listed.tools) {
+        if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
+      }
+    } catch {
+      // An unreadable catalog means nothing is provably read-only: cache nothing.
+    }
+    return cacheableTools;
+  };
   const cliListTools = async (filter) => {
     const staticTools = registry.describe(filter);
     const mcpResult = mcpBridge
@@ -846,6 +911,7 @@ async function main() {
   let outcome;
   let cliTimeoutTimer = null;
   try {
+    if (cache) await loadCacheableTools();
     if (Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0) {
       cliTimeoutTimer = setTimeout(() => {
         cliController.abort(new ExecutionTimeoutError(opts.timeoutMs, programLabel));
@@ -873,6 +939,7 @@ async function main() {
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
         getUpstreamChars: () => cliUpstreamChars,
+        getCacheStats: cache ? () => cache.stats() : undefined,
         isolateProcess: true,
         emptySourceMessage: opts.mode === 'stdin'
           ? 'stdin program is empty'
