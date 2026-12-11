@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "3"
+skill_version: "4"
 description: Use when a task needs 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries (gh, engram, external APIs, several MCP servers) or multi-step chaining/filtering/pagination that would otherwise burn many turns and dump raw JSON into context. Runs one JS program in one shell turn via the published @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Not for local file reads/searches/edits (native parallel tools are faster) nor for writes and external side effects.
 ---
 
@@ -44,7 +44,7 @@ mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me
 mcp-code-mode -e "return spill.read().result.slice(0, 10);"
 
 # 5. Search a spilled output by regex: returns { offset, match, before, after }, no reload, no re-run
-mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text;"
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';"
 ```
 
 Program modes & scope:

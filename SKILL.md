@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "2"
+skill_version: "3"
 description: Batch 4+ homogeneous read-only MCP (stdio or HTTP/SSE) or CLI queries into one tool call via inline/stdin/file JS execution with lazy MCP bridge, progressive tool discovery, bounded output, and disk spill.
 ---
 
@@ -44,13 +44,20 @@ mcp-code-mode --mcp-config .mcp.json -e '
 mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me", limit: 10 });'
 
 # 4. Follow-up filter on a spilled output without re-running tools
-# spill.read(nameOrPath?: string) returns the parsed JSON envelope (unlike MCP read_spill({ name, path, offset, maxChars }))
+# spill.read() / spill.read(nameOrPath) returns the parsed JSON envelope; spill.read({ offset, maxChars }) or
+# spill.read({ name, path, offset, maxChars }) pages it as { text } (same shape as the MCP read_spill tool)
 # In parallel runs, always pass the explicit spill filename or spill.path instead of omitting the argument.
 mcp-code-mode -e "return spill.read().result.slice(0, 10);"
+
+# 5. Search a spilled output by regex instead of paging it by hand
+# spill.grep({ pattern, name?, path?, flags?, maxMatches?, contextChars? }) returns { matches: [{ offset, match, before, after }], returned, truncated, totalChars, windowed, hint }.
+# `pattern` is a regex source (not a glob). Absolute offsets are page-ready for spill.read({ offset }).
+# `windowed: true` means the file was searched through a sliding window, so ^ and $ are window-relative.
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches.map((m) => m.match);"
 ```
 
 Program modes & scope:
-- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill`, `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
+- **Inline / stdin / body-file (`-e`, `-`, `--body-file <file>`):** runs an async JS body in strict mode with `tools`, `args`, `mapBounded(items, concurrency, (item, idx, signal) => ...)`, `execTool(toolName, cmd, args, { timeout, signal })`, `execJson(toolName, cmd, args, { timeout, signal })`, `spill` (`spill.read(...)` to page, `spill.grep({ pattern, ... })` to search), `await listTools(filter)`, and `await callTool(name, args, opts)` injected directly into scope (top-level `return` works; declare variables with `const`/`let`).
 - **File / ESM module (`<program.mjs>`, or `-e`/`stdin`/`--body-file` with `import`/`export`):** those helpers are **not globals** — destructure them from `export default async function run({ tools, args, mapBounded, execTool, execJson, spill, listTools, callTool, signal })` (or `export async function run(...)`); top-level `return` is a `SyntaxError` in ESM modules.
 
 ## Hosts with MCP support

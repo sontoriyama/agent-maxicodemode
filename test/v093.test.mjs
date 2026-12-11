@@ -497,3 +497,23 @@ test('error envelopes include additive error.name for Error instances (runtime, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ronda 2: the default skill documents spill.grep and the pig skill serializes its error', async () => {
+  const { renderSkill: render } = await import('../src/doctor.mjs');
+  // The root SKILL.md is the "default" skill target: it used to document spill.read only, so a model
+  // following it by hand had no way to search a spill.
+  const def = render('default');
+  assert.match(def, /spill\.grep/, 'the default skill must document spill.grep');
+  assert.match(def, /pattern/, 'and its pattern argument');
+  assert.match(def, /windowed/, 'including what windowed:true means for ^ and $');
+
+  // A bare Error serializes to `{}`: the snippet must project the message.
+  const pig = render('pig');
+  assert.match(pig, /error:\s*error\?\.message\s*\?\?\s*String\(error\)/, 'the pig snippet must serialize error.message');
+
+  // Both spill examples guard the empty result instead of throwing on matches[0].
+  for (const target of ['antigravity', 'commandcode']) {
+    const content = render(target);
+    assert.match(content, /hits\.matches\[0\]\s*\?/, `skill "${target}" must guard matches[0]`);
+  }
+});

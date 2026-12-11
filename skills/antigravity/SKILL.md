@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode
-skill_version: "2"
+skill_version: "3"
 description: Use in Antigravity when a task needs 4+ homogeneous read-only external CLI or MCP (stdio or HTTP/SSE) queries (gh, engram, APIs, external MCP servers) or multi-step chaining/filtering/pagination without flooding context. Runs one JS program in one shell turn via @sontoriyama/mcp-code-mode with bounded stdout and disk spill. Keep local file reads, searches, and edits on Antigravity's native parallel tools; keep writes and external side effects in explicit tool calls.
 ---
 
@@ -47,7 +47,7 @@ mcp-code-mode --plugins "gh,engram" -e 'return tools.gh.searchPRs({ author: "@me
 mcp-code-mode -e "return spill.read().result.slice(0, 10);"
 
 # 5. Search a spilled output by regex: { offset, match, before, after } with no reload and no re-run
-mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text;"
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ offset: hits.matches[0].offset, maxChars: 300 }).text : 'no match';"
 ```
 
 Program modes & scope:

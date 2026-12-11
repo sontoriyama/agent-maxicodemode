@@ -1,6 +1,6 @@
 ---
 name: mcp-code-mode-pig
-skill_version: "3"
+skill_version: "4"
 description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger: 4+ homogeneous reads (PRs, issues, memory, files), fan-out with a concurrency cap, or filtering a huge payload before it reaches the model. Use PiG's native codemode tool when enabled; fall back to the Node runner when codemode is off or for the listed cases."
 ---
 
@@ -25,7 +25,8 @@ description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger
        while (next < items.length) {
          const i = next++;
          try { out[i] = { ok: true, value: await fn(items[i], i) }; }
-         catch (error) { out[i] = { ok: false, error }; } // one failure never discards the rest
+         // Serialize the message: a bare Error serializes to {} and the model sees no cause.
+         catch (error) { out[i] = { ok: false, error: error?.message ?? String(error) }; }
        }
      };
      await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
@@ -33,8 +34,9 @@ description: "Batch many read-only MCP/CLI queries into one turn on PiG. Trigger
    }
    ```
 
-   Result order matches `items`; a rejected item comes back as `{ ok: false, error }`, so one failed
-   read never discards the successes. Dropping the `try`/`catch` would reject the whole batch.
+   Result order matches `items`; a rejected item comes back as `{ ok: false, error: "<message>" }`, so
+   one failed read never discards the successes. Dropping the `try`/`catch` would reject the whole
+   batch, and keeping the raw `Error` would hand the model an empty `{}`.
 
 3. **Return a summary, never a payload.** Counts, statuses, short excerpts. The model sees the
    script's output, not the tool results.
