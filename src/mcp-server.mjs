@@ -582,13 +582,53 @@ export async function runMcpServer({
     }
   }
 
+  const MAX_GREP_MATCH_CHARS = 500;
+  const MAX_GREP_PAYLOAD_CHARS = 20000;
+
+  function trimGrepText(text) {
+    return typeof text === 'string' && text.length > MAX_GREP_MATCH_CHARS
+      ? `${text.slice(0, MAX_GREP_MATCH_CHARS)}…[truncated]`
+      : text;
+  }
+
+  // The model pays for every character in this payload, so cap each match and the total, and say so.
+  function capGrepPayload(found) {
+    const matches = Array.isArray(found.matches)
+      ? found.matches.map((m) => ({
+        ...m,
+        match: trimGrepText(m.match),
+        before: trimGrepText(m.before),
+        after: trimGrepText(m.after),
+      }))
+      : [];
+    const capped = { ...found, matches, returned: matches.length };
+    let payload = JSON.stringify(capped);
+    let dropped = 0;
+    while (payload.length > MAX_GREP_PAYLOAD_CHARS && capped.matches.length > 0) {
+      capped.matches.pop();
+      capped.returned = capped.matches.length;
+      capped.truncated = true;
+      payload = JSON.stringify(capped);
+      dropped += 1;
+    }
+    if (dropped > 0) {
+      capped.payloadTruncated = true;
+      capped.droppedMatches = dropped;
+      capped.hint = `${found.hint ? `${found.hint}; ` : ''}payload capped at ${MAX_GREP_PAYLOAD_CHARS} chars and ${MAX_GREP_MATCH_CHARS} per match: narrow the pattern or lower maxMatches/contextChars`;
+    }
+    return capped;
+  }
+
   async function handleReadSpill(id, args) {
     try {
       const target = {
         name: typeof args?.name === 'string' ? args.name : undefined,
         path: typeof args?.path === 'string' ? args.path : undefined,
       };
-      if (typeof args?.query === 'string' && args.query.length > 0) {
+      if (args?.query !== undefined) {
+        if (typeof args.query !== 'string' || args.query.length === 0) {
+          throw new Error('read_spill: query must be a non-empty string regex (use offset/maxChars to page the spill instead)');
+        }
         const found = grepSpill(outDir, {
           ...target,
           pattern: args.query,
@@ -596,7 +636,7 @@ export async function runMcpServer({
           maxMatches: args?.maxMatches,
           contextChars: args?.contextChars,
         });
-        return toolText(id, JSON.stringify(found));
+        return toolText(id, JSON.stringify(capGrepPayload(found)));
       }
       const page = readSpillPage(outDir, {
         ...target,

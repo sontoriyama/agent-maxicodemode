@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2009,6 +2009,49 @@ test('spill.grep finds a match straddling internal read windows and survives UTF
       { CODEMODE_OUT_DIR: dir },
     );
     assert.equal(JSON.parse(page.stdout).result, 'NEEDLE');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep streaming path: match straddling a chunk border, full context, and no leaked fd', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-spill-grep-stream-'));
+  try {
+    const CHUNK = 64 * 1024;
+    const header = '{"ok":true,"result":"';
+    const pad = CHUNK - header.length - 5; // NEEDLE starts 5 bytes before the chunk border
+    const head = `😀${'a'.repeat(pad - 4)}`;
+    const text = `${header}${head}NEEDLE${'ü'.repeat(30)}${'z'.repeat(200000)}"}`;
+    const name = 'inline-2026-01-01T00-00-00-000Z-1234-abcdef01.json';
+    const file = join(dir, name);
+    writeFileSync(file, text);
+    const expectedOffset = text.indexOf('NEEDLE');
+    assert.ok(Buffer.byteLength(text.slice(0, expectedOffset), 'utf8') < CHUNK, 'the match must start inside the first chunk');
+    assert.ok(Buffer.byteLength(text.slice(0, expectedOffset + 6), 'utf8') > CHUNK, 'and spill into the second one');
+
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'NEEDLE',
+      contextChars: 40,
+      inMemoryLimitBytes: 1,
+      windowKeepChars: 8192,
+    });
+    assert.equal(found.windowed, true, 'the streaming path must actually run');
+    assert.equal(found.returned, 1);
+    const m = found.matches[0];
+    assert.equal(m.match, 'NEEDLE');
+    assert.equal(m.offset, expectedOffset, 'offset counts UTF-16 code units');
+    assert.equal(text.slice(m.offset, m.offset + 6), 'NEEDLE');
+    assert.equal(m.before.length, 40, 'the whole before-context survives the window');
+    assert.equal(m.after.length, 40, 'the whole after-context survives the window');
+    assert.equal(m.before, 'a'.repeat(40));
+    assert.ok(m.after.startsWith('ü'), 'after-context starts right after the match');
+    assert.ok(!`${m.before}${m.after}`.includes('\uFFFD'), 'no broken surrogate pair in the contexts');
+
+    // A still-open handle would block deletion on Windows (EBUSY), so this catches the fd leak.
+    unlinkSync(file);
+    assert.equal(existsSync(file), false, 'the spill file is not held open after grepping it');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

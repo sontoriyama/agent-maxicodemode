@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
@@ -540,6 +540,9 @@ const GREP_INMEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const GREP_WINDOW_KEEP_CHARS = 8192;
 
 function compileGrepRegExp(pattern, flags) {
+  if (flags !== undefined && flags !== null && typeof flags !== 'string') {
+    throw new TypeError('spill.grep flags must be a string subset of "imsu"');
+  }
   const extra = typeof flags === 'string' ? flags.replace(/g/g, '') : '';
   if (!/^[imsu]*$/.test(extra)) {
     throw new TypeError('spill.grep flags must be a subset of "imsu"');
@@ -552,14 +555,36 @@ function compileGrepRegExp(pattern, flags) {
 }
 
 // A regex anchored at the text start/end only tells the truth against the whole file.
+// Walks the source so an escaped `\^` and a `$` inside a character class are not mistaken for anchors.
 function hasEdgeAnchors(source) {
-  return /(^|[^\\])(\\\^|\$)/.test(source);
+  let inClass = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '^' || ch === '$') return true;
+  }
+  return false;
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 // Search inside a spilled output without re-running the program and without
 // loading the whole file into the caller's context: return the matches with
 // their absolute offsets and let the caller page with spill.read.
-export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead } = {}) {
+export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS } = {}) {
   const target = resolveSpillTarget(outDirOrConfig, name ?? path);
   if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
     onImplicitRead({ path: target, name: basename(target) });
@@ -575,8 +600,10 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
     ? Math.min(Math.floor(contextChars), MAX_GREP_CONTEXT_CHARS)
     : DEFAULT_GREP_CONTEXT_CHARS;
 
-  const size = fstatSync(openSync(target, 'r')).size;
-  const streamed = size > GREP_INMEMORY_LIMIT_BYTES && hasEdgeAnchors(pattern);
+  const size = statSync(target).size;
+  // Stream whenever the file is too big to hold in memory. Anchored patterns do not change that
+  // decision: they only make the result window-relative, which the hint below says out loud.
+  const streamed = size > inMemoryLimitBytes;
   const matches = [];
   let hitLimit = false;
   let totalChars = null;
@@ -620,7 +647,8 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
     };
   }
 
-  // Huge file: stream with a carried-over window. Good for substrings, approximate for anchors.
+  // Huge file: stream with a carried-over window. Substring patterns stay exact; anchored ones are
+  // only window-relative, which the hint says out loud.
   windowed = true;
   const fd = openSync(target, 'r');
   const decoder = new StringDecoder('utf8');
@@ -629,40 +657,55 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
   let windowStart = 0;
   let scanned = 0;
   let readBytes = 0;
+  const margin = Math.max(context + 1, windowKeepChars);
   try {
     for (;;) {
       const bytes = readSync(fd, buffer, 0, buffer.length, readBytes);
       readBytes += bytes;
       window += bytes === 0 ? decoder.end() : decoder.write(buffer.subarray(0, bytes));
       const end = windowStart + window.length;
+      const atEof = bytes === 0;
+      // Hold back the tail until the next chunk arrives, so neither a match nor an `after` slice is
+      // decided on half the text at the buffer boundary.
+      const scanLimit = atEof ? window.length : Math.max(0, window.length - margin);
       re.lastIndex = Math.max(0, scanned - windowStart);
-      let m;
-      while ((m = re.exec(window)) !== null) {
-        const absStart = windowStart + m.index;
-        const from = Math.max(0, absStart - context);
-        const to = absStart + m[0].length + context;
-        matches.push({
-          offset: absStart,
-          match: m[0],
-          before: window.slice(from - windowStart, m.index),
-          after: window.slice(m.index + m[0].length, to - windowStart),
-        });
-        scanned = absStart + Math.max(m[0].length, 1);
-        if (matches.length >= limit) {
-          hitLimit = true;
-          break;
+      if (scanLimit > 0) {
+        const hay = window.slice(0, scanLimit);
+        let m;
+        while ((m = re.exec(hay)) !== null) {
+          const absStart = windowStart + m.index;
+          const from = Math.max(0, absStart - context);
+          const to = absStart + m[0].length + context;
+          matches.push({
+            offset: absStart,
+            match: m[0],
+            before: window.slice(Math.max(0, from - windowStart), m.index),
+            after: window.slice(m.index + m[0].length, to - windowStart),
+          });
+          scanned = absStart + Math.max(m[0].length, 1);
+          if (matches.length >= limit) {
+            hitLimit = true;
+            break;
+          }
+          re.lastIndex = scanned - windowStart;
         }
-        re.lastIndex = scanned - windowStart;
       }
-      if (hitLimit) break;
-      if (bytes === 0) {
-        totalChars = end;
+      if (hitLimit || atEof) {
+        if (atEof) totalChars = end;
         break;
       }
-      if (window.length > GREP_WINDOW_KEEP_CHARS) {
-        const dropTo = Math.min(Math.max(scanned, end - GREP_WINDOW_KEEP_CHARS), end);
-        window = window.slice(dropTo - windowStart);
-        windowStart = dropTo;
+      if (window.length > windowKeepChars) {
+        // Never drop text a later match needs: keep `context` characters before `scanned`, keep the
+        // tail for straddling matches, and never split a surrogate pair.
+        let dropTo = Math.min(
+          Math.max(windowStart, Math.max(0, scanned - context)),
+          Math.max(windowStart, end - windowKeepChars),
+        );
+        if (dropTo > windowStart && isLowSurrogate(window.charCodeAt(dropTo - windowStart))) dropTo -= 1;
+        if (dropTo > windowStart) {
+          window = window.slice(dropTo - windowStart);
+          windowStart = dropTo;
+        }
       }
     }
   } finally {
