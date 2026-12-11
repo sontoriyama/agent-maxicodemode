@@ -70,7 +70,7 @@ mcp-code-mode --mcp-config .mcp.json -e '
 Requires Node.js >= 20 or Bun. Zero npm dependencies, zero install scripts.
 
 ```bash
-# 1. Install globally (~140 ms direct cold start; pin @0.10.16 for deterministic CI)
+# 1. Install globally (~140 ms direct cold start; pin @0.11.0 for deterministic CI)
 npm install -g @sontoriyama/mcp-code-mode
 
 # 2. Wire it to your agent (REQUIRED in CLI mode so your agent actually invokes it)
@@ -88,7 +88,7 @@ Expected `--doctor` output (trimmed):
 ```json
 {
   "ok": true,
-  "version": "0.10.16",
+  "version": "0.11.0",
   "entrypoint": {
     "directCommand": "node \"/path/to/global/node_modules/@sontoriyama/mcp-code-mode/src/run.mjs\""
   }
@@ -202,7 +202,7 @@ return await mapBounded([1, 2, 3, 4], 4, async (id) => ({ id, ok: true }));
 ```json
 {
   "ok": true,
-  "version": "0.10.16",
+  "version": "0.11.0",
   "program": "inline",
   "startedAt": "2026-12-09T21:00:00.000Z",
   "finishedAt": "2026-12-09T21:00:00.002Z",
