@@ -29,6 +29,105 @@ function buildModernMeta(protocolVersion = MODERN_PROTOCOL_VERSION) {
   };
 }
 
+// MCP 2026-07-28 (stateless revision) mirrors request identity into HTTP headers:
+// every request carries `Mcp-Method`, and `Mcp-Name` names the tool/prompt/resource.
+// Servers on that revision reject a request without them (-32020).
+const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const BASE64_SENTINEL_RE = /^=\?base64\?[\s\S]*\?=$/;
+const HEADER_ANNOTATION = 'x-mcp-header';
+const HEADER_MISMATCH_ERROR_CODE = -32020;
+const DATA_KEYWORDS = new Set(['const', 'default', 'enum', 'examples']);
+const PRIMITIVE_HEADER_TYPES = new Set(['string', 'integer', 'boolean']);
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function encodeHeaderValue(value) {
+  let plain = value === value.trim() && !BASE64_SENTINEL_RE.test(value);
+  for (let i = 0; plain && i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    plain = code >= 0x20 && code <= 0x7e;
+  }
+  return plain ? value : `=?base64?${Buffer.from(value, 'utf8').toString('base64')}?=`;
+}
+
+export function standardRequestHeaders(method, params) {
+  const headers = { 'Mcp-Method': method };
+  const name = method === 'resources/read'
+    ? (isPlainObject(params) ? params.uri : undefined)
+    : (method === 'tools/call' || method === 'prompts/get') && isPlainObject(params)
+      ? params.name
+      : undefined;
+  if (typeof name === 'string') headers['Mcp-Name'] = encodeHeaderValue(name);
+  return headers;
+}
+
+// `x-mcp-header` annotations on a tool's input schema map arguments to Mcp-Param-* headers.
+// Annotations reached through `properties` only, on primitive leaves, unique ignoring case.
+function toolHeaderBindings(inputSchema) {
+  const bindings = [];
+  const seen = new Set();
+  let problem;
+  const visit = (schema, path, depth) => {
+    if (problem || depth > 64) return;
+    if (Array.isArray(schema)) {
+      for (const item of schema) visit(item, undefined, depth + 1);
+      return;
+    }
+    if (!isPlainObject(schema)) return;
+    if (HEADER_ANNOTATION in schema) {
+      const header = schema[HEADER_ANNOTATION];
+      const types = Array.isArray(schema.type) ? schema.type.filter((t) => t !== 'null') : [schema.type];
+      if (!path) problem = `${HEADER_ANNOTATION} outside of nested properties`;
+      else if (typeof header !== 'string' || header === '') problem = `${HEADER_ANNOTATION} must be a non-empty string`;
+      else if (!HEADER_TOKEN_RE.test(header)) problem = `${HEADER_ANNOTATION} "${header}" is not a valid header name`;
+      else if (seen.has(header.toLowerCase())) problem = `${HEADER_ANNOTATION} "${header}" is not unique`;
+      else if (types.length !== 1 || !PRIMITIVE_HEADER_TYPES.has(types[0])) {
+        problem = `${HEADER_ANNOTATION} "${header}" must be on a string, integer, or boolean property`;
+      }
+      if (problem) return;
+      seen.add(header.toLowerCase());
+      bindings.push({ path, header });
+    }
+    for (const [key, value] of Object.entries(schema)) {
+      if (key === HEADER_ANNOTATION || DATA_KEYWORDS.has(key)) continue;
+      if (key === 'properties' && path && isPlainObject(value)) {
+        for (const [name, property] of Object.entries(value)) visit(property, [...path, name], depth + 1);
+      } else {
+        visit(value, undefined, depth + 1);
+      }
+    }
+  };
+  for (const [key, value] of Object.entries(isPlainObject(inputSchema) ? inputSchema : {})) {
+    if (key === HEADER_ANNOTATION) problem = `${HEADER_ANNOTATION} on the schema root`;
+    else if (key !== 'properties' && !DATA_KEYWORDS.has(key)) visit(value, undefined, 1);
+  }
+  if (problem) return { kind: 'invalid', reason: problem };
+  for (const [name, property] of Object.entries(isPlainObject(inputSchema?.properties) ? inputSchema.properties : {})) {
+    visit(property, [name], 1);
+  }
+  return problem ? { kind: 'invalid', reason: problem } : { kind: 'valid', bindings };
+}
+
+function paramHeaderValue(value) {
+  if (typeof value === 'string') return encodeHeaderValue(value);
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
+  return undefined;
+}
+
+function toolParamHeaders(bindings, args) {
+  const headers = {};
+  for (const { path, header } of bindings) {
+    let value = args;
+    for (const key of path) value = isPlainObject(value) ? value[key] : undefined;
+    const encoded = paramHeaderValue(value);
+    if (encoded !== undefined) headers[`Mcp-Param-${header}`] = encoded;
+  }
+  return headers;
+}
+
 export function validateHttpUrl(rawUrl, label = 'MCP URL') {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
     throw new Error(`${label} must be a non-empty http(s) URL`);
@@ -281,9 +380,11 @@ export class McpHttpClient {
     this.sseConnectPromise = null;
     this.sseLoopPromise = null;
     this.pending = new Map();
+    // `x-mcp-header` bindings per tool, on the stateless revision.
+    this.toolHeaders = new Map();
   }
 
-  _baseHeaders({ accept = 'application/json, text/event-stream', contentType = 'application/json' } = {}) {
+  _baseHeaders({ accept = 'application/json, text/event-stream', contentType = 'application/json', extra } = {}) {
     const h = new Headers();
     for (const [k, v] of Object.entries(this.headers)) {
       h.set(k, v);
@@ -292,7 +393,19 @@ export class McpHttpClient {
     if (accept) h.set('Accept', accept);
     if (this.sessionId) h.set('Mcp-Session-Id', this.sessionId);
     if (this.protocolVersion) h.set('MCP-Protocol-Version', this.protocolVersion);
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) h.set(k, v);
+    }
     return h;
+  }
+
+  // The stateless revision has no handshake, so request identity rides on HTTP headers.
+  // `server/discover` is the probe that decides whether we are on that revision at all,
+  // so it must carry its header before `era` is known.
+  _requestHeaders(payload, extra) {
+    if (!payload || typeof payload.method !== 'string') return extra;
+    if (this.era !== 'modern' && payload.method !== 'server/discover') return extra;
+    return { ...standardRequestHeaders(payload.method, payload.params), ...extra };
   }
 
   _withRequestMeta(method, params) {
@@ -508,7 +621,7 @@ export class McpHttpClient {
     throw new ToolCallError(toolName, 'unexpected redirect loop');
   }
 
-  async _postJsonRpc(targetUrl, payload, { toolName, isNotification = false, timeout, signal } = {}) {
+  async _postJsonRpc(targetUrl, payload, { toolName, isNotification = false, timeout, signal, extraHeaders } = {}) {
     const ms = Number.isInteger(timeout) && timeout > 0
       ? timeout
       : (this.config.timeout ?? DEFAULT_TIMEOUT_MS);
@@ -534,7 +647,7 @@ export class McpHttpClient {
     try {
       res = await this._fetchSameOrigin(targetUrl, {
         method: 'POST',
-        headers: this._baseHeaders(),
+        headers: this._baseHeaders({ extra: this._requestHeaders(payload, extraHeaders) }),
         body: JSON.stringify(payload),
         signal: guard.signal,
       }, toolName);
@@ -616,7 +729,7 @@ export class McpHttpClient {
     }
   }
 
-  async _request(toolName, method, params, opts = {}) {
+  async _request(toolName, method, params, opts = {}, extraHeaders) {
     if (this.closed) {
       throw new ToolCallError(toolName, 'MCP client is closed');
     }
@@ -691,6 +804,7 @@ export class McpHttpClient {
       toolName,
       timeout: opts?.timeout,
       signal: opts?.signal,
+      extraHeaders,
     });
     if (!message || typeof message !== 'object') {
       throw new ToolCallError(toolName, `MCP HTTP server returned empty response for "${method}"`);
@@ -871,6 +985,16 @@ export class McpHttpClient {
       if (Array.isArray(res?.tools)) {
         for (const t of res.tools) {
           if (!t || typeof t.name !== 'string') continue;
+          if (this.era === 'modern') {
+            const bindings = toolHeaderBindings(t.inputSchema);
+            if (bindings.kind === 'invalid') {
+              throw new ToolCallError(
+                `mcp.${this.alias}`,
+                `Excluded MCP tool "${t.name}": ${bindings.reason} (MCP 2026-07-28 server)`,
+              );
+            }
+            if (bindings.bindings.length > 0) this.toolHeaders.set(t.name, bindings.bindings);
+          }
           items.push({
             name: `mcp.${this.alias}.${t.name}`,
             rawName: t.name,
@@ -890,11 +1014,25 @@ export class McpHttpClient {
   async callTool(rawToolName, args = {}, opts) {
     await this.ensureReady(opts);
     const fullName = `mcp.${this.alias}.${rawToolName}`;
-    const res = await this._request(fullName, 'tools/call', {
-      name: rawToolName,
-      arguments: args && typeof args === 'object' ? args : {},
-    }, opts);
-    return typeof this.unwrapMcpResult === 'function' ? this.unwrapMcpResult(fullName, res) : res;
+    const callOnce = async () => {
+      const bindings = this.toolHeaders.get(rawToolName);
+      const extraHeaders = bindings ? toolParamHeaders(bindings, args) : undefined;
+      const res = await this._request(fullName, 'tools/call', {
+        name: rawToolName,
+        arguments: args && typeof args === 'object' ? args : {},
+      }, opts, extraHeaders);
+      return typeof this.unwrapMcpResult === 'function' ? this.unwrapMcpResult(fullName, res) : res;
+    };
+    try {
+      return await callOnce();
+    } catch (err) {
+      // The server says our Mcp-* headers do not match the tool's current annotations:
+      // re-list tools once for fresh bindings, then retry a single time.
+      if (this.era !== 'modern' || err?.code !== HEADER_MISMATCH_ERROR_CODE) throw err;
+      this.toolHeaders.clear();
+      await this.listTools(opts);
+      return callOnce();
+    }
   }
 
   recycleIfNotReady() {

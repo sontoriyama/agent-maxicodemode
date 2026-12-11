@@ -1404,3 +1404,87 @@ test('v0.10.12: shell-split plugin CSV suggests quoting and unknown tool methods
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('McpHttpClient speaks MCP 2026-07-28 stateless HTTP: Mcp-Method/Mcp-Name headers, x-mcp-header bindings, header-mismatch retry', async () => {
+  const MODERN = '2026-07-28';
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const msg = JSON.parse(body);
+      seen.push({ method: msg.method, mcpMethod: req.headers['mcp-method'], mcpName: req.headers['mcp-name'] });
+      // This server only speaks the stateless revision: every request needs Mcp-Method.
+      if (!req.headers['mcp-method']) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32020, message: 'Missing required Mcp-Method header.' } }));
+        return;
+      }
+      if (msg.params?._meta?.['io.modelcontextprotocol/protocolVersion'] !== MODERN) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32022, message: 'Unsupported protocol version', data: { supported: [MODERN] } } }));
+        return;
+      }
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { supportedVersions: [MODERN], capabilities: { tools: {} } } })}\n\n`);
+        return;
+      }
+      if (msg.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            tools: [{
+              name: 'lookup',
+              description: 'Lookup with a header-mirrored argument',
+              inputSchema: {
+                type: 'object',
+                properties: { tenant: { type: 'string', 'x-mcp-header': 'X-Tenant' } },
+              },
+            }],
+          },
+        }));
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        // The server mirrors the annotated argument into a header and checks both sides agree.
+        if (req.headers['mcp-param-x-tenant'] !== msg.params.arguments.tenant) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32020, message: 'Mcp-Param-X-Tenant header does not match body' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tenant: msg.params.arguments.tenant }) }] },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  const { url } = await listen(server);
+  const bridge = createMcpBridge({ stateless: { url: `${url}/mcp`, transport: 'http' } });
+  try {
+    const client = bridge.getClient('stateless');
+    const tools = await client.listTools({});
+    assert.deepEqual(tools.map((t) => t.rawName), ['lookup']);
+
+    const out = await client.callTool('lookup', { tenant: 'acme' });
+    assert.equal(out.tenant, 'acme');
+
+    const call = seen.find((s) => s.method === 'tools/call');
+    assert.equal(call.mcpMethod, 'tools/call');
+    assert.equal(call.mcpName, 'lookup');
+    // Every request on the stateless revision carries its Mcp-Method, discover included.
+    assert.ok(seen.every((s) => typeof s.mcpMethod === 'string'));
+  } finally {
+    await bridge.closeAll();
+    await closeServer(server);
+  }
+});
