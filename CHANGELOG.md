@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.15] - 2026-12-11
+
+Patch release: four production bugs in the `spill.grep` path and three in the MCP `2026-07-28` HTTP client,
+all shipped in `0.10.14`. No contract, flag or default changes.
+
+### Fixed
+
+- **Every `spill.grep` / `read_spill({ query })` leaked a file descriptor (`src/executor.mjs`).** The size
+  check opened the spill with `openSync` only to `fstat` it and never closed it, so a long-lived
+  `--serve-mcp` process leaked one descriptor per search until `EMFILE`, and on Windows the open handle
+  blocked `pruneSpillDir` and `rmSync` until the process exited. Now a plain `statSync`.
+- **Large files were read whole into memory while anchored patterns were the only ones streamed
+  (`src/executor.mjs`).** `streamed` was `size > limit && hasEdgeAnchors(pattern)`, so an ordinary pattern
+  over a large spill took `readFileSync`, which is exactly the allocation the 64 MiB limit exists to avoid.
+  Streaming now depends on size alone; anchors only affect the hint.
+- **`hasEdgeAnchors()` matched a literal `\^` instead of the anchor (`src/executor.mjs`).** `^foo` reported
+  no anchor and `\^foo` reported one, because the pattern was a regex checking for an escaped caret.
+  Replaced with a scanner that skips escaped characters and character classes.
+- **The streaming loop returned incomplete or wrong context (`src/executor.mjs`).** `before` could slice with
+  a negative index, so the leading context was counted from the end of the window; `dropTo` advanced past
+  the text the next match needed for its `before`; and the last chunk was scanned up to its edge, so a match
+  or an `after` slice at the buffer boundary was decided on half the text and a quantified pattern could
+  match early at the cut. `dropTo` now preserves `context`, never splits a surrogate pair, and the tail is
+  held back until the next chunk or EOF. `inMemoryLimitBytes` and `windowKeepChars` are injectable so the
+  streaming path is testable, and a non-string `flags` is a `TypeError` instead of being ignored.
+- **`read_spill({ query })` could dump megabytes into the model context and silently paged on a bad query
+  (`src/mcp-server.mjs`).** The payload is now capped at 500 characters per match and 20000 in total with
+  `payloadTruncated` / `droppedMatches`, and a non-string or empty `query` is an explicit error instead of
+  falling through to a page of 20000 characters.
+- **One MCP tool with an invalid `x-mcp-header` annotation removed every tool of that server
+  (`src/mcp-http-client.mjs`).** `listTools()` threw inside the tool loop, so the other valid tools were
+  lost and the `-32020` retry broke for all of them. The reason is recorded and the `ToolCallError` is
+  raised only when that specific tool is invoked.
+- **The cached `Mcp-Param-*` bindings were wiped before an awaited re-list (`src/mcp-http-client.mjs`).**
+  Under `mapBounded`, one tool's `-32020` cleared the cached headers of every other tool in flight, and a
+  re-list that failed on the network lost the cache entirely. `listTools()` builds the map aside and swaps
+  it only on success, which also drops stale entries for tools that removed their annotations.
+- **The `-32020` retry was unconditional (`src/mcp-http-client.mjs`).** When the re-list produced the same
+  headers it re-sent the same doomed request. It now retries only when the signature of the `Mcp-Param-*`
+  headers actually changed, and rethrows the original error otherwise.
+
+### Added
+
+- **Streaming coverage for `spill.grep` (`test/codemode.test.mjs`).** The previous test used a ~400 KB file
+  against a 64 MiB limit, so it never executed the streaming loop. The new test forces the path, places the
+  match across a 64 KiB chunk border, checks the absolute offset, full `before`/`after` and absence of
+  `U+FFFD`, then unlinks the spill (a leaked handle fails with `EBUSY` on Windows). It fails against the
+  previous executor on "the streaming path must actually run".
+
 ## [0.10.14] - 2026-12-11
 
 Documentation-only patch: the PiG skill's bounded-concurrency snippet now keeps the successful results
