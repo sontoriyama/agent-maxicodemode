@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.14] - 2026-12-11
+
+Documentation-only patch: the PiG skill's bounded-concurrency snippet now keeps the successful results
+when one item fails. No code, contract, flag, default or envelope changes.
+
+### Fixed
+
+- **`skills/pig/SKILL.md` bounded fan-out snippet lost the whole batch on one failure.** The snippet
+  fanned out with `Promise.all` over its workers and let `fn` throw, so a single rejected item rejected
+  the run and discarded every result that had already succeeded. Each item is now wrapped in
+  `try`/`catch` and returns `{ ok: true, value }` or `{ ok: false, error }` in the original order, which
+  is the `Promise.allSettled` semantics the skill already recommends in prose. Verified by running the
+  shipped snippet with 6 items, limit 2 and one throwing item: peak concurrency stayed at 2, order was
+  preserved, the failure came back as `{ ok: false, error }`, and every item settled.
+
+### Changed
+
+- **`skills/pig/SKILL.md` `skill_version` 2 → 3**, because the snippet's contract changed: callers must
+  read `{ ok, value }` instead of a bare value.
+
 ## [0.10.13] - 2026-12-11
 
 Patch release: MCP `2026-07-28` stateless HTTP servers are reachable again, spilled payloads are searchable
