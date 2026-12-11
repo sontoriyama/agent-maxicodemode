@@ -1,0 +1,278 @@
+{
+  "task": {
+    "id": "s3-fixed-task",
+    "catalogTools": 20,
+    "payloads": 10,
+    "payloadBytes": 4096,
+    "keep": "row.id % 3 === 0"
+  },
+  "machine": {
+    "date": "2026-12-11T22:32:47.841Z",
+    "platform": "win32",
+    "release": "10.0.19045",
+    "arch": "x64",
+    "node": "v24.22.1",
+    "cpu": "Intel(R) Core(TM) i7-7700HQ CPU @ 2.80GHz",
+    "cores": 8,
+    "totalMemGiB": 16
+  },
+  "repeat": 3,
+  "variationLimitPct": 15,
+  "reproducible": false,
+  "reproducibleContext": true,
+  "comparison": {
+    "contextCharsDirect": 47308,
+    "contextCharsCodemoDe": 6858,
+    "reductionPct": 85.5,
+    "turnReduction": 9
+  },
+  "peerComparison": {
+    "contextCharsCodemoDe": 3246,
+    "contextCharsContextMode": 7742,
+    "deltaChars": -4496,
+    "msCodemoDe": 185,
+    "msContextMode": 772
+  },
+  "peerComparisons": [
+    {
+      "id": "context-mode",
+      "contextCharsCodemoDe": 3246,
+      "contextCharsPeer": 7742,
+      "deltaChars": -4496,
+      "msCodemoDe": 185,
+      "msPeer": 772
+    },
+    {
+      "id": "elusznik",
+      "contextCharsCodemoDe": 3246,
+      "contextCharsPeer": 1758,
+      "deltaChars": 1488,
+      "msCodemoDe": 185,
+      "msPeer": 2046
+    }
+  ],
+  "tools": [
+    {
+      "id": "direct-mcp",
+      "status": "ok",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 142
+        },
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 181
+        },
+        {
+          "status": "ok",
+          "method": "direct MCP: initialize + tools/list + 10 x tools/call echo_item({ padBytes: 4096 }), no filtering",
+          "schemaChars": 5195,
+          "resultChars": 42113,
+          "turns": 10,
+          "ms": 198
+        }
+      ],
+      "medians": {
+        "schemaChars": 5195,
+        "resultChars": 42113,
+        "turns": 10,
+        "ms": 181
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 39.4
+      }
+    },
+    {
+      "id": "mcp-code-mode",
+      "status": "ok",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads fetched from an MCP upstream, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 804,
+          "turns": 1,
+          "ms": 379,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads fetched from an MCP upstream, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 805,
+          "turns": 1,
+          "ms": 392,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (10 payloads fetched from an MCP upstream, filtered in-program)",
+          "schemaChars": 6053,
+          "resultChars": 805,
+          "turns": 1,
+          "ms": 323,
+          "resultRows": 4
+        }
+      ],
+      "medians": {
+        "schemaChars": 6053,
+        "resultChars": 805,
+        "turns": 1,
+        "ms": 379
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0.1,
+        "ms": 21.4
+      }
+    },
+    {
+      "id": "mcp-code-mode-in-sandbox",
+      "status": "ok",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (payloads produced in-program, no upstream)",
+          "schemaChars": 2504,
+          "resultChars": 742,
+          "turns": 1,
+          "ms": 194,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (payloads produced in-program, no upstream)",
+          "schemaChars": 2504,
+          "resultChars": 742,
+          "turns": 1,
+          "ms": 185,
+          "resultRows": 4
+        },
+        {
+          "status": "ok",
+          "method": "mcp-code-mode: initialize + tools/list + 1 x tools/call run_code (payloads produced in-program, no upstream)",
+          "schemaChars": 2504,
+          "resultChars": 742,
+          "turns": 1,
+          "ms": 170,
+          "resultRows": 4
+        }
+      ],
+      "medians": {
+        "schemaChars": 2504,
+        "resultChars": 742,
+        "turns": 1,
+        "ms": 185
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 14.1
+      }
+    },
+    {
+      "id": "context-mode",
+      "status": "ok",
+      "note": "npm context-mode 2.2.14, Elastic-2.0, 9 MCP tools; measured over its own MCP server.",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "context-mode: initialize + tools/list + 1 x tools/call ctx_execute({ language: \"node\" }) in its local sandbox",
+          "schemaChars": 7530,
+          "resultChars": 212,
+          "turns": 1,
+          "ms": 772,
+          "resultSummary": "[{\"id\":0,\"bodyChars\":4096},{\"id\":3,\"bodyChars\":4096},{\"id\":6,\"bodyChars\":4096},{",
+          "caveat": "payloads are produced inside its sandbox, never fetched over the wire"
+        },
+        {
+          "status": "ok",
+          "method": "context-mode: initialize + tools/list + 1 x tools/call ctx_execute({ language: \"node\" }) in its local sandbox",
+          "schemaChars": 7530,
+          "resultChars": 212,
+          "turns": 1,
+          "ms": 726,
+          "resultSummary": "[{\"id\":0,\"bodyChars\":4096},{\"id\":3,\"bodyChars\":4096},{\"id\":6,\"bodyChars\":4096},{",
+          "caveat": "payloads are produced inside its sandbox, never fetched over the wire"
+        },
+        {
+          "status": "ok",
+          "method": "context-mode: initialize + tools/list + 1 x tools/call ctx_execute({ language: \"node\" }) in its local sandbox",
+          "schemaChars": 7530,
+          "resultChars": 212,
+          "turns": 1,
+          "ms": 799,
+          "resultSummary": "[{\"id\":0,\"bodyChars\":4096},{\"id\":3,\"bodyChars\":4096},{\"id\":6,\"bodyChars\":4096},{",
+          "caveat": "payloads are produced inside its sandbox, never fetched over the wire"
+        }
+      ],
+      "medians": {
+        "schemaChars": 7530,
+        "resultChars": 212,
+        "turns": 1,
+        "ms": 772
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 10.1
+      }
+    },
+    {
+      "id": "elusznik",
+      "status": "ok",
+      "note": "elusznik/mcp-server-code-execution-mode 1.30.0 (GPL-3.0, Python); 1 tool, run_python in a rootless container.",
+      "runs": [
+        {
+          "status": "ok",
+          "method": "elusznik: initialize + tools/list + 1 x tools/call run_python in a rootless container (image python:3.14-slim)",
+          "schemaChars": 1361,
+          "resultChars": 397,
+          "turns": 1,
+          "ms": 2085,
+          "caveat": "payloads are produced inside its container, never fetched over the wire; each run starts a fresh container"
+        },
+        {
+          "status": "ok",
+          "method": "elusznik: initialize + tools/list + 1 x tools/call run_python in a rootless container (image python:3.14-slim)",
+          "schemaChars": 1361,
+          "resultChars": 397,
+          "turns": 1,
+          "ms": 2046,
+          "caveat": "payloads are produced inside its container, never fetched over the wire; each run starts a fresh container"
+        },
+        {
+          "status": "ok",
+          "method": "elusznik: initialize + tools/list + 1 x tools/call run_python in a rootless container (image python:3.14-slim)",
+          "schemaChars": 1361,
+          "resultChars": 397,
+          "turns": 1,
+          "ms": 1910,
+          "caveat": "payloads are produced inside its container, never fetched over the wire; each run starts a fresh container"
+        }
+      ],
+      "medians": {
+        "schemaChars": 1361,
+        "resultChars": 397,
+        "turns": 1,
+        "ms": 2046
+      },
+      "variationPct": {
+        "schemaChars": 0,
+        "resultChars": 0,
+        "ms": 9.2
+      }
+    }
+  ]
+}
