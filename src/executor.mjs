@@ -1224,6 +1224,7 @@ export async function executeProgram({
   getToolCallCount,
   getUpstreamChars,
   getSessionStats,
+  getCacheStats,
   isolateProcess = false,
   emptySourceMessage,
   sourceError,
@@ -1414,10 +1415,13 @@ export async function executeProgram({
   let sessionStats = upstreamChars === 0 && typeof getSessionStats === 'function'
     ? getSessionStats({ toolCalls, turnsSaved, tokensSaved: 0 })
     : null;
+  // Present only when a call cache is configured for this run (M5).
+  const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
   const stats = {
     toolCalls,
     turnsSaved,
     durationMs,
+    ...(cacheStats ? { cache: cacheStats } : {}),
     ...(sessionStats ? { session: sessionStats } : {}),
   };
   const stamp = startedAt.replace(/[:.]/g, '-');

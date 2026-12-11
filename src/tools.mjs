@@ -118,6 +118,11 @@ export function createRegistry({ plugins = [], manifestPath, manifest, mcpBridge
       if (dot > 0 && dot < rest.length - 1) {
         const alias = rest.slice(0, dot);
         const rawTool = rest.slice(dot + 1);
+        // Goes through the bridge's public surface so the call cache (M5) sees it; an
+        // unknown alias keeps the original ToolCallError from getClient().
+        if (Object.hasOwn(mcpBridge.namespace, alias)) {
+          return mcpBridge.namespace[alias].call(rawTool, input, opts ?? undefined);
+        }
         return mcpBridge.getClient(alias).callTool(rawTool, input, opts ?? undefined);
       }
     }

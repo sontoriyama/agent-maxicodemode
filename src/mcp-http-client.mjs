@@ -1102,6 +1102,10 @@ export class McpHttpClient {
             description: typeof t.description === 'string' ? t.description.trim().slice(0, 140) : '',
             params: typeof this.compactInputSchema === 'function' ? this.compactInputSchema(t.inputSchema) : {},
             parse: 'mcp',
+            // Kept so the call cache can tell a declared read-only tool from anything else.
+            ...(t.annotations && typeof t.annotations === 'object'
+              ? { annotations: { ...t.annotations } }
+              : {}),
           });
         }
       }
