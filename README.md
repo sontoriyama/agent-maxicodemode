@@ -124,6 +124,10 @@ claude mcp add codemode -- mcp-code-mode --serve-mcp --catalog-limit 0 --mcp-con
 
 See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, zero-install `npx` variants, Windows path tips, and `--allow-tools` hardening.
 
+Embedding this in your own Node process instead of spawning the CLI: **[`docs/lib.md`](./docs/lib.md)** (`mcp-code-mode/lib`, the `runProgram` contract and its semver promise), or `node examples/embed.mjs` for a runnable case.
+
+Repeating read-only tool calls across runs: `--cache <dir> [--cache-ttl <s>] [--no-cache]` (or `CODEMODE_CACHE_DIR`) reuses results from tools whose upstream declares `readOnlyHint: true`, never from mutating tools, and reports `stats.cache: { hits, misses }` in the envelope.
+
 > **Tip (invariant prompt caching):** Pass `--catalog-limit 0` (or `CODEMODE_CATALOG_LIMIT=0`) in `--serve-mcp` when you want a static ~650-token (~640–670 tok) `tools/list` schema that never changes between turns and spawns zero upstreams until first use — ideal for prompt caching and catalogs of ~10+ tools.
 >
 > **Do not declare the same upstream twice** (once at the host level and once inside `upstreams.json`): you will duplicate its tools, prompt tokens, and spawned processes.
