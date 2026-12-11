@@ -13,3 +13,4 @@ respuesta-gemini-*.txt
 ultima_respuesta_gemini.txt
 DIFF-PARA-AUDITAR.TXT
 enviar-a-gemi*.md
+dist/

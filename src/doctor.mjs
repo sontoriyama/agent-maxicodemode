@@ -1,7 +1,7 @@
 // Local environment diagnostics (--doctor) and explicit skill installation (--install-skill).
 // Zero external dependencies, strictly local and fast (<50ms work + Node startup): never spawns MCP upstreams.
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, constants as fsConstants, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,10 +75,17 @@ export function getEntrypointInfo() {
   };
 }
 
+export const SKILLS_UNAVAILABLE_MESSAGE = 'skills are only available in the npm package; install with npm i -g @sontoriyama/mcp-code-mode';
+
+export function skillsBundled() {
+  return existsSync(SKILL_FILES.default);
+}
+
 export function renderSkill(target = 'default') {
   if (!Object.hasOwn(SKILL_FILES, target)) {
     throw new Error(`unknown skill target: ${target} (supported: ${Object.keys(SKILL_FILES).join(', ')})`);
   }
+  if (!skillsBundled()) throw new Error(SKILLS_UNAVAILABLE_MESSAGE);
   return readFileSync(SKILL_FILES[target], 'utf8');
 }
 
@@ -426,7 +433,8 @@ export function runDoctor({
 
   let skills = [];
   let skillsOk = true;
-  if (skillsPolicy !== 'off') {
+  const skillsUnavailable = !skillsBundled();
+  if (skillsPolicy !== 'off' && !skillsUnavailable) {
     let matchedKnown = false;
     const rawSkills = KNOWN_SKILL_LOCATIONS.map(({ target, relPath }) => {
       const fullPath = resolve(join(homeDir, relPath));
@@ -493,6 +501,7 @@ export function runDoctor({
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
     skillsPolicy,
     skills,
+    ...(skillsUnavailable ? { skillsNote: SKILLS_UNAVAILABLE_MESSAGE } : {}),
   };
 }
 

@@ -2,7 +2,7 @@
 // Supports dual-era negotiation (modern server/discover + legacy initialize),
 // Mcp-Session-Id tracking, SSE response parsing, AbortSignal cancellation,
 // paginated tools/list, and clean DELETE/abort shutdown.
-import { createRequire } from 'node:module';
+import { PKG_NAME, VERSION } from './version.mjs';
 import { mergeSignals, ToolCallError } from './core.mjs';
 
 const DEFAULT_TIMEOUT_MS = 60000;
@@ -18,7 +18,7 @@ const LEGACY_PROTOCOL_VERSION = '2025-11-25';
 const LEGACY_FALLBACK_VERSIONS = [LEGACY_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05'];
 const MODERN_PROBE_TIMEOUT_MS = 3000;
 
-const PKG = createRequire(import.meta.url)('../package.json');
+const PKG = { name: PKG_NAME, version: VERSION };
 const CLIENT_INFO = Object.freeze({ name: PKG.name, version: PKG.version });
 
 function isModernVersion(version) {

@@ -106,7 +106,10 @@ function schemaListTools() {
   };
 }
 
-export async function runMcpServer({
+
+// Transport-agnostic JSON-RPC dispatcher shared by stdio and HTTP. It never writes anywhere:
+// handleLine/handleMessage resolve to the response payload (or undefined for notifications).
+export function createDispatcher({
   version,
   registry,
   mcpBridge = null,
@@ -117,81 +120,9 @@ export async function runMcpServer({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
+  sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, tokensSaved: 0 },
+  stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
-  // stdout is the JSON-RPC transport. A finished or aborted program can still
-  // fire timers or floating promises, and those writes must never reach the
-  // transport. Divert process.stdout.write to stderr for the whole server
-  // lifetime; during a run the executor replaces the same property to capture
-  // into that run's logs and restores this diverter afterwards. The transport
-  // itself uses the raw writer captured at import time, so it is unaffected.
-  const stderrWrite = process.stderr.write.bind(process.stderr);
-  const savedStdoutWrite = process.stdout.write;
-  process.stdout.write = (chunk, encoding, callback) => {
-    if (typeof encoding === 'function') {
-      stderrWrite(chunk, encoding);
-    } else if (encoding !== undefined) {
-      stderrWrite(chunk, encoding, callback);
-    } else {
-      stderrWrite(chunk, callback);
-    }
-    return true;
-  };
-  // Also divert console stdout methods to stderr for runtimes (e.g. Bun) where
-  // console.* writes directly to fd 1 bypassing process.stdout.write.
-  const stderrLog = console.error.bind(console);
-  const divertedMethods = [
-    'log',
-    'info',
-    'debug',
-    'dir',
-    'trace',
-    'table',
-    'assert',
-    'count',
-    'countReset',
-    'group',
-    'groupCollapsed',
-    'dirxml',
-    'write',
-  ];
-  const savedConsoleMethods = new Map();
-  for (const method of divertedMethods) {
-    if (typeof console[method] === 'function') {
-      savedConsoleMethods.set(method, console[method]);
-    }
-  }
-  const restoreStdio = () => {
-    process.stdout.write = savedStdoutWrite;
-    for (const [method, fn] of savedConsoleMethods.entries()) {
-      console[method] = fn;
-    }
-  };
-  console.log = (...parts) => stderrLog(...parts);
-  console.info = (...parts) => stderrLog(...parts);
-  console.debug = (...parts) => stderrLog(...parts);
-  console.dir = (obj, opts) => stderrLog(
-    inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }),
-  );
-  console.trace = (...parts) => {
-    const stack = new Error().stack?.replace(/^Error\b/, 'Trace') ?? '';
-    const label = parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ');
-    stderrLog(label && stack ? `${label}\n${stack}` : (label || stack));
-  };
-  console.assert = (condition, ...parts) => {
-    if (condition) return;
-    const msg = parts.length > 0
-      ? `Assertion failed: ${parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ')}`
-      : 'Assertion failed';
-    stderrLog(msg);
-  };
-  for (const method of ['table', 'count', 'countReset', 'group', 'groupCollapsed', 'dirxml', 'write']) {
-    if (savedConsoleMethods.has(method)) {
-      console[method] = (...parts) => {
-        if (parts.length > 0) stderrLog(...parts);
-      };
-    }
-  }
-
   const isAllowed = makeAllowMatcher(allowTools);
   const spill = createSpillHelper(outDir);
   const aliasTools = new Map();
@@ -203,25 +134,10 @@ export async function runMcpServer({
   const cancelledEarly = new Set();
   let catalogInFlight = null;
   let legacyInitialized = false;
-  let shuttingDown = false;
   let queueTail = Promise.resolve();
-  let writeChain = Promise.resolve();
-  let readline = null;
-  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, tokensSaved: 0 };
 
-  function send(payload) {
-    if (shuttingDown) return writeChain;
-    const line = `${JSON.stringify(payload)}\n`;
-    writeChain = writeChain
-      .then(() => new Promise((resolveWrite) => {
-        rawStdoutWrite(line, () => resolveWrite());
-      }))
-      .catch(() => {});
-    return writeChain;
-  }
-
-  const ok = (id, result) => send({ jsonrpc: '2.0', id, result });
-  const fail = (id, code, message, data) => send({
+  const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
+  const fail = (id, code, message, data) => ({
     jsonrpc: '2.0',
     id,
     error: { code, message, ...(data !== undefined ? { data } : {}) },
@@ -262,7 +178,7 @@ export async function runMcpServer({
     };
   }
 
-  // Returns null when the request is acceptable, or an error tuple.
+  // Returns null when the request is acceptable, or the JSON-RPC error payload to send.
   // Deliberately synchronous: tools/call must reach its AbortController
   // registration before the event loop can deliver a cancellation for it.
   function rejectEra(id, params) {
@@ -270,21 +186,18 @@ export async function runMcpServer({
     if (hasMeta) {
       const meta = parseModernMeta(params);
       if (!meta) {
-        fail(id, -32602, 'Invalid params: params._meta requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities');
-        return true;
+        return fail(id, -32602, 'Invalid params: params._meta requires io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities');
       }
       if (meta.protocolVersion !== MODERN_VERSION) {
-        fail(id, -32022, 'Unsupported protocol version', {
+        return fail(id, -32022, 'Unsupported protocol version', {
           supported: [MODERN_VERSION],
           requested: meta.protocolVersion,
         });
-        return true;
       }
-      return false;
+      return null;
     }
-    if (legacyInitialized) return false;
-    fail(id, -32602, 'Invalid params: missing params._meta (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities) or a prior initialize handshake');
-    return true;
+    if (legacyInitialized) return null;
+    return fail(id, -32602, 'Invalid params: missing params._meta (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities) or a prior initialize handshake');
   }
 
   function discoverResult() {
@@ -732,7 +645,7 @@ export async function runMcpServer({
     cancelledEarly.add(requestId);
   }
 
-  async function dispatch(line) {
+  async function handleLine(line) {
     if (line.length > MAX_LINE_CHARS) {
       return fail(null, -32600, 'Request too large');
     }
@@ -742,6 +655,11 @@ export async function runMcpServer({
     } catch {
       return fail(null, -32700, 'Parse error');
     }
+    return handleMessage(msg);
+  }
+
+  // One JSON-RPC message in, the response payload out (undefined for notifications).
+  async function handleMessage(msg) {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return fail(msg?.id ?? null, -32600, 'Invalid Request');
     }
@@ -761,19 +679,31 @@ export async function runMcpServer({
           legacyInitialized = true;
           return ok(id, initializeResult(params));
         case 'ping':
-          if (rejectEra(id, params)) return undefined;
+        {
+            const rejected = rejectEra(id, params);
+            if (rejected) return rejected;
+          }
           return ok(id, { resultType: 'complete' });
         case 'server/discover': {
           // Discovery may precede knowing the server's supported protocolVersion,
           // so params._meta is optional here; when supplied, validate it normally.
-          if (params._meta !== undefined && rejectEra(id, params)) return undefined;
+          if (params._meta !== undefined) {
+            const rejected = rejectEra(id, params);
+            if (rejected) return rejected;
+          }
           return ok(id, discoverResult());
         }
         case 'tools/list':
-          if (rejectEra(id, params)) return undefined;
+        {
+            const rejected = rejectEra(id, params);
+            if (rejected) return rejected;
+          }
           return ok(id, { resultType: 'complete', tools: await wireTools() });
         case 'tools/call':
-          if (rejectEra(id, params)) return undefined;
+        {
+            const rejected = rejectEra(id, params);
+            if (rejected) return rejected;
+          }
           return handleToolCall(id, params);
         default:
           return fail(id, -32601, `Method not found: ${msg.method}`);
@@ -781,6 +711,136 @@ export async function runMcpServer({
     } catch (e) {
       return fail(id, -32603, `Internal error: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+
+  function abortAll(reason = 'server shutting down') {
+    for (const controller of inflight.values()) {
+      try { controller.abort(new Error(reason)); } catch {}
+    }
+  }
+
+  return {
+    handleLine,
+    handleMessage,
+    abortAll,
+    cancel: cancelRequest,
+    get initialized() { return legacyInitialized; },
+  };
+}
+
+// stdout is the JSON-RPC transport for stdio. A finished or aborted program can still
+// fire timers or floating promises, and those writes must never reach the
+// transport. Divert process.stdout.write to stderr for the whole server
+// lifetime; during a run the executor replaces the same property to capture
+// into that run's logs and restores this diverter afterwards. The transport
+// itself uses the raw writer captured at import time, so it is unaffected.
+// Returns a restore function.
+export function guardStdout() {
+  const stderrWrite = process.stderr.write.bind(process.stderr);
+  const savedStdoutWrite = process.stdout.write;
+  process.stdout.write = (chunk, encoding, callback) => {
+    if (typeof encoding === 'function') {
+      stderrWrite(chunk, encoding);
+    } else if (encoding !== undefined) {
+      stderrWrite(chunk, encoding, callback);
+    } else {
+      stderrWrite(chunk, callback);
+    }
+    return true;
+  };
+  // Also divert console stdout methods to stderr for runtimes (e.g. Bun) where
+  // console.* writes directly to fd 1 bypassing process.stdout.write.
+  const stderrLog = console.error.bind(console);
+  const divertedMethods = [
+    'log',
+    'info',
+    'debug',
+    'dir',
+    'trace',
+    'table',
+    'assert',
+    'count',
+    'countReset',
+    'group',
+    'groupCollapsed',
+    'dirxml',
+    'write',
+  ];
+  const savedConsoleMethods = new Map();
+  for (const method of divertedMethods) {
+    if (typeof console[method] === 'function') {
+      savedConsoleMethods.set(method, console[method]);
+    }
+  }
+  const restoreStdio = () => {
+    process.stdout.write = savedStdoutWrite;
+    for (const [method, fn] of savedConsoleMethods.entries()) {
+      console[method] = fn;
+    }
+  };
+  console.log = (...parts) => stderrLog(...parts);
+  console.info = (...parts) => stderrLog(...parts);
+  console.debug = (...parts) => stderrLog(...parts);
+  console.dir = (obj, opts) => stderrLog(
+    inspect(obj, { depth: 4, breakLength: Infinity, ...(opts && typeof opts === 'object' ? opts : {}) }),
+  );
+  console.trace = (...parts) => {
+    const stack = new Error().stack?.replace(/^Error\b/, 'Trace') ?? '';
+    const label = parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ');
+    stderrLog(label && stack ? `${label}\n${stack}` : (label || stack));
+  };
+  console.assert = (condition, ...parts) => {
+    if (condition) return;
+    const msg = parts.length > 0
+      ? `Assertion failed: ${parts.map((p) => (typeof p === 'string' ? p : inspect(p, { depth: 4, breakLength: Infinity }))).join(' ')}`
+      : 'Assertion failed';
+    stderrLog(msg);
+  };
+  for (const method of ['table', 'count', 'countReset', 'group', 'groupCollapsed', 'dirxml', 'write']) {
+    if (savedConsoleMethods.has(method)) {
+      console[method] = (...parts) => {
+        if (parts.length > 0) stderrLog(...parts);
+      };
+    }
+  }
+  return restoreStdio;
+}
+
+export async function runMcpServer({
+  version,
+  registry,
+  mcpBridge = null,
+  outDir = resolveOutDirConfig(),
+  alwaysSpill = false,
+  includeStack = parseIncludeStackEnv(),
+  allowTools = null,
+  timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
+  catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
+  spillIndex = false,
+}) {
+  const stderrWrite = process.stderr.write.bind(process.stderr);
+  const restoreStdio = guardStdout();
+  const dispatcher = createDispatcher({
+    version, registry, mcpBridge, outDir, alwaysSpill, includeStack, allowTools, timeoutMs, catalogLimit, spillIndex, stderrWrite,
+  });
+  let shuttingDown = false;
+  let writeChain = Promise.resolve();
+  let readline = null;
+
+  function send(payload) {
+    if (shuttingDown) return writeChain;
+    const line = `${JSON.stringify(payload)}\n`;
+    writeChain = writeChain
+      .then(() => new Promise((resolveWrite) => {
+        rawStdoutWrite(line, () => resolveWrite());
+      }))
+      .catch(() => {});
+    return writeChain;
+  }
+
+  async function dispatch(line) {
+    const payload = await dispatcher.handleLine(line);
+    if (payload !== undefined) await send(payload);
   }
 
   const pendingDispatches = new Set();
@@ -812,9 +872,7 @@ export async function runMcpServer({
     if (shuttingDown) return;
     shuttingDown = true;
     try { readline?.close(); } catch {}
-    for (const controller of inflight.values()) {
-      try { controller.abort(new Error('server shutting down')); } catch {}
-    }
+    dispatcher.abortAll('server shutting down');
     if (flushTimeoutMs > 0) {
       try { await flushWritesBounded(flushTimeoutMs); } catch {}
     }

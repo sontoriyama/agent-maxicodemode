@@ -4,7 +4,7 @@
 // Windows .cmd/.bat handling, and process-tree clean shutdown.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { PKG_NAME, VERSION } from './version.mjs';
 import { delimiter, extname, join, resolve } from 'node:path';
 import { ToolCallError } from './core.mjs';
 import { McpHttpClient, validateHttpUrl } from './mcp-http-client.mjs';
@@ -30,7 +30,7 @@ const LEGACY_FALLBACK_VERSIONS = [LEGACY_PROTOCOL_VERSION, '2025-06-18', '2025-0
 const MODERN_PROBE_TIMEOUT_MS = 2000;
 const RECYCLE_AFTER_TIMEOUTS = 2;
 
-const PKG = createRequire(import.meta.url)('../package.json');
+const PKG = { name: PKG_NAME, version: VERSION };
 const CLIENT_INFO = Object.freeze({ name: PKG.name, version: PKG.version });
 
 function isModernVersion(version) {

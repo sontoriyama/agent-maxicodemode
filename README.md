@@ -128,6 +128,24 @@ See **[`docs/recipes.md`](./docs/recipes.md)** for **Windsurf**, **Codex CLI**, 
 >
 > **Do not declare the same upstream twice** (once at the host level and once inside `upstreams.json`): you will duplicate its tools, prompt tokens, and spawned processes.
 
+### Streamable HTTP (`--serve-mcp --http`)
+
+Same server, same tools, over HTTP for remote or hosted agents:
+
+```bash
+mcp-code-mode --serve-mcp --http --port 8787 --mcp-config /absolute/path/to/upstreams.json
+# [codemode] http listening on http://127.0.0.1:8787/mcp
+
+curl -s http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' -i
+```
+
+`POST /mcp` takes one JSON-RPC message (stateless 2026-07-28 requests need no session; legacy `initialize` returns `Mcp-Session-Id`, which later calls must send; `DELETE /mcp` closes it). JSON-RPC errors come back in-band with HTTP 200; notifications get `202`; bodies over 1 MB get `413`. It binds `127.0.0.1` by default and refuses other addresses unless you pass `--allow-remote`. **There is no authentication: put it behind a reverse proxy with auth if you bind beyond loopback.**
+
+### Standalone binary
+
+`node scripts/build-binary.mjs` (needs [Bun](https://bun.sh)) produces `dist/mcp-code-mode[.exe]`, which runs without Node. `--version`, `-e`, `--serve-mcp`, `--serve-mcp --http` and `--doctor` work as in the npm package; `--print-skill` / `--install-skill` require the npm package and say so. Upstream CLIs (`gh`, `engram`, `moli`, `obscura`) are still looked up in PATH.
+
 ### Explicit Limitations & Security Model
 
 - **Not a sandbox:** Scripts execute with normal host Node.js privileges (`execTool` and `execJson` are in scope). Argument/manifest validation and `--allow-tools` prevent accidental flag injection and unapproved tool calls, not hostile code. Designed for read/filter/batch orchestration; keep writes and external side effects in explicit, visible tool calls.

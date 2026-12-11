@@ -11,7 +11,9 @@ import { basename, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DEFAULT_CATALOG_LIMIT_CHARS, MAX_CATALOG_LIMIT_CHARS, parseCatalogTimeoutMs, runMcpServer } from './mcp-server.mjs';
 import { mergeSignals } from './core.mjs';
-import { installSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
+import { VERSION } from './version.mjs';
+import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
+import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
@@ -54,7 +56,7 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 export const DEFAULT_MCP_TIMEOUT_MS = 120000;
 const LIST_TOOLS_NARROW_HINT_THRESHOLD = 20;
 
-export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+export { VERSION };
 
 export function parseQuietEnv(raw = process.env.CODEMODE_QUIET) {
   if (raw === undefined || raw === null) return false;
@@ -92,6 +94,13 @@ export function parseCatalogLimit(raw, source = '--catalog-limit') {
   return n;
 }
 
+function parsePortFlag(raw) {
+  const s = String(raw).trim();
+  const n = Number(s);
+  if (!/^\d+$/.test(s) || n > 65535) throw new Error('--port requires an integer 0-65535');
+  return n;
+}
+
 export function parseCliArgs(argv, env = process.env) {
   const hasEnvPlugins = env.CODEMODE_PLUGINS !== undefined && env.CODEMODE_PLUGINS !== null;
   const rawEnvCatalogLimit = env.CODEMODE_CATALOG_LIMIT;
@@ -109,6 +118,10 @@ export function parseCliArgs(argv, env = process.env) {
     alwaysSpill: false,
     spillDir: null,
     spillIndex: false,
+    http: false,
+    httpHost: null,
+    httpPort: null,
+    allowRemote: false,
     includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
     skillTarget: 'default',
@@ -195,6 +208,21 @@ export function parseCliArgs(argv, env = process.env) {
       opts.validate = true;
     } else if (arg === '--serve-mcp') {
       opts.mode = 'serve-mcp';
+    } else if (arg === '--http') {
+      opts.http = true;
+      opts.mode = 'serve-mcp';
+    } else if (arg === '--host') {
+      if (i + 1 >= argv.length) throw new Error('--host requires an address');
+      opts.httpHost = argv[++i];
+    } else if (arg.startsWith('--host=')) {
+      opts.httpHost = arg.slice('--host='.length);
+    } else if (arg === '--port') {
+      if (i + 1 >= argv.length) throw new Error('--port requires an integer 0-65535');
+      opts.httpPort = parsePortFlag(argv[++i]);
+    } else if (arg.startsWith('--port=')) {
+      opts.httpPort = parsePortFlag(arg.slice('--port='.length));
+    } else if (arg === '--allow-remote') {
+      opts.allowRemote = true;
     } else if (arg === '--allow-tools') {
       if (i + 1 >= argv.length) throw new Error('--allow-tools requires a comma-separated list');
       opts.allowTools = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
@@ -328,7 +356,13 @@ export function parseCliArgs(argv, env = process.env) {
     return opts;
   }
 
+  if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
+    throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http)');
+  }
   if (opts.mode === 'serve-mcp') {
+    if (!opts.http && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
+      throw new Error('--host / --port / --allow-remote require --http');
+    }
     if (opts.validate) {
       throw new Error('--validate / --dry-run cannot be combined with --serve-mcp');
     }
@@ -423,6 +457,8 @@ function usageText() {
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
+    '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
+    '      Streamable HTTP at POST /mcp (default 127.0.0.1:8787). No authentication: put a reverse proxy with auth in front if you bind beyond loopback.',
     '  mcp-code-mode --version|-v',
     '  mcp-code-mode --help|-h',
     '',
@@ -503,7 +539,7 @@ async function main() {
   }
 
   if (opts.mode === 'print-skill') {
-    process.stdout.write(readFileSync(SKILL_FILES[opts.skillTarget], 'utf8'));
+    process.stdout.write(renderSkill(opts.skillTarget));
     return;
   }
 
@@ -608,6 +644,43 @@ async function main() {
     await mcpBridge?.closeAll();
     console.error(`[codemode] registry-init-failed: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(EXIT_CODES.USAGE_ERROR);
+  }
+
+  if (opts.mode === 'serve-mcp' && opts.http) {
+    let handle;
+    try {
+      handle = await startHttpServer({
+        host: opts.httpHost ?? DEFAULT_HTTP_HOST,
+        port: opts.httpPort ?? DEFAULT_HTTP_PORT,
+        allowRemote: opts.allowRemote,
+        version: VERSION,
+        registry,
+        mcpBridge,
+        outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
+        alwaysSpill: opts.alwaysSpill,
+        includeStack: opts.includeStack,
+        allowTools: opts.allowTools,
+        timeoutMs: opts.timeoutMs,
+        catalogLimit: opts.catalogLimit,
+        spillIndex: opts.spillIndex,
+      });
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      try { await mcpBridge?.closeAll(); } catch {}
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
+    let stopping = false;
+    const stop = async () => {
+      if (stopping) return;
+      stopping = true;
+      try { await handle.close(); } catch {}
+      try { await mcpBridge?.closeAll(); } catch {}
+      process.exit(0);
+    };
+    process.on('SIGINT', () => { void stop(); });
+    process.on('SIGTERM', () => { void stop(); });
+    await new Promise(() => {});
+    return;
   }
 
   if (opts.mode === 'serve-mcp') {
