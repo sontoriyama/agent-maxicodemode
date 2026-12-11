@@ -107,5 +107,8 @@ test('binary: --serve-mcp answers initialize, tools/list and run_code against th
 });
 
 test('binary: cleanup', { skip: !hasBun }, () => {
-  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  // Windows keeps the freshly compiled .exe locked for a moment after the server smoke,
+  // so give the retry loop a real window instead of a token one. The removal still has to
+  // succeed: if it does not, this test fails.
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
 });
