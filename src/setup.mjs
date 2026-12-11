@@ -1,0 +1,483 @@
+// MCP entry installation (--setup): write the server entry into each known agent's config file.
+//
+// Zero dependencies, strictly local, never spawns anything, and never touches a file it cannot
+// parse or a definition it did not write. Only its own `codemode` entry is created or updated:
+// foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
+// preserved, and an existing entry that differs is a conflict unless --force is passed.
+import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter as pathSeparator, dirname, join } from 'node:path';
+
+export const SERVER_NAME = 'codemode';
+export const DEFAULT_COMMAND = 'mcp-code-mode';
+export const DEFAULT_ARGS = Object.freeze(['--serve-mcp']);
+
+function target(id, label, parts, form, extra = {}) {
+  return Object.freeze({ id, label, relPath: join(...parts), form, ...extra });
+}
+
+// Ordered by how likely a user has it installed; `detect` is the directory whose presence means
+// "this agent exists on this machine" (`.claude.json` also counts, it is the file itself).
+export const KNOWN_MCP_TARGETS = Object.freeze([
+  target('claude', 'Claude Code', ['.claude.json'], 'json', { detect: ['.claude'] }),
+  target('codex', 'Codex CLI', ['.codex', 'config.toml'], 'toml', { detect: ['.codex'] }),
+  target('cursor', 'Cursor', ['.cursor', 'mcp.json'], 'json', { detect: ['.cursor'] }),
+  target('gemini', 'Gemini CLI / Antigravity', ['.gemini', 'settings.json'], 'json', { detect: ['.gemini'] }),
+  target('pi', 'Pi', ['.pi', 'agent', 'mcp.json'], 'json', { detect: ['.pi'] }),
+  target('opencode', 'opencode', ['.config', 'opencode', 'opencode.jsonc'], 'jsonc', {
+    detect: [join('.config', 'opencode')],
+    unsupported: 'opencode.jsonc may contain comments, and rewriting it would drop them; add the entry by hand',
+  }),
+]);
+
+const TARGET_BY_ID = new Map(KNOWN_MCP_TARGETS.map((t) => [t.id, t]));
+
+export function buildServerEntry({ command = DEFAULT_COMMAND, args = DEFAULT_ARGS } = {}) {
+  return { command, args: [...args] };
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function readText(filePath) {
+  try {
+    return readFileSync(filePath, 'utf8');
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function writeAtomic(filePath, text, mode) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = join(dir, `.mcp-setup.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, text, { encoding: 'utf8', flag: 'wx', mode });
+    renameSync(tmpPath, filePath);
+  } catch (e) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw e;
+  }
+}
+
+function commit({ filePath, next, previous }) {
+  let backup = null;
+  let mode = 0o644;
+  if (previous !== null) {
+    mode = statSync(filePath).mode & 0o777;
+    backup = `${filePath}.bak-${stamp()}`;
+    copyFileSync(filePath, backup);
+  }
+  writeAtomic(filePath, next, mode);
+  return backup;
+}
+
+function detectIndent(text) {
+  const match = /^([\t ]+)"/m.exec(text);
+  return match ? match[1] : '  ';
+}
+
+function sameJson(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// An MCP entry that points at a missing binary is a lie, so --setup checks the command first.
+// Absolute paths must exist; bare names are looked up on PATH (with PATHEXT on Windows).
+export function commandResolves(command, env = process.env) {
+  if (!command) return false;
+  if (command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command)) {
+    return existsSync(command);
+  }
+  const pathVar = env.PATH ?? env.Path ?? '';
+  const exts = process.platform === 'win32'
+    ? ['', ...(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')].filter(Boolean)
+    : [''];
+  for (const dir of String(pathVar).split(pathSeparator).filter(Boolean)) {
+    for (const ext of exts) {
+      try {
+        if (existsSync(join(dir, `${command}${ext}`))) return true;
+      } catch {
+        // An unreadable PATH entry is simply not a match.
+      }
+    }
+  }
+  return false;
+}
+
+function setupJsonTarget({ spec, filePath, text, entry, serverName, force, dryRun }) {
+  let root;
+  if (text === null) {
+    root = {};
+  } else {
+    try {
+      root = JSON.parse(text);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'unparseable',
+        target: spec.id,
+        label: spec.label,
+        path: filePath,
+        message: `refusing to modify ${filePath}: not valid JSON (${e instanceof Error ? e.message : String(e)})`,
+      };
+    }
+    if (!isPlainObject(root)) {
+      return {
+        ok: false,
+        status: 'unparseable',
+        target: spec.id,
+        label: spec.label,
+        path: filePath,
+        message: `refusing to modify ${filePath}: the document root is not a JSON object`,
+      };
+    }
+    if (root.mcpServers !== undefined && !isPlainObject(root.mcpServers)) {
+      return {
+        ok: false,
+        status: 'unparseable',
+        target: spec.id,
+        label: spec.label,
+        path: filePath,
+        message: `refusing to modify ${filePath}: mcpServers is not an object`,
+      };
+    }
+  }
+
+  const servers = isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  const before = Object.hasOwn(servers, serverName) ? servers[serverName] : undefined;
+  const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
+
+  if (before !== undefined && sameJson(before, entry)) {
+    return { ok: true, status: 'up-to-date', written: false, ...base };
+  }
+
+  const conflict = before !== undefined && !force;
+  const nextRoot = { ...root, mcpServers: { ...servers, [serverName]: entry } };
+  const eol = text !== null && text.includes('\r\n') ? '\r\n' : '\n';
+  let serialized = JSON.stringify(nextRoot, null, text === null ? '  ' : detectIndent(text));
+  if (eol === '\r\n') serialized = serialized.replace(/\n/g, '\r\n');
+  serialized += eol;
+
+  // Verify before writing: the output parses back to exactly the intended object, and every
+  // foreign key and foreign server still holds the value it had.
+  const verifyFailed = (why) => ({
+    ok: false,
+    status: 'verify-failed',
+    ...base,
+    message: `refusing to write ${filePath}: ${why}`,
+  });
+  let verify;
+  try {
+    verify = JSON.parse(serialized);
+  } catch {
+    return verifyFailed('the serialized config does not parse back as JSON');
+  }
+  if (!sameJson(verify, nextRoot)) return verifyFailed('the serialized config is not the object it should be');
+  for (const key of Object.keys(root)) {
+    if (key === 'mcpServers') continue;
+    if (!sameJson(verify[key], root[key])) return verifyFailed(`top-level key "${key}" would change`);
+  }
+  for (const key of Object.keys(servers)) {
+    if (key === serverName) continue;
+    if (!sameJson(verify.mcpServers[key], servers[key])) return verifyFailed(`server "${key}" would change`);
+  }
+
+  if (conflict) {
+    return {
+      ok: false,
+      status: 'conflict',
+      written: false,
+      ...base,
+      message: `an existing "${serverName}" entry in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+      fix: `mcp-code-mode --setup --agents ${spec.id} --force`,
+    };
+  }
+
+  const status = before !== undefined ? 'updated' : (text === null ? 'created' : 'added');
+  const preview = {
+    bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
+    bytesAfter: Buffer.byteLength(serialized, 'utf8'),
+  };
+  if (dryRun) {
+    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+  }
+  let backup;
+  try {
+    backup = commit({ filePath, next: serialized, previous: text });
+  } catch (e) {
+    return {
+      ok: false,
+      status: 'error',
+      written: false,
+      ...base,
+      message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+}
+
+function tomlString(value) {
+  return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function tableHeaderRegExp(serverName) {
+  return new RegExp(`^\\[mcp_servers\\.${escapeRegExp(serverName)}\\]\\s*$`, 'm');
+}
+
+// Removes our own `[mcp_servers.<name>]` table, so the rest of a file can be compared before and
+// after an edit: if anything else moved, the write is refused.
+function removeOwnTable(text, serverName) {
+  const header = tableHeaderRegExp(serverName).exec(text);
+  if (!header) return text;
+  const start = header.index;
+  const afterHeader = start + header[0].length;
+  const rel = text.slice(afterHeader).search(/^\[/m);
+  const end = rel === -1 ? text.length : afterHeader + rel;
+  return text.slice(0, start) + text.slice(end);
+}
+
+function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRun }) {
+  const base = { target: spec.id, label: spec.label, path: filePath, serverName, entry };
+  const src = text ?? '';
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const block = [
+    `[mcp_servers.${serverName}]`,
+    `command = ${tomlString(entry.command)}`,
+    `args = [${entry.args.map(tomlString).join(', ')}]`,
+  ].join(eol) + eol;
+
+  const dotted = new RegExp(`^\\s*mcp_servers\\.${escapeRegExp(serverName)}\\.`, 'm');
+  if (dotted.test(src)) {
+    return {
+      ok: false,
+      status: 'conflict',
+      written: false,
+      ...base,
+      message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
+    };
+  }
+
+  const header = tableHeaderRegExp(serverName).exec(src);
+  let next;
+  let status;
+  if (!header) {
+    // Keep a blank line between the previous table and ours: TOML does not need it, readers do.
+    const lead = src === '' ? '' : (src.endsWith('\n') ? eol : eol + eol);
+    next = src + lead + block;
+    status = text === null ? 'created' : 'added';
+  } else {
+    const afterHeader = header.index + header[0].length;
+    const rel = src.slice(afterHeader).search(/^\[/m);
+    const end = rel === -1 ? src.length : afterHeader + rel;
+    const current = src.slice(header.index, end);
+    if (current.trim() === block.trim()) {
+      return { ok: true, status: 'up-to-date', written: false, ...base };
+    }
+    if (!force) {
+      return {
+        ok: false,
+        status: 'conflict',
+        written: false,
+        ...base,
+        message: `an existing [mcp_servers.${serverName}] table in ${filePath} differs from the packaged one; re-run with --force to replace it`,
+        fix: `mcp-code-mode --setup --agents ${spec.id} --force`,
+      };
+    }
+    next = src.slice(0, header.index) + block + src.slice(end);
+    status = 'updated';
+  }
+
+  // Verify: outside our table, the file must be byte-identical to what it was. Appending at the
+  // end also adds one blank separator line, so trailing blank lines are the only normalisation.
+  const squashEnd = (value) => value.replace(/(\r?\n[ \t]*)+$/, '\n');
+  if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(removeOwnTable(src, serverName))) {
+    return {
+      ok: false,
+      status: 'verify-failed',
+      ...base,
+      message: `refusing to write ${filePath}: the edit would change lines outside the [mcp_servers.${serverName}] table`,
+    };
+  }
+
+  const preview = {
+    bytesBefore: text === null ? 0 : Buffer.byteLength(text, 'utf8'),
+    bytesAfter: Buffer.byteLength(next, 'utf8'),
+  };
+  if (dryRun) {
+    return { ok: true, status, written: false, dryRun: true, preview, ...base };
+  }
+  let backup;
+  try {
+    backup = commit({ filePath, next, previous: text });
+  } catch (e) {
+    return {
+      ok: false,
+      status: 'error',
+      written: false,
+      ...base,
+      message: `could not write ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+  return { ok: true, status, written: true, preview, ...(backup ? { backup } : {}), ...base };
+}
+
+export function targetPath(target, homeDir = homedir()) {
+  return join(homeDir, target.relPath);
+}
+
+export function detectedTargets(homeDir = homedir()) {
+  return KNOWN_MCP_TARGETS.filter((t) => {
+    if (existsSync(targetPath(t, homeDir))) return true;
+    return (t.detect ?? []).some((rel) => existsSync(join(homeDir, rel)));
+  });
+}
+
+export function resolveSetupTargets({ agents = null, homeDir = homedir() } = {}) {
+  if (agents === null || agents === undefined || agents.length === 0) {
+    return { targets: detectedTargets(homeDir), detected: true };
+  }
+  const list = Array.isArray(agents) ? agents : String(agents).split(',');
+  const ids = list.map((a) => String(a).trim()).filter(Boolean);
+  if (ids.length === 1 && ids[0] === 'all') {
+    return { targets: [...KNOWN_MCP_TARGETS], detected: false };
+  }
+  const unknown = ids.filter((id) => !TARGET_BY_ID.has(id));
+  if (unknown.length > 0) {
+    throw new Error(`unknown --agents value: ${unknown.join(', ')} (supported: all, ${KNOWN_MCP_TARGETS.map((t) => t.id).join(', ')})`);
+  }
+  return { targets: ids.map((id) => TARGET_BY_ID.get(id)), detected: false };
+}
+
+export function setupMcpEntries({
+  agents = null,
+  homeDir = homedir(),
+  serverName = SERVER_NAME,
+  command = DEFAULT_COMMAND,
+  args = DEFAULT_ARGS,
+  force = false,
+  dryRun = false,
+} = {}) {
+  const { targets, detected } = resolveSetupTargets({ agents, homeDir });
+  const entry = buildServerEntry({ command, args });
+  const commandResolved = commandResolves(command);
+  const header = {
+    serverName,
+    entry,
+    dryRun,
+    detected,
+    commandResolved,
+  };
+  if (!commandResolved && !force) {
+    const message = `command "${command}" does not resolve on PATH; nothing was written. Install it (npm i -g @sontoriyama/mcp-code-mode) or pass an absolute path, and use --force to write the entry anyway.`;
+    return {
+      ok: false,
+      ...header,
+      message,
+      results: targets.map((spec) => ({
+        ok: false,
+        status: spec.unsupported ? 'unsupported' : 'command-not-found',
+        written: false,
+        target: spec.id,
+        label: spec.label,
+        path: targetPath(spec, homeDir),
+        ...(spec.unsupported ? { message: spec.unsupported } : {}),
+      })),
+    };
+  }
+  const results = targets.map((spec) => {
+    const filePath = targetPath(spec, homeDir);
+    if (spec.unsupported) {
+      return {
+        ok: false,
+        status: 'unsupported',
+        written: false,
+        target: spec.id,
+        label: spec.label,
+        path: filePath,
+        message: spec.unsupported,
+      };
+    }
+    let text;
+    try {
+      text = readText(filePath);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 'unreadable',
+        written: false,
+        target: spec.id,
+        label: spec.label,
+        path: filePath,
+        message: `could not read ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+    const common = { spec, filePath, text, entry, serverName, force, dryRun };
+    return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
+  });
+  return {
+    ok: results.every((r) => r.ok),
+    ...header,
+    ...(results.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
+    results,
+  };
+}
+
+// Read-only probe used by --doctor: says what the entry looks like without writing anything.
+export function describeMcpEntry({
+  targetId,
+  homeDir = homedir(),
+  serverName = SERVER_NAME,
+  command = DEFAULT_COMMAND,
+  args = DEFAULT_ARGS,
+} = {}) {
+  const spec = TARGET_BY_ID.get(targetId);
+  const entry = buildServerEntry({ command, args });
+  if (!spec) throw new Error(`unknown agent: ${targetId}`);
+  const filePath = targetPath(spec, homeDir);
+  const base = { id: spec.id, label: spec.label, path: filePath };
+  if (spec.unsupported) return { ...base, status: 'unsupported', message: spec.unsupported };
+  const text = readText(filePath);
+  if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  if (spec.form === 'toml') {
+    const header = tableHeaderRegExp(serverName).exec(text);
+    if (!header) return { ...base, status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    const afterHeader = header.index + header[0].length;
+    const rel = text.slice(afterHeader).search(/^\[/m);
+    const end = rel === -1 ? text.length : afterHeader + rel;
+    const current = text.slice(header.index, end);
+    const expected = [
+      `[mcp_servers.${serverName}]`,
+      `command = ${tomlString(entry.command)}`,
+      `args = [${entry.args.map(tomlString).join(', ')}]`,
+    ].join('\n');
+    if (current.trim() === expected.trim()) return { ...base, status: 'ok', entry };
+    return { ...base, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
+  }
+  let root;
+  try {
+    root = JSON.parse(text);
+  } catch {
+    return { ...base, status: 'unparseable' };
+  }
+  const servers = isPlainObject(root) && isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  if (!Object.hasOwn(servers, serverName)) {
+    return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
+  }
+  if (sameJson(servers[serverName], entry)) {
+    return { ...base, status: 'ok', entry, commandResolved: commandResolves(command) };
+  }
+  return { ...base, status: 'differs', entry, commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
+}

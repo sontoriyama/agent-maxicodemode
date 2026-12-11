@@ -1,0 +1,101 @@
+# `--setup`: install the MCP entry into your agents
+
+An agent can only use this server if its own configuration says so. `--setup` writes that entry for
+you, in the file each agent already reads, without touching anything else.
+
+```bash
+mcp-code-mode --setup --dry-run          # what would change, on this machine, writing nothing
+mcp-code-mode --setup                    # every agent detected here
+mcp-code-mode --setup --agents claude,pi # only these
+mcp-code-mode --setup --agents all       # every supported agent, creating files when absent
+```
+
+The entry it writes is always the same:
+
+```json
+{ "command": "mcp-code-mode", "args": ["--serve-mcp"] }
+```
+
+For TOML-config agents (Codex) the same entry becomes a table:
+
+```toml
+[mcp_servers.codemode]
+command = "mcp-code-mode"
+args = ["--serve-mcp"]
+```
+
+## Supported agents
+
+| `--agents` | Agent | File | Form |
+| --- | --- | --- | --- |
+| `claude` | Claude Code | `~/.claude.json` (`mcpServers`) | JSON |
+| `codex` | Codex CLI | `~/.codex/config.toml` (`[mcp_servers.codemode]`) | TOML |
+| `cursor` | Cursor | `~/.cursor/mcp.json` (`mcpServers`) | JSON |
+| `gemini` | Gemini CLI / Antigravity | `~/.gemini/settings.json` (`mcpServers`) | JSON |
+| `pi` | Pi | `~/.pi/agent/mcp.json` (`mcpServers`) | JSON |
+| `opencode` | opencode | `~/.config/opencode/opencode.jsonc` | reported `unsupported` |
+
+`opencode.jsonc` allows comments; rewriting it would silently drop them, so `--setup` reports it as
+`unsupported` instead of guessing. Add the entry by hand.
+
+Without `--agents`, only agents whose config file or directory exists are touched — installing for
+agents you do not have would be noise in files they may never read.
+
+## What it guarantees
+
+- **Atomic.** The new content is written to a temporary file in the same directory and renamed over
+  the original, so a crash never leaves a half-written config.
+- **Backed up.** When the file already exists, it is copied to `<file>.bak-YYYYMMDD-HHMMSS` before
+  the write. `--dry-run` writes no backup.
+- **Idempotent.** An entry that already matches reports `up-to-date` and the file is not rewritten.
+- **Never destructive.** Foreign servers and unknown keys are compared before and after the edit;
+  if anything outside our own `codemode` entry would change, the write is refused (`verify-failed`).
+- **Never blind.** A file that does not parse as JSON, or whose root is not an object, is refused
+  (`unparseable`) and left byte-identical. For TOML the rest of the file must be byte-identical
+  after the edit, otherwise nothing is written.
+- **Conflicts are honest.** A `codemode` entry that differs is a `conflict` with the exact fix;
+  `--force` replaces it. Nothing else is ever removed.
+
+## Output
+
+The command prints one JSON report and exits `0` when every selected agent ended in `ok`
+(`created`, `added`, `updated`, `up-to-date`, and `dryRun` previews), `1` otherwise:
+
+```json
+{
+  "ok": true,
+  "serverName": "codemode",
+  "entry": { "command": "mcp-code-mode", "args": ["--serve-mcp"] },
+  "dryRun": false,
+  "detected": true,
+  "results": [
+    {
+      "ok": true,
+      "status": "added",
+      "written": true,
+      "target": "pi",
+      "label": "Pi",
+      "path": "/home/you/.pi/agent/mcp.json",
+      "serverName": "codemode",
+      "entry": { "command": "mcp-code-mode", "args": ["--serve-mcp"] },
+      "preview": { "bytesBefore": 61, "bytesAfter": 134 },
+      "backup": "/home/you/.pi/agent/mcp.json.bak-20261212-101500"
+    }
+  ]
+}
+```
+
+Statuses: `created`, `added`, `updated`, `up-to-date`, `conflict`, `unparseable`, `unsupported`,
+`unreadable`, `verify-failed`, `error`.
+
+## Checking without changing anything
+
+`mcp-code-mode --doctor` reports `mcpEntries`, one entry per known agent with `status`
+(`ok`, `missing`, `missing-file`, `differs`, `unparseable`, `unsupported`) and, when it applies, the
+`fix` command. It is advisory: a missing MCP entry never fails `--doctor` on its own.
+
+## Skill file and MCP entry are different things
+
+`--setup` makes the server reachable; `--install-skill <target>` writes the usage skill
+(`SKILL.md`) where a known agent reads skills from. An agent that has the entry but not the skill
+can call the tools; an agent with the skill but no entry cannot.

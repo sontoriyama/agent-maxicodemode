@@ -7,6 +7,7 @@ import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { loadMcpConfig } from './mcp-client.mjs';
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from './mcp-server.mjs';
+import { describeMcpEntry, KNOWN_MCP_TARGETS } from './setup.mjs';
 import { resolveOutDirConfig } from './spill.mjs';
 
 export const VALID_SKILLS_POLICIES = Object.freeze(['strict', 'error', 'warn', 'off']);
@@ -501,6 +502,15 @@ export function runDoctor({
     ...(mcpConfigCheck ? { mcpConfig: mcpConfigCheck } : {}),
     skillsPolicy,
     skills,
+    // Advisory only: whether each known agent can reach this server. A missing entry never fails
+    // --doctor by itself, and this probe writes nothing.
+    mcpEntries: KNOWN_MCP_TARGETS.map(({ id }) => {
+      try {
+        return describeMcpEntry({ targetId: id });
+      } catch (e) {
+        return { id, status: 'error', message: e instanceof Error ? e.message : String(e) };
+      }
+    }),
     ...(skillsUnavailable ? { skillsNote: SKILLS_UNAVAILABLE_MESSAGE } : {}),
   };
 }

@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  buildServerEntry,
+  describeMcpEntry,
+  detectedTargets,
+  setupMcpEntries,
+  targetPath,
+  KNOWN_MCP_TARGETS,
+} from '../src/setup.mjs';
+
+function makeHome() {
+  return mkdtempSync(join(tmpdir(), 'codemode-setup-'));
+}
+
+function writeHomeFile(home, parts, content) {
+  const filePath = join(home, ...parts);
+  mkdirSync(join(filePath, '..'), { recursive: true });
+  writeFileSync(filePath, content);
+  return filePath;
+}
+
+const command = process.execPath; // absolute and always present, so the command check passes
+const tq = (v) => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+const entry = buildServerEntry({ command });
+
+test('setup: adds the entry to an existing Claude config, preserving foreign keys and formatting', () => {
+  const home = makeHome();
+  try {
+    const original = JSON.stringify({
+      mcpServers: {
+        other: { command: 'other-server', args: ['--x'] },
+      },
+      projects: { '/repo': { allowedTools: [] } },
+      theme: 'dark',
+    }, null, 4) + '\n';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+
+    const out = setupMcpEntries({ command,  agents: ['claude'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results.length, 1);
+    const result = out.results[0];
+    assert.equal(result.status, 'added');
+    assert.equal(result.written, true);
+    assert.ok(result.backup && existsSync(result.backup), 'a backup must exist before the first write');
+
+    const text = readFileSync(filePath, 'utf8');
+    assert.ok(text.includes('\n    "mcpServers"'), 'the file indentation (4 spaces) must be preserved');
+    const parsed = JSON.parse(text);
+    assert.deepEqual(parsed.mcpServers.codemode, entry);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other-server', args: ['--x'] });
+    assert.deepEqual(parsed.projects, { '/repo': { allowedTools: [] } });
+    assert.equal(parsed.theme, 'dark');
+
+    const second = setupMcpEntries({ command,  agents: ['claude'], homeDir: home });
+    assert.equal(second.results[0].status, 'up-to-date');
+    assert.equal(second.results[0].written, false);
+    assert.equal(readFileSync(filePath, 'utf8'), text, 'an up-to-date entry must not rewrite the file');
+    assert.equal(readdirSync(home).filter((f) => f.includes('.bak-')).length, 1, 'no second backup when nothing changed');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an existing different entry is a conflict, and --force replaces it without touching other servers', () => {
+  const home = makeHome();
+  try {
+    const original = JSON.stringify({
+      mcpServers: { codemode: { command: '/old/path', args: [] }, keep: { url: 'http://x' } },
+    }, null, 2) + '\n';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+
+    const blocked = setupMcpEntries({ command,  agents: ['claude'], homeDir: home });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.results[0].status, 'conflict');
+    assert.match(blocked.results[0].fix, /--force/);
+    assert.equal(readFileSync(filePath, 'utf8'), original, 'a conflict must leave the file untouched');
+
+    const forced = setupMcpEntries({ command,  agents: ['claude'], homeDir: home, force: true });
+    assert.equal(forced.ok, true);
+    assert.equal(forced.results[0].status, 'updated');
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    assert.deepEqual(parsed.mcpServers.codemode, entry);
+    assert.deepEqual(parsed.mcpServers.keep, { url: 'http://x' });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: --dry-run reports the status and writes nothing', () => {
+  const home = makeHome();
+  try {
+    const original = '{\n  "mcpServers": {}\n}\n';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+    const out = setupMcpEntries({ command,  agents: ['claude'], homeDir: home, dryRun: true });
+    assert.equal(out.ok, true);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.results[0].status, 'added');
+    assert.equal(out.results[0].written, false);
+    assert.ok(out.results[0].preview.bytesAfter > out.results[0].preview.bytesBefore);
+    assert.equal(readFileSync(filePath, 'utf8'), original);
+    assert.equal(readdirSync(home).filter((f) => f.includes('.bak-')).length, 0, 'dry-run must not write a backup');
+
+    const created = setupMcpEntries({ command,  agents: ['pi'], homeDir: home, dryRun: true });
+    assert.equal(created.results[0].status, 'created');
+    assert.equal(existsSync(join(home, '.pi', 'agent', 'mcp.json')), false, 'dry-run must not create files');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: refuses to rewrite a config it cannot parse, and leaves it untouched', () => {
+  const home = makeHome();
+  try {
+    const original = '{ "mcpServers": { "bad": true, } }';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+    const out = setupMcpEntries({ command,  agents: ['claude'], homeDir: home });
+    assert.equal(out.ok, false);
+    assert.equal(out.results[0].status, 'unparseable');
+    assert.equal(readFileSync(filePath, 'utf8'), original);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: CRLF configs keep CRLF', () => {
+  const home = makeHome();
+  try {
+    const filePath = writeHomeFile(home, ['.cursor', 'mcp.json'], '{\r\n  "mcpServers": {}\r\n}\r\n');
+    setupMcpEntries({ command,  agents: ['cursor'], homeDir: home });
+    const text = readFileSync(filePath, 'utf8');
+    assert.ok(text.includes('\r\n'), 'line endings must stay CRLF');
+    assert.equal(text.includes('\n') && !text.includes('\r\n'), false);
+    assert.deepEqual(JSON.parse(text).mcpServers.codemode, entry);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: TOML configs get an [mcp_servers.codemode] table and keep every other line', () => {
+  const home = makeHome();
+  try {
+    const original = 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "other"\n';
+    const filePath = writeHomeFile(home, ['.codex', 'config.toml'], original);
+    const out = setupMcpEntries({ command,  agents: ['codex'], homeDir: home });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].status, 'added');
+    const text = readFileSync(filePath, 'utf8');
+    assert.ok(text.startsWith(original), 'existing content must be preserved at the top');
+    assert.ok(text.startsWith(`${original}\n`), 'our table must be separated from the previous one');
+    assert.ok(text.includes(`[mcp_servers.codemode]\ncommand = ${tq(command)}\nargs = [${tq('--serve-mcp')}]\n`));
+
+    const again = setupMcpEntries({ command,  agents: ['codex'], homeDir: home });
+    assert.equal(again.results[0].status, 'up-to-date');
+    assert.equal(readFileSync(filePath, 'utf8'), text);
+
+    const conflicting = 'model = "x"\n\n[mcp_servers.codemode]\ncommand = "/old"\nargs = []\n\n[mcp_servers.other]\ncommand = "other"\n';
+    writeFileSync(filePath, conflicting);
+    const blocked = setupMcpEntries({ command,  agents: ['codex'], homeDir: home });
+    assert.equal(blocked.results[0].status, 'conflict');
+    assert.equal(readFileSync(filePath, 'utf8'), conflicting);
+
+    const forced = setupMcpEntries({ command,  agents: ['codex'], homeDir: home, force: true });
+    assert.equal(forced.results[0].status, 'updated');
+    const replaced = readFileSync(filePath, 'utf8');
+    assert.ok(replaced.startsWith(`model = "x"\n\n[mcp_servers.codemode]\ncommand = ${tq(command)}\n`), replaced);
+    assert.match(replaced, /\[mcp_servers\.other\]\ncommand = "other"\n$/, 'the following table must survive');
+
+    const dotted = 'model = "x"\nmcp_servers.codemode.command = "old"\n';
+    writeFileSync(filePath, dotted);
+    const refused = setupMcpEntries({ command,  agents: ['codex'], homeDir: home, force: true });
+    assert.equal(refused.results[0].status, 'conflict');
+    assert.equal(readFileSync(filePath, 'utf8'), dotted);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: without --agents only the agents actually present are touched', () => {
+  const home = makeHome();
+  try {
+    mkdirSync(join(home, '.pi'), { recursive: true });
+    const detected = detectedTargets(home).map((t) => t.id);
+    assert.deepEqual(detected, ['pi']);
+
+    const out = setupMcpEntries({ command,  homeDir: home });
+    assert.equal(out.detected, true);
+    assert.deepEqual(out.results.map((r) => r.target), ['pi']);
+    assert.equal(out.results[0].status, 'created');
+    assert.ok(existsSync(targetPath(KNOWN_MCP_TARGETS.find((t) => t.id === 'pi'), home)));
+    assert.equal(existsSync(join(home, '.claude.json')), false, 'undetected agents must not be created');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: unsupported and unknown targets are reported, never written', () => {
+  const home = makeHome();
+  try {
+    const filePath = writeHomeFile(home, ['.config', 'opencode', 'opencode.jsonc'], '{\n  // comment\n  "mcp": {}\n}\n');
+    const out = setupMcpEntries({ command,  agents: ['opencode'], homeDir: home });
+    assert.equal(out.ok, false);
+    assert.equal(out.results[0].status, 'unsupported');
+    assert.match(out.results[0].message, /comments/);
+    assert.equal(readFileSync(filePath, 'utf8'), '{\n  // comment\n  "mcp": {}\n}\n');
+
+    assert.throws(() => setupMcpEntries({ command, agents: ['nope'], homeDir: home }), /unknown --agents value: nope/);
+    const all = setupMcpEntries({ command,  agents: ['all'], homeDir: home, dryRun: true });
+    assert.equal(all.results.length, KNOWN_MCP_TARGETS.length);
+    assert.equal(all.results.find((r) => r.target === 'opencode').status, 'unsupported');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('describeMcpEntry: reports ok, missing, differs and unsupported without writing', () => {
+  const home = makeHome();
+  try {
+    assert.equal(describeMcpEntry({ command,  targetId: 'claude', homeDir: home }).status, 'missing-file');
+
+    writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": {}\n}\n');
+    const missing = describeMcpEntry({ command,  targetId: 'claude', homeDir: home });
+    assert.equal(missing.status, 'missing');
+    assert.match(missing.fix, /--setup --agents claude$/);
+
+    setupMcpEntries({ command,  agents: ['claude'], homeDir: home });
+    assert.equal(describeMcpEntry({ command,  targetId: 'claude', homeDir: home }).status, 'ok');
+
+    writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": { "codemode": { "command": "/old" } }\n}\n');
+    const differs = describeMcpEntry({ command,  targetId: 'claude', homeDir: home });
+    assert.equal(differs.status, 'differs');
+    assert.match(differs.fix, /--force$/);
+
+    assert.equal(describeMcpEntry({ command,  targetId: 'opencode', homeDir: home }).status, 'unsupported');
+    assert.throws(() => describeMcpEntry({ command,  targetId: 'nope', homeDir: home }), /unknown agent/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an entry whose command does not resolve is refused, and --force writes it with the truth reported', () => {
+  const home = makeHome();
+  const missing = 'codemode-not-installed-xyz';
+  try {
+    const out = setupMcpEntries({ agents: ['claude'], homeDir: home, command: missing });
+    assert.equal(out.ok, false);
+    assert.equal(out.commandResolved, false);
+    assert.equal(out.results[0].status, 'command-not-found');
+    assert.equal(out.results[0].written, false);
+    assert.match(out.message, /does not resolve on PATH/);
+    assert.equal(existsSync(join(home, '.claude.json')), false, 'nothing may be created for a missing command');
+
+    const forced = setupMcpEntries({ agents: ['claude'], homeDir: home, command: missing, force: true });
+    assert.equal(forced.ok, true);
+    assert.equal(forced.commandResolved, false);
+    assert.equal(JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')).mcpServers.codemode.command, missing);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

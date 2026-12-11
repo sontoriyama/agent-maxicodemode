@@ -14,6 +14,7 @@ import { mergeSignals } from './core.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
+import { setupMcpEntries } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
@@ -135,6 +136,7 @@ export function parseCliArgs(argv, env = process.env) {
     skillsPolicy: 'warn',
     skillsPolicyExplicit: false,
     force: false,
+    setupAgents: null,
     allowTools: null,
     cacheDir: (env.CODEMODE_CACHE_DIR ?? '').trim() || null,
     cacheTtlMs: 0,
@@ -324,6 +326,19 @@ export function parseCliArgs(argv, env = process.env) {
       }
       opts.skillsPolicy = policy;
       opts.skillsPolicyExplicit = true;
+    } else if (arg === '--setup') {
+      opts.mode = 'setup';
+    } else if (arg === '--agents') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--agents requires a non-empty comma-separated list (all, or agent ids)');
+      }
+      opts.setupAgents = argv[++i];
+    } else if (arg.startsWith('--agents=')) {
+      const value = arg.slice('--agents='.length);
+      if (value.trim() === '') {
+        throw new Error('--agents requires a non-empty comma-separated list (all, or agent ids)');
+      }
+      opts.setupAgents = value;
     } else if (arg === '--force') {
       opts.force = true;
     } else if (arg === '--version' || arg === '-v') {
@@ -381,6 +396,19 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error('--install-skill default requires --skill-path <file> (known default targets: commandcode, antigravity, pig)');
     }
     return opts;
+  }
+
+  if (opts.mode === 'setup') {
+    if (positional.length > 0) {
+      throw new Error('--setup does not take positional arguments');
+    }
+    if (opts.skillPath) {
+      throw new Error('--skill-path cannot be combined with --setup (use --install-skill for skill files)');
+    }
+    return opts;
+  }
+  if (opts.setupAgents !== null && opts.mode !== 'setup') {
+    throw new Error('--agents requires --setup');
   }
 
   if (opts.mode !== 'serve-mcp' && (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote)) {
@@ -484,6 +512,10 @@ function usageText() {
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
+    '  mcp-code-mode --setup [--agents <csv|all>] [--dry-run] [--force]',
+    '      Writes the codemode MCP entry (command "mcp-code-mode", args ["--serve-mcp"]) into the config of each known agent:',
+    '      claude (~/.claude.json), codex (~/.codex/config.toml), cursor (~/.cursor/mcp.json), gemini (~/.gemini/settings.json), pi (~/.pi/agent/mcp.json).',
+    '      Without --agents it touches only agents detected on this machine; every write is atomic, backs up the previous file, and never removes an entry it did not write.',
     '  mcp-code-mode --serve-mcp --http [--host <addr>] [--port <n>] [--allow-remote] [same options as --serve-mcp]',
     '      Streamable HTTP at POST /mcp (default 127.0.0.1:8787). No authentication: put a reverse proxy with auth in front if you bind beyond loopback.',
     '  mcp-code-mode --version|-v',
@@ -587,6 +619,24 @@ async function main() {
       skillPath: opts.skillPath,
       skillsPolicy: effectiveSkillsPolicy,
     });
+    console.log(safeJsonStringify(report, 2));
+    process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
+    return;
+  }
+
+  if (opts.mode === 'setup') {
+    let report;
+    try {
+      report = setupMcpEntries({
+        agents: opts.setupAgents,
+        force: opts.force,
+        dryRun: opts.validate,
+      });
+    } catch (e) {
+      console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
+      printUsage();
+      process.exit(EXIT_CODES.USAGE_ERROR);
+    }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;
     return;
