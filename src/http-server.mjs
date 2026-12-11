@@ -94,7 +94,7 @@ export async function startHttpServer({
   if (!isLoopbackHost(host) && !allowRemote) {
     throw new Error(`--host ${host} is not a loopback address; pass --allow-remote to bind beyond 127.0.0.1 (there is no authentication: put a reverse proxy with auth in front)`);
   }
-  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, tokensSaved: 0 };
+  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0 };
   const dispatcherOptions = {
     version, registry, mcpBridge, alwaysSpill, allowTools, timeoutMs, spillIndex, sessionStats, stderrWrite,
     ...(outDir !== undefined ? { outDir } : {}),

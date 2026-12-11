@@ -268,7 +268,7 @@ test('M4: moli and obscura plugins validate inputs and fetch/spill local HTTP HT
   }
 });
 
-test('M8: stats.tokensSaved uses round((upstreamChars - returnedChars) / 4) and accumulates in session', async () => {
+test('M8: stats.context is measured, stats.tokens is a declared estimate and no raw token count is published', async () => {
   const bigPayload = 'A'.repeat(40000);
   const reg = {
     mock: {
@@ -305,12 +305,20 @@ test('M8: stats.tokensSaved uses round((upstreamChars - returnedChars) / 4) and 
     version: '0.10.16',
     maxChars: 32000,
   });
-  const expectedSaved = Math.round((40000 - filtered.text.length) / 4);
-  assert.ok(
-    Math.abs(filtered.envelope.stats.tokensSaved - expectedSaved) <= 8,
-    `expected tokensSaved ~${expectedSaved}, got ${filtered.envelope.stats.tokensSaved}`,
-  );
-  assert.ok(expectedSaved > 9000);
+  // The exact numbers are chars actually moved, never a token count.
+  const ctx = filtered.envelope.stats.context;
+  assert.ok(ctx, 'stats.context must be present when upstream payloads were read');
+  assert.equal(ctx.upstreamChars, 40000);
+  assert.equal(ctx.returnedChars, filtered.text.length, 'returnedChars must describe the envelope that was written');
+  assert.equal(ctx.avoidedChars, 40000 - filtered.text.length);
+  assert.equal(ctx.returnedCharsBound, undefined);
+  assert.equal(filtered.envelope.stats.tokensSaved, undefined, 'no field may publish a raw token count');
+  assert.deepEqual(filtered.envelope.stats.tokens, {
+    estimate: Math.round(ctx.avoidedChars / 4),
+    charsPerToken: 4,
+    method: 'chars/4',
+  });
+  assert.ok(ctx.avoidedChars > 36000);
 
   // Spill case: upstreamChars=40000, maxChars=1000 -> truncated to maxChars
   upstreamChars = 0;
@@ -328,12 +336,16 @@ test('M8: stats.tokensSaved uses round((upstreamChars - returnedChars) / 4) and 
       maxChars: 1000,
     });
     assert.equal(spilled.truncated, true);
-    assert.equal(spilled.envelope.stats.tokensSaved, Math.round((40000 - 1000) / 4));
+    // Truncated stdout is a hard bound: report it as such instead of implying an exact count.
+    assert.equal(spilled.envelope.stats.context.returnedChars, 1000);
+    assert.equal(spilled.envelope.stats.context.returnedCharsBound, 'max');
+    assert.equal(spilled.envelope.stats.context.avoidedChars, 39000);
+    assert.deepEqual(spilled.envelope.stats.tokens, { estimate: 9750, charsPerToken: 4, method: 'chars/4', bound: 'min' });
   } finally {
     rmSync(spillDir, { recursive: true, force: true });
   }
 
-  // No-savings case: tiny payload, envelope larger than upstream -> tokensSaved omitted
+  // No-savings case: tiny payload, envelope larger than upstream -> savings fields omitted
   upstreamChars = 0;
   calls = 0;
   const noSave = await executeProgram({
@@ -345,7 +357,8 @@ test('M8: stats.tokensSaved uses round((upstreamChars - returnedChars) / 4) and 
     version: '0.10.16',
     maxChars: 32000,
   });
-  assert.equal(noSave.envelope.stats.tokensSaved, undefined);
+  assert.equal(noSave.envelope.stats.tokens, undefined);
+  assert.equal(noSave.envelope.stats.context.avoidedChars, 0);
 
   // Session accumulation via --serve-mcp
   const srv = startMcpServer(['--catalog-limit', '0']);
@@ -361,15 +374,20 @@ test('M8: stats.tokensSaved uses round((upstreamChars - returnedChars) / 4) and 
         arguments: { code: 'const s = await execTool("t.big", process.execPath, ["-e", "process.stdout.write(\\"x\\".repeat(20000))"]); return s.length;' },
       });
       const env1 = JSON.parse(r1.result.content[0].text);
-      assert.ok(env1.stats.tokensSaved > 4500);
-      assert.equal(env1.stats.session.tokensSaved, env1.stats.tokensSaved);
+      assert.ok(env1.stats.tokens.estimate > 4500);
+      assert.equal(env1.stats.session.tokens.estimate, env1.stats.tokens.estimate);
+      assert.equal(env1.stats.session.context.avoidedChars, env1.stats.context.avoidedChars);
 
       const r2 = await srv.request('tools/call', {
         name: 'run_code',
         arguments: { code: 'const s = await execTool("t.big2", process.execPath, ["-e", "process.stdout.write(\\"y\\".repeat(20000))"]); return s.length;' },
       });
       const env2 = JSON.parse(r2.result.content[0].text);
-      assert.equal(env2.stats.session.tokensSaved, env1.stats.tokensSaved + env2.stats.tokensSaved);
+      assert.equal(
+        env2.stats.session.context.avoidedChars,
+        env1.stats.context.avoidedChars + env2.stats.context.avoidedChars,
+      );
+      assert.equal(env2.stats.session.tokens.estimate, Math.round(env2.stats.session.context.avoidedChars / 4));
     } finally {
       rmSync(mockDir, { recursive: true, force: true });
     }

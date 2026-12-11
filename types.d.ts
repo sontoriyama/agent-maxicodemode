@@ -50,14 +50,37 @@ export interface CacheStats {
   misses: number;
 }
 
+export interface EnvelopeContextStats {
+  /** UTF-16 code units of upstream tool payloads read during the run (measured). */
+  upstreamChars: number;
+  /** UTF-16 code units of the envelope actually produced (measured). */
+  returnedChars: number;
+  /** `max` when `returnedChars` is the stdout cap, so `avoidedChars` is a lower bound. */
+  returnedCharsBound?: 'max';
+  /** `max(0, upstreamChars - returnedChars)` (measured). */
+  avoidedChars: number;
+}
+
+export interface EnvelopeTokenStats {
+  /** `round(avoidedChars / charsPerToken)`; a declared heuristic, never a measured token count. */
+  estimate: number;
+  charsPerToken: number;
+  /** The conversion rule, e.g. `chars/4`. */
+  method: string;
+  /** Present when the estimate is derived from a capped stdout, so the real saving is larger. */
+  bound?: 'min';
+}
+
 export interface EnvelopeStats {
   toolCalls: number;
   turnsSaved: number;
   durationMs: number;
   /** Present only when a call cache is configured. */
   cache?: CacheStats;
-  /** Estimated tokens avoided by filtering; present when upstream payloads were large. */
-  tokensSaved?: number;
+  /** Measured context reduction; present when upstream payloads were read. */
+  context?: EnvelopeContextStats;
+  /** Declared estimate derived from `context.avoidedChars`; never a raw token count. */
+  tokens?: EnvelopeTokenStats;
   /** Cross-run session stats; only when the host supplied a session tracker. */
   session?: Record<string, unknown>;
 }

@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed (breaking, envelope only)
+
+- `stats.tokensSaved` is gone. It was `round((upstreamChars - returnedChars) / 4)` — a heuristic
+  published as if it were a measured token count. The envelope now separates the two kinds of
+  number: `stats.context { upstreamChars, returnedChars, avoidedChars }` is measured (and
+  `returnedChars` describes the envelope actually written, computed as a fixed point, with
+  `returnedCharsBound: 'max'` when stdout was capped), while `stats.tokens { estimate,
+  charsPerToken, method, bound? }` declares the `chars/4` conversion instead of hiding it.
+  `stats.session` aggregates `context.avoidedChars` and reports the same declared estimate.
+  Consumers reading `stats.tokensSaved` must read `stats.context.avoidedChars` for the measured
+  figure or `stats.tokens.estimate` for the estimate.
+
 ## [0.11.0] - 2026-12-11
 
 Feature release: an opt-in call cache, an embeddable library entry point, and a reproducible

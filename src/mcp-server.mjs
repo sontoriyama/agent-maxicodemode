@@ -120,7 +120,7 @@ export function createDispatcher({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
-  sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, tokensSaved: 0 },
+  sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0 },
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   const isAllowed = makeAllowMatcher(allowTools);
@@ -487,16 +487,19 @@ export function createDispatcher({
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
             getUpstreamChars: () => runUpstreamChars,
-            getSessionStats: ({ toolCalls, turnsSaved, tokensSaved = 0 }) => {
+            getSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0 }) => {
               sessionStats.runs += 1;
               sessionStats.toolCalls += toolCalls;
               sessionStats.turnsSaved += turnsSaved;
-              sessionStats.tokensSaved += tokensSaved;
+              sessionStats.avoidedChars += Math.max(0, avoidedChars);
+              // Same declared heuristic as the per-run envelope: never a measured token count.
+              const estimate = Math.round(sessionStats.avoidedChars / 4);
               return {
                 runs: sessionStats.runs,
                 toolCalls: sessionStats.toolCalls,
                 turnsSaved: sessionStats.turnsSaved,
-                ...(sessionStats.tokensSaved > 0 ? { tokensSaved: sessionStats.tokensSaved } : {}),
+                ...(sessionStats.avoidedChars > 0 ? { context: { avoidedChars: sessionStats.avoidedChars } } : {}),
+                ...(estimate > 0 ? { tokens: { estimate, charsPerToken: 4, method: 'chars/4' } } : {}),
               };
             },
             listTools: async (filter) => {

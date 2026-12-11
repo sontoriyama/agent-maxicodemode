@@ -1413,7 +1413,7 @@ export async function executeProgram({
     (typeof getUpstreamChars === 'function' ? Number(getUpstreamChars()) || 0 : 0) + directExecChars,
   );
   let sessionStats = upstreamChars === 0 && typeof getSessionStats === 'function'
-    ? getSessionStats({ toolCalls, turnsSaved, tokensSaved: 0 })
+    ? getSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 })
     : null;
   // Present only when a call cache is configured for this run (M5).
   const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
@@ -1481,20 +1481,51 @@ export async function executeProgram({
   let serialized = forceSpill ? null : serialize(null);
   let truncated = serialized ? serialized.text.length > maxChars : false;
   if (upstreamChars > 0) {
-    const probeText = serialized ? serialized.text : serialize(null).text;
-    const probeTruncated = probeText.length > maxChars;
-    const effectiveReturnedChars = probeTruncated ? maxChars : probeText.length;
-    // Estimated tokens saved (~4 chars/token) when upstream payloads were filtered or spilled.
-    const charsAvoided = Math.max(0, upstreamChars - effectiveReturnedChars);
-    const tokensSaved = charsAvoided > 0 ? Math.round(charsAvoided / 4) : 0;
-    if (tokensSaved > 0) {
-      stats.tokensSaved = tokensSaved;
+    // Measured context reduction. `returnedChars` describes the envelope that is actually written,
+    // and that envelope carries `returnedChars`: iterate to a fixed point instead of reporting a
+    // number that no longer matches the output. Bounded because the field width is stable.
+    let returnedChars = 0;
+    let returnedCharsBound = null;
+    const applyContext = () => {
+      const avoidedChars = Math.max(0, upstreamChars - returnedChars);
+      stats.context = {
+        upstreamChars,
+        returnedChars,
+        ...(returnedCharsBound ? { returnedCharsBound } : {}),
+        avoidedChars,
+      };
+      // Tokens are never measured here, so they are never published as a bare count: the
+      // heuristic is declared with its method, and `bound: 'min'` marks savings computed
+      // from a capped stdout (the real saving is larger).
+      const estimatedTokens = Math.round(avoidedChars / 4);
+      if (estimatedTokens > 0) {
+        stats.tokens = {
+          estimate: estimatedTokens,
+          charsPerToken: 4,
+          method: 'chars/4',
+          ...(returnedCharsBound ? { bound: 'min' } : {}),
+        };
+      } else {
+        delete stats.tokens;
+      }
+    };
+    for (let pass = 0; pass < 5; pass += 1) {
+      applyContext();
+      const probeText = serialize(null).text;
+      const probeTruncated = probeText.length > maxChars;
+      const nextReturned = probeTruncated ? maxChars : probeText.length;
+      const nextBound = probeTruncated ? 'max' : null;
+      const settled = nextReturned === returnedChars && nextBound === returnedCharsBound;
+      returnedChars = nextReturned;
+      returnedCharsBound = nextBound;
+      if (settled) break;
     }
+    applyContext();
     if (typeof getSessionStats === 'function') {
-      sessionStats = getSessionStats({ toolCalls, turnsSaved, tokensSaved });
+      sessionStats = getSessionStats({ toolCalls, turnsSaved, avoidedChars: stats.context.avoidedChars });
       stats.session = sessionStats;
     }
-    if (!forceSpill && (tokensSaved > 0 || sessionStats)) {
+    if (!forceSpill && (stats.tokens || sessionStats)) {
       serialized = serialize(null);
       truncated = serialized.text.length > maxChars;
     }
