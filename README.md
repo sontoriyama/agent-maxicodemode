@@ -147,7 +147,7 @@ mcp-code-mode --always-spill -e "return await mapBounded([1, 2, 3, 4], 4, async 
 mcp-code-mode -e "return spill.read().result.filter((x) => x.tag === 'b');"
 #    spill.grep({ name?, path?, pattern, flags?, maxMatches?, contextChars? }) searches a spilled
 #    payload by regex and returns { offset, match, before, after } without loading it or re-running anything.
-mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return spill.read({ offset: hits.matches[0].offset, maxChars: 200 }).text;"
+mcp-code-mode -e "const hits = spill.grep({ pattern: 'NEEDLE_[A-Z]+', maxMatches: 10 }); return hits.matches[0] ? spill.read({ offset: hits.matches[0].offset, maxChars: 200 }).text : 'no match';"
 
 # 3. Discover tools from your own MCP servers (pass a filter to narrow big catalogs: --list-tools <alias>)
 mcp-code-mode --mcp-config .mcp.json --list-tools
