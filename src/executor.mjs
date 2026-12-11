@@ -14,6 +14,7 @@ import { mergeSignals } from './core.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
+  listSpills,
   normalizeOutConfig,
   pruneSpillDir,
   resolveOutDirConfig,
@@ -22,7 +23,7 @@ import {
 } from './spill.mjs';
 import { BUILTIN_PLUGIN_NAMES, execJson, execTool, mapBounded, ToolCallError } from './tools.mjs';
 
-export { ensureOutDir, resolveOutDirConfig, SpillSecurityError };
+export { ensureOutDir, listSpills, resolveOutDirConfig, SpillSecurityError };
 
 export const DEFAULT_MAX_CHARS = 32000;
 export const MIN_MAX_CHARS = 200;
@@ -446,12 +447,20 @@ export function createSpillHelper(outDirOrConfig = resolveOutDirConfig(), { onIm
       }
       return JSON.parse(readFileSync(target, 'utf8'));
     },
-    // spill.grep({ pattern, name?, path?, flags?, maxMatches?, contextChars? })
-    // Streams the spill file and returns matches with absolute offsets, so a
+    // spill.list({ limit?, sinceMs? })
+    // Lists spill files in outDir ordered newest-first without reading file bodies.
+    list(opts = {}) {
+      if (opts !== undefined && (opts === null || typeof opts !== 'object' || Array.isArray(opts))) {
+        throw new TypeError('spill.list(opts) expects an optional object: { limit?, sinceMs? }');
+      }
+      return listSpills(config, opts);
+    },
+    // spill.grep({ pattern, name?, path?, all?, flags?, maxMatches?, contextChars? })
+    // Streams the spill file(s) and returns matches with absolute offsets, so a
     // huge payload can be searched without loading it or re-running the program.
     grep(opts = {}) {
       if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
-        throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, flags?, maxMatches?, contextChars? }');
+        throw new TypeError('spill.grep(opts) expects an object: { pattern, name?, path?, all?, flags?, maxMatches?, contextChars? }');
       }
       if (opts.name !== undefined || opts.path !== undefined) onExplicitRead?.();
       return grepSpill(config, { ...opts, onImplicitRead });
@@ -562,26 +571,73 @@ function isHighSurrogate(code) {
   return code >= 0xd800 && code <= 0xdbff;
 }
 
-// Search inside a spilled output without re-running the program and without
-// loading the whole file into the caller's context: return the matches with
-// their absolute offsets and let the caller page with spill.read.
-export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS, stats } = {}) {
-  const target = resolveSpillTarget(outDirOrConfig, name ?? path);
-  if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
-    onImplicitRead({ path: target, name: basename(target) });
-  }
-  if (typeof pattern !== 'string' || pattern.length === 0) {
-    throw new TypeError('spill.grep expects a non-empty string pattern (a regex source)');
-  }
-  const re = compileGrepRegExp(pattern, flags);
-  const limit = Number.isInteger(maxMatches) && maxMatches > 0
-    ? Math.min(Math.floor(maxMatches), MAX_GREP_MAX_MATCHES)
-    : DEFAULT_GREP_MAX_MATCHES;
-  const context = Number.isInteger(contextChars) && contextChars >= 0
-    ? Math.min(Math.floor(contextChars), MAX_GREP_CONTEXT_CHARS)
-    : DEFAULT_GREP_CONTEXT_CHARS;
+const MAX_GREP_MATCH_CHARS = 500;
+const MAX_GREP_PAYLOAD_CHARS = 20000;
 
-  const size = statSync(target).size;
+function trimGrepText(text) {
+  if (typeof text !== 'string' || text.length <= MAX_GREP_MATCH_CHARS) return text;
+  let cut = MAX_GREP_MATCH_CHARS;
+  // Cutting between the two halves of a surrogate pair leaves a lone code unit, which travels as
+  // U+FFFD through JSON and UTF-8: move the cut back to the start of the pair.
+  const last = text.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  return `${text.slice(0, cut)}…[truncated]`;
+}
+
+// The model pays for every character in this payload, so cap each match and the total, and say so.
+export function capGrepPayload(found) {
+  const capHint = (dropped) => `${found.hint ? `${found.hint}; ` : ''}payload capped at ${MAX_GREP_PAYLOAD_CHARS} chars and ${MAX_GREP_MATCH_CHARS} per match: narrow the pattern or lower maxMatches/contextChars (dropped ${dropped})`;
+  const reserve = JSON.stringify({
+    truncated: true,
+    payloadTruncated: true,
+    droppedMatches: Number.MAX_SAFE_INTEGER,
+    hint: capHint(Number.MAX_SAFE_INTEGER),
+  }).length;
+  const budget = MAX_GREP_PAYLOAD_CHARS - reserve;
+  let fieldTrimmed = false;
+  const trimField = (text) => {
+    const out = trimGrepText(text);
+    if (out !== text) fieldTrimmed = true;
+    return out;
+  };
+  const matches = Array.isArray(found.matches)
+    ? found.matches.map((m) => ({
+      ...m,
+      match: trimField(m.match),
+      before: trimField(m.before),
+      after: trimField(m.after),
+    }))
+    : [];
+  const capped = { ...found, matches, returned: matches.length };
+  if (fieldTrimmed) capped.truncated = true;
+  let payload = JSON.stringify(capped);
+  let dropped = 0;
+  if (payload.length <= MAX_GREP_PAYLOAD_CHARS) return capped;
+  while (payload.length > budget && capped.matches.length > 0) {
+    capped.matches.pop();
+    capped.returned = capped.matches.length;
+    capped.truncated = true;
+    payload = JSON.stringify(capped);
+    dropped += 1;
+  }
+  if (dropped > 0) {
+    capped.payloadTruncated = true;
+    capped.droppedMatches = dropped;
+    capped.hint = capHint(dropped);
+  }
+  return capped;
+}
+
+function grepSingleSpillFile(target, re, {
+  limit,
+  context,
+  inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES,
+  windowKeepChars = GREP_WINDOW_KEEP_CHARS,
+  stats,
+  fileLabel = null,
+  knownSize = null,
+} = {}) {
+  const size = knownSize ?? statSync(target).size;
   // Stream whenever the file is too big to hold in memory. Anchored patterns do not change that
   // decision: they only make the result window-relative, which the hint below says out loud.
   const streamed = size > inMemoryLimitBytes;
@@ -589,6 +645,13 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
   let hitLimit = false;
   let totalChars = null;
   let windowed = false;
+
+  const pushMatch = (offset, match, before, after) => {
+    const entry = fileLabel
+      ? { file: fileLabel, offset, match, before, after }
+      : { offset, match, before, after };
+    matches.push(entry);
+  };
 
   const collect = (haystack, baseOffset) => {
     re.lastIndex = 0;
@@ -601,12 +664,12 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
       // land mid-pair. Pull the cut back to the start of the pair instead of emitting a lone surrogate.
       if (from > 0 && isLowSurrogate(haystack.charCodeAt(from - baseOffset))) from -= 1;
       if (to > 0 && isHighSurrogate(haystack.charCodeAt(to - baseOffset - 1))) to -= 1;
-      matches.push({
-        offset: absStart,
-        match: m[0],
-        before: haystack.slice(from - baseOffset, m.index),
-        after: haystack.slice(m.index + m[0].length, to - baseOffset),
-      });
+      pushMatch(
+        absStart,
+        m[0],
+        haystack.slice(from - baseOffset, m.index),
+        haystack.slice(m.index + m[0].length, to - baseOffset),
+      );
       if (matches.length >= limit) {
         hitLimit = true;
         return;
@@ -687,12 +750,12 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
           // lone surrogate: pull the cut back to the start of the pair instead of widening it.
           if (from > 0 && isLowSurrogate(window.charCodeAt(from - windowStart))) from -= 1;
           if (to > 0 && isHighSurrogate(window.charCodeAt(to - windowStart - 1))) to -= 1;
-          matches.push({
-            offset: absStart,
-            match: m[0],
-            before: window.slice(Math.max(0, from - windowStart), m.index),
-            after: window.slice(m.index + m[0].length, to - windowStart),
-          });
+          pushMatch(
+            absStart,
+            m[0],
+            window.slice(Math.max(0, from - windowStart), m.index),
+            window.slice(m.index + m[0].length, to - windowStart),
+          );
           scanned = absStart + Math.max(m[0].length, 1);
           if (matches.length >= limit) {
             hitLimit = true;
@@ -739,6 +802,88 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
       ? `stopped at maxMatches=${limit}; raise it or narrow the pattern`
       : 'file is huge: searched through a sliding window, so ^ and $ are window-relative',
   };
+}
+
+// Search inside one or all spilled outputs without re-running the program and without
+// loading the whole file into the caller's context: return the matches with
+// their absolute offsets and let the caller page with spill.read.
+export function grepSpill(outDirOrConfig, { name, path, all = false, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS, stats } = {}) {
+  if (all !== undefined && typeof all !== 'boolean') {
+    throw new TypeError('spill.grep({ all }) expects a boolean');
+  }
+  if (all && (name !== undefined || path !== undefined)) {
+    throw new TypeError('spill.grep: cannot combine all: true with name or path');
+  }
+  if (!all && name === undefined && path === undefined && typeof onImplicitRead === 'function') {
+    const target = resolveSpillTarget(outDirOrConfig, undefined);
+    onImplicitRead({ path: target, name: basename(target) });
+  }
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    throw new TypeError('spill.grep expects a non-empty string pattern (a regex source)');
+  }
+  const re = compileGrepRegExp(pattern, flags);
+  const limit = Number.isInteger(maxMatches) && maxMatches > 0
+    ? Math.min(Math.floor(maxMatches), MAX_GREP_MAX_MATCHES)
+    : DEFAULT_GREP_MAX_MATCHES;
+  const context = Number.isInteger(contextChars) && contextChars >= 0
+    ? Math.min(Math.floor(contextChars), MAX_GREP_CONTEXT_CHARS)
+    : DEFAULT_GREP_CONTEXT_CHARS;
+
+  if (!all) {
+    const target = resolveSpillTarget(outDirOrConfig, name ?? path);
+    return grepSingleSpillFile(target, re, {
+      limit,
+      context,
+      inMemoryLimitBytes,
+      windowKeepChars,
+      stats,
+    });
+  }
+
+  const files = listSpills(outDirOrConfig);
+  const matches = [];
+  let hitLimit = false;
+  let filesSearched = 0;
+  let anyWindowed = false;
+  for (const file of files) {
+    const remaining = limit - matches.length;
+    if (remaining <= 0) {
+      hitLimit = true;
+      break;
+    }
+    let res;
+    try {
+      res = grepSingleSpillFile(file.path, re, {
+        limit: remaining,
+        context,
+        inMemoryLimitBytes,
+        windowKeepChars,
+        stats,
+        fileLabel: file.name,
+        knownSize: file.bytes,
+      });
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue;
+      throw err;
+    }
+    filesSearched += 1;
+    if (res.windowed) anyWindowed = true;
+    for (const m of res.matches) matches.push(m);
+    if (res.truncated || matches.length >= limit) {
+      hitLimit = true;
+      break;
+    }
+  }
+
+  return capGrepPayload({
+    matches,
+    returned: matches.length,
+    truncated: hitLimit,
+    filesSearched,
+    all: true,
+    windowed: anyWindowed,
+    hint: hitLimit ? `stopped at maxMatches=${limit}; raise it or narrow the pattern` : undefined,
+  });
 }
 
 async function importModuleSource(code, scope) {
@@ -1047,6 +1192,16 @@ function releaseGlobalHooks(isolateProcess) {
   }
 }
 
+export function measurePayloadChars(value) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value === 'string') return value.length;
+  try {
+    return safeJsonStringify(value)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function executeProgram({
   mode,
   source,
@@ -1067,6 +1222,7 @@ export async function executeProgram({
   callTool,
   getUnavailable,
   getToolCallCount,
+  getUpstreamChars,
   getSessionStats,
   isolateProcess = false,
   emptySourceMessage,
@@ -1081,6 +1237,7 @@ export async function executeProgram({
   let abortedByCaller = false;
   let errorPayload;
   let directExecCalls = 0;
+  let directExecChars = 0;
 
   const ctx = {
     logs,
@@ -1105,23 +1262,27 @@ export async function executeProgram({
     fn,
     withRunSignal(opts),
   );
-  const scopedExecTool = (toolName, cmd, cmdArgs, opts) => {
+  const scopedExecTool = async (toolName, cmd, cmdArgs, opts) => {
     directExecCalls += 1;
-    return execTool(
+    const out = await execTool(
       toolName,
       cmd,
       cmdArgs,
       withRunSignal(opts),
     );
+    directExecChars += measurePayloadChars(out);
+    return out;
   };
-  const scopedExecJson = (toolName, cmd, cmdArgs, opts) => {
+  const scopedExecJson = async (toolName, cmd, cmdArgs, opts) => {
     directExecCalls += 1;
-    return execJson(
+    const out = await execJson(
       toolName,
       cmd,
       cmdArgs,
       withRunSignal(opts),
     );
+    directExecChars += measurePayloadChars(out);
+    return out;
   };
 
   let timer = null;
@@ -1246,7 +1407,13 @@ export async function executeProgram({
   const trackedCalls = typeof getToolCallCount === 'function' ? Number(getToolCallCount()) || 0 : 0;
   const toolCalls = Math.max(0, trackedCalls + directExecCalls);
   const turnsSaved = Math.max(0, toolCalls - 1);
-  const sessionStats = typeof getSessionStats === 'function' ? getSessionStats({ toolCalls, turnsSaved }) : null;
+  const upstreamChars = Math.max(
+    0,
+    (typeof getUpstreamChars === 'function' ? Number(getUpstreamChars()) || 0 : 0) + directExecChars,
+  );
+  let sessionStats = upstreamChars === 0 && typeof getSessionStats === 'function'
+    ? getSessionStats({ toolCalls, turnsSaved, tokensSaved: 0 })
+    : null;
   const stats = {
     toolCalls,
     turnsSaved,
@@ -1309,6 +1476,25 @@ export async function executeProgram({
   const forceSpill = Boolean(alwaysSpill);
   let serialized = forceSpill ? null : serialize(null);
   let truncated = serialized ? serialized.text.length > maxChars : false;
+  if (upstreamChars > 0) {
+    const probeText = serialized ? serialized.text : serialize(null).text;
+    const probeTruncated = probeText.length > maxChars;
+    const effectiveReturnedChars = probeTruncated ? maxChars : probeText.length;
+    // Estimated tokens saved (~4 chars/token) when upstream payloads were filtered or spilled.
+    const charsAvoided = Math.max(0, upstreamChars - effectiveReturnedChars);
+    const tokensSaved = charsAvoided > 0 ? Math.round(charsAvoided / 4) : 0;
+    if (tokensSaved > 0) {
+      stats.tokensSaved = tokensSaved;
+    }
+    if (typeof getSessionStats === 'function') {
+      sessionStats = getSessionStats({ toolCalls, turnsSaved, tokensSaved });
+      stats.session = sessionStats;
+    }
+    if (!forceSpill && (tokensSaved > 0 || sessionStats)) {
+      serialized = serialize(null);
+      truncated = serialized.text.length > maxChars;
+    }
+  }
   const shouldSpill = forceSpill || truncated;
 
   let outPath = null;

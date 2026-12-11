@@ -6,7 +6,7 @@
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
-import { createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
+import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
 import { mergeSignals } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
@@ -78,9 +78,21 @@ function schemaReadSpill() {
       offset: { type: 'integer', minimum: 0, description: 'Character offset to start reading from.' },
       maxChars: { type: 'integer', minimum: 1, description: 'Maximum characters to return (default 20000).' },
       query: { type: 'string', description: 'Regex source; when set, returns matching excerpts with absolute offsets instead of a page.' },
+      all: { type: 'boolean', description: 'Search across all spill files in the spill directory (requires query).' },
       flags: { type: 'string', description: 'Regex flags for query, a subset of "imsu" (default none).' },
       maxMatches: { type: 'integer', minimum: 1, description: 'Maximum matches to return with query (default 50, max 500).' },
       contextChars: { type: 'integer', minimum: 0, description: 'Characters of context before/after each match (default 120, max 2000).' },
+    },
+    additionalProperties: false,
+  };
+}
+
+function schemaListSpills() {
+  return {
+    type: 'object',
+    properties: {
+      limit: { type: 'integer', minimum: 1, description: 'Maximum number of recent spill files to return.' },
+      sinceMs: { type: 'number', description: 'Only include spills with mtimeMs >= sinceMs (epoch ms).' },
     },
     additionalProperties: false,
   };
@@ -104,6 +116,7 @@ export async function runMcpServer({
   allowTools = null,
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
+  spillIndex = false,
 }) {
   // stdout is the JSON-RPC transport. A finished or aborted program can still
   // fire timers or floating promises, and those writes must never reach the
@@ -194,7 +207,7 @@ export async function runMcpServer({
   let queueTail = Promise.resolve();
   let writeChain = Promise.resolve();
   let readline = null;
-  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0 };
+  const sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, tokensSaved: 0 };
 
   function send(payload) {
     if (shuttingDown) return writeChain;
@@ -381,7 +394,7 @@ export async function runMcpServer({
       : DEFAULT_CATALOG_LIMIT_CHARS;
 
     if (effectiveLimit === 0) {
-      return [
+      const zeroTools = [
         {
           name: 'run_code',
           title: 'Run a code-mode program',
@@ -401,6 +414,15 @@ export async function runMcpServer({
           inputSchema: schemaListTools(),
         },
       ];
+      if (spillIndex) {
+        zeroTools.push({
+          name: 'list_spills',
+          title: 'List spilled outputs',
+          description: 'List spill files in the spill directory ordered newest-first without reading their bodies.',
+          inputSchema: schemaListSpills(),
+        });
+      }
+      return zeroTools;
     }
 
     const entries = await ensureCatalog();
@@ -447,6 +469,14 @@ export async function runMcpServer({
         title: 'List callable tools',
         description: 'List callable tools with compact parameter hints. The catalog was too large to embed in run_code, so use this once.',
         inputSchema: schemaListTools(),
+      });
+    }
+    if (spillIndex) {
+      tools.push({
+        name: 'list_spills',
+        title: 'List spilled outputs',
+        description: 'List spill files in the spill directory ordered newest-first without reading their bodies.',
+        inputSchema: schemaListSpills(),
       });
     }
     return tools;
@@ -516,11 +546,13 @@ export async function runMcpServer({
         timeoutTimer.unref?.();
         try {
           let runToolCalls = 0;
+          let runUpstreamChars = 0;
           const runIncludeStack = typeof args?.includeStack === 'boolean' ? args.includeStack : Boolean(includeStack);
           const scopeTools = createScopedTools(registry, {
             signal: controller.signal,
             isAllowed,
             onToolCall: () => { runToolCalls += 1; },
+            onToolResult: (_name, val) => { runUpstreamChars += measurePayloadChars(val); },
           });
           const runUnavailable = new Set();
           return await executeProgram({
@@ -541,11 +573,18 @@ export async function runMcpServer({
             isolateProcess: true,
             getUnavailable: () => [...runUnavailable],
             getToolCallCount: () => runToolCalls,
-            getSessionStats: ({ toolCalls, turnsSaved }) => {
+            getUpstreamChars: () => runUpstreamChars,
+            getSessionStats: ({ toolCalls, turnsSaved, tokensSaved = 0 }) => {
               sessionStats.runs += 1;
               sessionStats.toolCalls += toolCalls;
               sessionStats.turnsSaved += turnsSaved;
-              return { ...sessionStats };
+              sessionStats.tokensSaved += tokensSaved;
+              return {
+                runs: sessionStats.runs,
+                toolCalls: sessionStats.toolCalls,
+                turnsSaved: sessionStats.turnsSaved,
+                ...(sessionStats.tokensSaved > 0 ? { tokensSaved: sessionStats.tokensSaved } : {}),
+              };
             },
             listTools: async (filter) => {
               const entries = await ensureCatalog();
@@ -564,10 +603,12 @@ export async function runMcpServer({
                 throw new ToolCallError(String(name), `tool not allowed by --allow-tools: ${name}`);
               }
               runToolCalls += 1;
-              return registry.call(String(name), input ?? {}, {
+              const res = await registry.call(String(name), input ?? {}, {
                 ...(opts ?? {}),
                 signal: mergeSignals(controller.signal, opts?.signal),
               });
+              runUpstreamChars += measurePayloadChars(res);
+              return res;
             },
           });
         } finally {
@@ -582,70 +623,12 @@ export async function runMcpServer({
     }
   }
 
-  const MAX_GREP_MATCH_CHARS = 500;
-  const MAX_GREP_PAYLOAD_CHARS = 20000;
-
-  function trimGrepText(text) {
-    if (typeof text !== 'string' || text.length <= MAX_GREP_MATCH_CHARS) return text;
-    let cut = MAX_GREP_MATCH_CHARS;
-    // Cutting between the two halves of a surrogate pair leaves a lone code unit, which travels as
-    // U+FFFD through JSON and UTF-8: move the cut back to the start of the pair.
-    const last = text.charCodeAt(cut - 1);
-    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
-    return `${text.slice(0, cut)}…[truncated]`;
-  }
-
-  // The model pays for every character in this payload, so cap each match and the total, and say so.
-  function capGrepPayload(found) {
-    const capHint = (dropped) => `${found.hint ? `${found.hint}; ` : ''}payload capped at ${MAX_GREP_PAYLOAD_CHARS} chars and ${MAX_GREP_MATCH_CHARS} per match: narrow the pattern or lower maxMatches/contextChars (dropped ${dropped})`;
-    // `payloadTruncated`, `droppedMatches` and `hint` are serialized together with the matches, so
-    // their worst case has to leave the budget *before* trimming. Adding them after the size check
-    // overshot the cap by exactly their length.
-    const reserve = JSON.stringify({
-      truncated: true,
-      payloadTruncated: true,
-      droppedMatches: Number.MAX_SAFE_INTEGER,
-      hint: capHint(Number.MAX_SAFE_INTEGER),
-    }).length;
-    const budget = MAX_GREP_PAYLOAD_CHARS - reserve;
-    let fieldTrimmed = false;
-    const trimField = (text) => {
-      const out = trimGrepText(text);
-      if (out !== text) fieldTrimmed = true;
-      return out;
-    };
-    const matches = Array.isArray(found.matches)
-      ? found.matches.map((m) => ({
-        ...m,
-        match: trimField(m.match),
-        before: trimField(m.before),
-        after: trimField(m.after),
-      }))
-      : [];
-    const capped = { ...found, matches, returned: matches.length };
-    if (fieldTrimmed) capped.truncated = true;
-    let payload = JSON.stringify(capped);
-    let dropped = 0;
-    // A payload that already fits the cap gets no reserve charged against it: subtracting the reserve
-    // unconditionally used to discard a whole match from a 19 900-char payload that was never trimmed.
-    if (payload.length <= MAX_GREP_PAYLOAD_CHARS) return capped;
-    while (payload.length > budget && capped.matches.length > 0) {
-      capped.matches.pop();
-      capped.returned = capped.matches.length;
-      capped.truncated = true;
-      payload = JSON.stringify(capped);
-      dropped += 1;
-    }
-    if (dropped > 0) {
-      capped.payloadTruncated = true;
-      capped.droppedMatches = dropped;
-      capped.hint = capHint(dropped);
-    }
-    return capped;
-  }
-
   async function handleReadSpill(id, args) {
     try {
+      if (args?.all !== undefined && typeof args.all !== 'boolean') {
+        throw new Error('read_spill: all must be a boolean');
+      }
+      const all = args?.all === true;
       const target = {
         name: typeof args?.name === 'string' ? args.name : undefined,
         path: typeof args?.path === 'string' ? args.path : undefined,
@@ -656,12 +639,16 @@ export async function runMcpServer({
         }
         const found = grepSpill(outDir, {
           ...target,
+          all,
           pattern: args.query,
           flags: typeof args?.flags === 'string' ? args.flags : undefined,
           maxMatches: args?.maxMatches,
           contextChars: args?.contextChars,
         });
-        return toolText(id, JSON.stringify(capGrepPayload(found)));
+        return toolText(id, JSON.stringify(all ? found : capGrepPayload(found)));
+      }
+      if (all) {
+        throw new Error('read_spill: all: true requires query');
       }
       const page = readSpillPage(outDir, {
         ...target,
@@ -698,6 +685,17 @@ export async function runMcpServer({
     }
     if (name === 'run_code') return handleRunCode(id, args);
     if (name === 'read_spill') return handleReadSpill(id, args);
+    if (name === 'list_spills' && spillIndex) {
+      try {
+        const spills = listSpills(outDir, {
+          limit: args?.limit,
+          sinceMs: args?.sinceMs,
+        });
+        return toolText(id, JSON.stringify({ spills }));
+      } catch (e) {
+        return toolError(id, e instanceof Error ? e.message : String(e));
+      }
+    }
     if (name === 'list_tools') {
       const entries = await ensureCatalog();
       const needle = args?.filter ? String(args.filter).toLowerCase() : null;

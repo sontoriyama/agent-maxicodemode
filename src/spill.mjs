@@ -57,8 +57,10 @@ function canonicalCwd(cwd = process.cwd()) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-export function resolveOutDirConfig(env = process.env, cwd = process.cwd()) {
-  const explicitRaw = env?.CODEMODE_OUT_DIR?.trim();
+export function resolveOutDirConfig(env = process.env, cwd = process.cwd(), explicitDir = null) {
+  const explicitRaw = (typeof explicitDir === 'string' ? explicitDir.trim() : '')
+    || env?.CODEMODE_SPILL_DIR?.trim()
+    || env?.CODEMODE_OUT_DIR?.trim();
   if (explicitRaw) {
     return {
       outDir: resolve(cwd, explicitRaw),
@@ -267,6 +269,65 @@ export function resolveSpillTarget(outDirOrConfig, nameOrPath) {
     throw new Error('spill.read target must be a regular file');
   }
   return real;
+}
+
+function parseSpillProgram(name) {
+  const match = SPILL_FILENAME_RE.exec(name);
+  return match ? name.slice(0, match.index) : name.replace(/\.json$/i, '');
+}
+
+export function listSpills(outDirOrConfig, { limit, sinceMs } = {}) {
+  if (limit !== undefined && limit !== null) {
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1) {
+      throw new TypeError('spill.list({ limit }) expects a positive integer');
+    }
+  }
+  if (sinceMs !== undefined && sinceMs !== null) {
+    if (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs)) {
+      throw new TypeError('spill.list({ sinceMs }) expects a finite number (epoch ms)');
+    }
+  }
+
+  const config = normalizeOutConfig(outDirOrConfig);
+  if (!existsSync(config.outDir)) return [];
+  if (config.isManagedTemp) {
+    assertOwnedPrivateDir(config.rootDir);
+    assertOwnedPrivateDir(config.outDir);
+  }
+
+  let baseReal;
+  let entries;
+  try {
+    baseReal = realpath(config.outDir);
+    entries = readdirSync(baseReal);
+  } catch {
+    return [];
+  }
+
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json') || entry.startsWith('.tmp.')) continue;
+    try {
+      const candidate = resolve(baseReal, entry);
+      const lst = lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const real = realpath(candidate);
+      if (!isInsideDir(baseReal, real)) continue;
+      if (sinceMs !== undefined && sinceMs !== null && lst.mtimeMs < sinceMs) continue;
+      files.push({
+        name: entry,
+        path: real,
+        bytes: lst.size,
+        mtimeMs: lst.mtimeMs,
+        program: parseSpillProgram(entry),
+      });
+    } catch {
+      continue;
+    }
+  }
+
+  files.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (b.name > a.name ? 1 : b.name < a.name ? -1 : 0));
+  return limit !== undefined && limit !== null ? files.slice(0, limit) : files;
 }
 
 export function listRecentSpillSiblings(

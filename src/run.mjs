@@ -21,6 +21,7 @@ import {
   executeProgram,
   ExecutionTimeoutError,
   formatBoundedEnvelope,
+  measurePayloadChars,
   MIN_MAX_CHARS,
   parseIncludeStackEnv,
   parseMaxChars,
@@ -106,6 +107,8 @@ export function parseCliArgs(argv, env = process.env) {
     plugins: hasEnvPlugins ? parsePluginList(env.CODEMODE_PLUGINS) : [],
     deprecatedNoDefaultPlugins: false,
     alwaysSpill: false,
+    spillDir: null,
+    spillIndex: false,
     includeStack: parseIncludeStackEnv(env.CODEMODE_INCLUDE_STACK),
     listFilter: null,
     skillTarget: 'default',
@@ -173,6 +176,19 @@ export function parseCliArgs(argv, env = process.env) {
       opts.deprecatedNoDefaultPlugins = true;
     } else if (arg === '--always-spill') {
       opts.alwaysSpill = true;
+    } else if (arg === '--spill-dir') {
+      if (i + 1 >= argv.length || argv[i + 1].trim() === '' || argv[i + 1].startsWith('-')) {
+        throw new Error('--spill-dir requires a directory path');
+      }
+      opts.spillDir = argv[++i];
+    } else if (arg.startsWith('--spill-dir=')) {
+      const dir = arg.slice('--spill-dir='.length);
+      if (dir.trim() === '' || dir.startsWith('-')) {
+        throw new Error('--spill-dir requires a directory path');
+      }
+      opts.spillDir = dir;
+    } else if (arg === '--spill-index') {
+      opts.spillIndex = true;
     } else if (arg === '--include-stack') {
       opts.includeStack = true;
     } else if (arg === '--validate' || arg === '--dry-run') {
@@ -398,12 +414,12 @@ export function isDirectCliRun(argv1 = process.argv[1], moduleUrl = import.meta.
 function usageText() {
   return [
     'usage:',
-    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
-    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode <program.mjs> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode --body-file <file> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode --code|-e <jsBody> [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
+    '  mcp-code-mode -|--stdin [jsonArgs] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--spill-dir <dir>] [--always-spill] [--include-stack] [--validate|--dry-run]',
     '  mcp-code-mode --list-tools [filter] [--manifest <file>] [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>]',
-    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--always-spill] [--include-stack]',
+    '  mcp-code-mode --serve-mcp [--mcp-config <file>] [--mcp "alias=cmd|url"] [--plugins <csv>] [--allow-tools <csv>] [--timeout-ms <n>] [--catalog-limit <n>] [--spill-dir <dir>] [--spill-index] [--always-spill] [--include-stack]',
     `  mcp-code-mode --print-skill [${Object.keys(SKILL_FILES).join('|')}]`,
     '  mcp-code-mode --doctor [--mcp-config <file>] [--skill-path <file>] [--skills <warn|error|strict|off>]',
     `  mcp-code-mode --install-skill <all|${Object.keys(SKILL_FILES).join('|')}> [--skill-path <file>] [--force]`,
@@ -497,7 +513,7 @@ async function main() {
       : (opts.skillPath ? 'error' : 'warn');
     const report = runDoctor({
       version: VERSION,
-      outDir: resolveOutDirConfig(),
+      outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
       mcpConfigPath: opts.mcpConfigPath,
       skillPath: opts.skillPath,
       skillsPolicy: effectiveSkillsPolicy,
@@ -599,12 +615,13 @@ async function main() {
       version: VERSION,
       registry,
       mcpBridge,
-      outDir: resolveOutDirConfig(),
+      outDir: resolveOutDirConfig(process.env, process.cwd(), opts.spillDir),
       alwaysSpill: opts.alwaysSpill,
       includeStack: opts.includeStack,
       allowTools: opts.allowTools,
       timeoutMs: opts.timeoutMs,
       catalogLimit: opts.catalogLimit,
+      spillIndex: opts.spillIndex,
     });
     return;
   }
@@ -669,7 +686,7 @@ async function main() {
   const spillStem = (opts.mode === 'file' || opts.mode === 'body-file')
     ? (basename(opts.programPath, extname(opts.programPath)) || programLabel)
     : programLabel;
-  const outConfig = resolveOutDirConfig();
+  const outConfig = resolveOutDirConfig(process.env, process.cwd(), opts.spillDir);
   const maxChars = parseMaxChars();
 
   let source;
@@ -718,10 +735,12 @@ async function main() {
 
   const cliController = new AbortController();
   let cliToolCalls = 0;
+  let cliUpstreamChars = 0;
   const scopedRegistry = createScopedTools(registry, {
     signal: cliController.signal,
     isAllowed,
     onToolCall: () => { cliToolCalls += 1; },
+    onToolResult: (_name, val) => { cliUpstreamChars += measurePayloadChars(val); },
   });
   const runUnavailable = new Set();
   const cliListTools = async (filter) => {
@@ -743,10 +762,12 @@ async function main() {
       throw new ToolCallError(toolName, `tool not allowed by --allow-tools: ${toolName}`);
     }
     cliToolCalls += 1;
-    return registry.call(toolName, input ?? {}, {
+    const res = await registry.call(toolName, input ?? {}, {
       ...(callOpts ?? {}),
       signal: mergeSignals(cliController.signal, callOpts?.signal),
     });
+    cliUpstreamChars += measurePayloadChars(res);
+    return res;
   };
 
   let outcome;
@@ -778,6 +799,7 @@ async function main() {
         callTool: cliCallTool,
         getUnavailable: () => [...runUnavailable],
         getToolCallCount: () => cliToolCalls,
+        getUpstreamChars: () => cliUpstreamChars,
         isolateProcess: true,
         emptySourceMessage: opts.mode === 'stdin'
           ? 'stdin program is empty'
