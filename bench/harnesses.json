@@ -1,0 +1,53 @@
+{
+  "$comment": "Headless distribution probes: which locally installed agents can actually reach the codemode MCP server. `headless` is the agent's own non-interactive flag set; {prompt} is replaced by the probe text. `skillTarget` maps to --install-skill.",
+  "promptFile": "prompts/probe.md",
+  "harnesses": [
+    {
+      "id": "pi",
+      "label": "Pi",
+      "bin": "pi",
+      "versionArgs": ["--version"],
+      "headless": ["-p", "{prompt}"],
+      "mcpTarget": "pi",
+      "skillTarget": "pig",
+      "notes": "Pi 1.8 runs QuickJS in-process (native code mode); the expected win here is the spill index, not context savings."
+    },
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "bin": "claude",
+      "versionArgs": ["--version"],
+      "headless": ["-p", "{prompt}"],
+      "mcpTarget": "claude",
+      "notes": "Reads ~/.claude.json mcpServers; has native code execution, so the pitch is the spill index again."
+    },
+    {
+      "id": "codex",
+      "label": "Codex CLI",
+      "bin": "codex",
+      "versionArgs": ["--version"],
+      "headless": ["exec", "{prompt}"],
+      "mcpTarget": "codex",
+      "notes": "TOML config at ~/.codex/config.toml; no native code mode to compare against."
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini CLI",
+      "bin": "gemini",
+      "versionArgs": ["--version"],
+      "headless": ["-p", "{prompt}"],
+      "mcpTarget": "gemini",
+      "skillTarget": "antigravity",
+      "notes": "Config at ~/.gemini/settings.json; it also has hooks, which is why it is interesting for a later hook design."
+    },
+    {
+      "id": "opencode",
+      "label": "opencode",
+      "bin": "opencode",
+      "versionArgs": ["--version"],
+      "headless": ["run", "{prompt}"],
+      "mcpTarget": "opencode",
+      "notes": "JSONC config; --setup reports it unsupported, so this probe measures the gap."
+    }
+  ]
+}
