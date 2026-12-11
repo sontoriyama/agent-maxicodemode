@@ -5,7 +5,11 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.13] - 2026-12-11
+
+Patch release: MCP `2026-07-28` stateless HTTP servers are reachable again, spilled payloads are searchable
+without re-running the program, and the Command Code skill no longer claims that harness has no Code Mode.
+No contract, flag, default or envelope removals; the only additions are `spill.grep` and `read_spill({ query })`.
 
 ### Fixed
 
@@ -31,6 +35,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`skills/commandcode/SKILL.md` corrected:** Command Code ships a native `codemode`, so the skill no longer
   claims the harness has no Code Mode. It now says what this CLI adds on top of `codemode`: CLI plugins
   (`gh`, `engram`), searchable spill, `--serve-mcp` catalog collapse, and cross-harness portability.
+
+### Documentation
+
+- **Bench baseline re-measured (`README.md`, `2026-12-11`):** the static three-tool schema now reads ~654 tok
+  (was ~532) because `read_spill` documents `query` / `flags` / `maxMatches` / `contextChars`, so the
+  `--catalog-limit 0` savings are -88% / -90% / -42% (was -91% / -92% / -53%) and the default-budget savings
+  -63% / -70% (was -66% / -72%). Wall-clock rows moved within run-to-run noise (±10%).
 
 ## [0.10.12] - 2026-12-10
 
