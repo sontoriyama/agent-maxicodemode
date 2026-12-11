@@ -554,37 +554,18 @@ function compileGrepRegExp(pattern, flags) {
   }
 }
 
-// A regex anchored at the text start/end only tells the truth against the whole file.
-// Walks the source so an escaped `\^` and a `$` inside a character class are not mistaken for anchors.
-function hasEdgeAnchors(source) {
-  let inClass = false;
-  for (let i = 0; i < source.length; i += 1) {
-    const ch = source[i];
-    if (ch === '\\') {
-      i += 1;
-      continue;
-    }
-    if (inClass) {
-      if (ch === ']') inClass = false;
-      continue;
-    }
-    if (ch === '[') {
-      inClass = true;
-      continue;
-    }
-    if (ch === '^' || ch === '$') return true;
-  }
-  return false;
-}
-
 function isLowSurrogate(code) {
   return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff;
 }
 
 // Search inside a spilled output without re-running the program and without
 // loading the whole file into the caller's context: return the matches with
 // their absolute offsets and let the caller page with spill.read.
-export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS } = {}) {
+export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatches, contextChars, onImplicitRead, inMemoryLimitBytes = GREP_INMEMORY_LIMIT_BYTES, windowKeepChars = GREP_WINDOW_KEEP_CHARS, stats } = {}) {
   const target = resolveSpillTarget(outDirOrConfig, name ?? path);
   if (name === undefined && path === undefined && typeof onImplicitRead === 'function') {
     onImplicitRead({ path: target, name: basename(target) });
@@ -614,8 +595,12 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
     let m;
     while ((m = re.exec(haystack)) !== null) {
       const absStart = baseOffset + m.index;
-      const from = Math.max(0, absStart - context);
-      const to = absStart + m[0].length + context;
+      let from = Math.max(0, absStart - context);
+      let to = absStart + m[0].length + context;
+      // Same rule as the streaming path: `contextChars` counts UTF-16 code units, so an odd count can
+      // land mid-pair. Pull the cut back to the start of the pair instead of emitting a lone surrogate.
+      if (from > 0 && isLowSurrogate(haystack.charCodeAt(from - baseOffset))) from -= 1;
+      if (to > 0 && isHighSurrogate(haystack.charCodeAt(to - baseOffset - 1))) to -= 1;
       matches.push({
         offset: absStart,
         match: m[0],
@@ -658,6 +643,11 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
   let scanned = 0;
   let readBytes = 0;
   const margin = Math.max(context + 1, windowKeepChars);
+  // Optional instrumentation: callers that pass an object get the chunk count and the largest the
+  // carried window ever grew, which is what tells a bounded O(N) pass apart from the OOM/O(N^2) one.
+  const notePeak = () => {
+    if (stats) stats.windowPeakChars = Math.max(stats.windowPeakChars ?? 0, window.length);
+  };
   try {
     for (;;) {
       const bytes = readSync(fd, buffer, 0, buffer.length, readBytes);
@@ -665,17 +655,38 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
       window += bytes === 0 ? decoder.end() : decoder.write(buffer.subarray(0, bytes));
       const end = windowStart + window.length;
       const atEof = bytes === 0;
+      if (stats) stats.chunks = (stats.chunks ?? 0) + 1;
+      notePeak();
       // Hold back the tail until the next chunk arrives, so neither a match nor an `after` slice is
       // decided on half the text at the buffer boundary.
       const scanLimit = atEof ? window.length : Math.max(0, window.length - margin);
-      re.lastIndex = Math.max(0, scanned - windowStart);
       if (scanLimit > 0) {
-        const hay = window.slice(0, scanLimit);
+        re.lastIndex = Math.max(0, scanned - windowStart);
         let m;
-        while ((m = re.exec(hay)) !== null) {
+        // Two reasons to stop early, with different consequences for `scanned` below.
+        let stoppedOnContext = false;
+        // `re` runs over the whole window, never over a slice at `scanLimit`: slicing would hand the
+        // engine an artificial end of string and shorten quantifiers like `NEEDLE\d+` at the border.
+        while ((m = re.exec(window)) !== null) {
           const absStart = windowStart + m.index;
-          const from = Math.max(0, absStart - context);
-          const to = absStart + m[0].length + context;
+          // Past `scanLimit` the match is left for the next chunk, unconsumed: nothing before the
+          // limit can hide a match that starts after it.
+          if (!atEof && m.index >= scanLimit) break;
+          // The match is known but its trailing context still depends on unread text. Defer it and
+          // keep `scanned` at or before `m.index` so neither the match nor its `before` is lost.
+          if (!atEof && m[0].length < windowKeepChars && absStart + m[0].length + context > end) {
+            // Everything before `absStart` was already scanned and had no match: release it now, or
+            // `scanned` freezes here and every chunk rescans the whole window (O(N^2), unbounded peak).
+            scanned = Math.max(scanned, absStart);
+            stoppedOnContext = true;
+            break;
+          }
+          let from = Math.max(0, absStart - context);
+          let to = absStart + m[0].length + context;
+          // `contextChars` counts UTF-16 code units, so an odd count can land mid-pair. Never emit a
+          // lone surrogate: pull the cut back to the start of the pair instead of widening it.
+          if (from > 0 && isLowSurrogate(window.charCodeAt(from - windowStart))) from -= 1;
+          if (to > 0 && isHighSurrogate(window.charCodeAt(to - windowStart - 1))) to -= 1;
           matches.push({
             offset: absStart,
             match: m[0],
@@ -688,6 +699,12 @@ export function grepSpill(outDirOrConfig, { name, path, pattern, flags, maxMatch
             break;
           }
           re.lastIndex = scanned - windowStart;
+        }
+        // Everything before `scanLimit` is settled whether or not it matched, so let `scanned`
+        // advance anyway. Without this, a file with no matches froze `scanned` at 0: `dropTo` never
+        // moved, the window grew to the whole file (OOM) and every chunk rescanned from zero.
+        if (!hitLimit && !stoppedOnContext) {
+          scanned = Math.max(scanned, windowStart + scanLimit);
         }
       }
       if (hitLimit || atEof) {

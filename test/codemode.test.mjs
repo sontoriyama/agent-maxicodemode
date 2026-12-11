@@ -2056,3 +2056,182 @@ test('spill.grep streaming path: match straddling a chunk border, full context, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// --- Ronda 2 de gate: el bucle streaming de grepSpill -------------------------
+// El gate demostró que `scanned` solo avanzaba dentro del while de matches, así que
+// sin matches la ventana no se recortaba nunca (OOM) y el regex re-escaneaba desde 0
+// en cada chunk (O(N^2)). Estos tests instrumentan el tamaño máximo de la ventana y
+// exigen matches completos que cruzan `scanLimit`.
+const GREP_CHUNK_CHARS = 64 * 1024;
+
+function assertWindowBounded(stats, windowKeepChars, label) {
+  assert.ok(stats, 'the streaming path must report stats');
+  assert.ok(stats.chunks > 1, `${label}: the file must span several chunks, saw ${stats.chunks}`);
+  const ceiling = windowKeepChars + GREP_CHUNK_CHARS * 2;
+  assert.ok(
+    stats.windowPeakChars <= ceiling,
+    `${label}: the carried window must stay bounded (peak ${stats.windowPeakChars} > ${ceiling}); ` +
+    'an unbounded window is the OOM/O(N^2) regression',
+  );
+}
+
+test('spill.grep streaming: a late match after a long matchless prefix keeps the window bounded', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-grep-late-'));
+  try {
+    // ~600 KB with zero matches before the only hit: with the bug, `scanned` froze at 0,
+    // `dropTo` never advanced and the whole file piled up in `window`.
+    const prefix = 'a'.repeat(600 * 1024);
+    const text = `${prefix}NEEDLE${'z'.repeat(1000)}`;
+    const file = join(dir, 'late.json');
+    writeFileSync(file, text);
+    const stats = {};
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'NEEDLE',
+      contextChars: 20,
+      inMemoryLimitBytes: 1,
+      windowKeepChars: 8192,
+      stats,
+    });
+    assert.equal(found.windowed, true, 'the streaming path must actually run');
+    assert.equal(found.returned, 1, 'the late match is still found');
+    assert.equal(found.matches[0].offset, text.indexOf('NEEDLE'));
+    assert.equal(found.matches[0].before.length, 20, 'the before-context is complete');
+    assertWindowBounded(stats, 8192, 'late match');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep streaming: a match deferred by its trailing context does not retain an extra chunk', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-grep-ctx-'));
+  try {
+    const windowKeepChars = 8192;
+    const context = 20;
+    // The first and only match is 8185 chars long: too long to be decided before the window ends
+    // (`absStart + 8185 + context > end`), short enough to be known before the hold-back margin
+    // (`< windowKeepChars`). That is exactly the deferral branch. While `scanned` stayed frozen at 0
+    // there, `dropTo` could not move either, so the whole first chunk was carried into the next one.
+    const offset = 57336; // inside (end - 8185 - context, end - 8192) for end = 64 KiB
+    const text = `${'b'.repeat(offset)}${'a'.repeat(8185)}${'b'.repeat(100_000)}`;
+    const file = join(dir, 'deferred.txt');
+    writeFileSync(file, text);
+    const stats = {};
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'a{8185}',
+      contextChars: context,
+      inMemoryLimitBytes: 1,
+      windowKeepChars,
+      stats,
+    });
+    assert.equal(found.windowed, true, 'the streaming path must actually run');
+    assert.equal(found.returned, 1, 'the deferred match is reported once its context is readable');
+    assert.equal(found.matches[0].offset, offset);
+    assert.equal(found.matches[0].before.length, context, 'the before-context survives the deferral');
+    assert.equal(found.matches[0].after.length, context, 'the after-context survives the deferral');
+    // Tighter than `assertWindowBounded`: a deferral may keep `context` chars before the match, never
+    // a whole extra chunk. With `scanned` frozen the peak reached two full chunks (131072).
+    const ceiling = windowKeepChars + GREP_CHUNK_CHARS + context * 2;
+    assert.ok(
+      stats.windowPeakChars <= ceiling,
+      `a deferred match must not retain an extra chunk (peak ${stats.windowPeakChars} > ${ceiling})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep streaming: a quantifier that starts exactly at scanLimit is not cut short', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-grep-scanlimit-'));
+  try {
+    const windowKeepChars = 8192;
+    const context = 20;
+    const margin = Math.max(context + 1, windowKeepChars);
+    const scanLimit = GREP_CHUNK_CHARS - margin; // first chunk is exactly GREP_CHUNK_CHARS of ASCII
+    // `NEEDLE\d+` begins right at scanLimit, so a `hay = window.slice(0, scanLimit)` view
+    // sees an artificial end-of-string and matches only `NEEDLE` (or nothing at all).
+    const text = `${'a'.repeat(scanLimit)}NEEDLE12345${'b'.repeat(200)}`;
+    const file = join(dir, 'quantifier.json');
+    writeFileSync(file, text);
+    const stats = {};
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'NEEDLE\\d+',
+      contextChars: context,
+      inMemoryLimitBytes: 1,
+      windowKeepChars,
+      stats,
+    });
+    assert.equal(found.windowed, true);
+    assert.equal(found.returned, 1);
+    assert.equal(found.matches[0].match, 'NEEDLE12345', 'the quantifier must not be cut at scanLimit');
+    assert.equal(found.matches[0].offset, scanLimit);
+    assertWindowBounded(stats, windowKeepChars, 'quantifier at scanLimit');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep streaming: a literal split exactly at scanLimit is still matched', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-grep-split-'));
+  try {
+    const windowKeepChars = 8192;
+    const context = 20;
+    const margin = Math.max(context + 1, windowKeepChars);
+    const scanLimit = GREP_CHUNK_CHARS - margin;
+    // "NEE" ends exactly at scanLimit and "DLE" starts there: once `scanned` advances to
+    // `windowStart + scanLimit`, the first half must not be skipped for good.
+    const text = `${'a'.repeat(scanLimit - 3)}NEEDLE${'b'.repeat(400)}`;
+    const file = join(dir, 'split.json');
+    writeFileSync(file, text);
+    const stats = {};
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'NEEDLE',
+      contextChars: context,
+      inMemoryLimitBytes: 1,
+      windowKeepChars,
+      stats,
+    });
+    assert.equal(found.windowed, true);
+    assert.equal(found.returned, 1, 'a literal straddling scanLimit must not be lost');
+    assert.equal(found.matches[0].offset, scanLimit - 3);
+    assert.equal(found.matches[0].match, 'NEEDLE');
+    assertWindowBounded(stats, windowKeepChars, 'literal split at scanLimit');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('spill.grep streaming: trimming the window never leaves a lone surrogate in the contexts', async () => {
+  const { grepSpill } = await import(pathToFileURL(resolve('src/executor.mjs')).href);
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-grep-surrogate-'));
+  try {
+    // Emojis (2 code units each) everywhere, so any odd-character cut lands mid-pair.
+    const body = '😀'.repeat(200 * 1024);
+    const text = `${body}NEEDLE${body}`;
+    const file = join(dir, 'emoji.json');
+    writeFileSync(file, text);
+    const found = grepSpill(dir, {
+      path: file,
+      pattern: 'NEEDLE',
+      contextChars: 40,
+      inMemoryLimitBytes: 1,
+      windowKeepChars: 8191, // odd on purpose: an unguarded cut would split a surrogate pair
+    });
+    assert.equal(found.windowed, true);
+    assert.equal(found.returned, 1);
+    const m = found.matches[0];
+    const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    assert.equal(LONE.test(m.before), false, 'before-context must not start with a low surrogate');
+    assert.equal(LONE.test(m.after), false, 'after-context must not end with a high surrogate');
+    assert.equal(m.offset, text.indexOf('NEEDLE'), 'the offset stays exact');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

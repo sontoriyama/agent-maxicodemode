@@ -1017,3 +1017,147 @@ test('read_spill with query searches the spilled payload instead of paging it', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('read_spill with query never exceeds MAX_GREP_PAYLOAD_CHARS, hint fields included', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-cap-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    // Every row matches and carries long context, so the payload has to be trimmed and the
+    // bookkeeping fields (payloadTruncated/droppedMatches/hint) are serialized too. When those
+    // were appended after the size check, the final payload overshot the cap.
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: {
+        code: "const rows = Array.from({ length: 400 }, (_, i) => `${'p'.repeat(60)}NEEDLE${'q'.repeat(60)}${i}`); return { text: rows.join('\\n') };",
+      },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    assert.ok(envelope.spill?.path, 'expected a spill path');
+
+    const searched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'NEEDLE', contextChars: 200 },
+    }).promise;
+    const text = searched.result.content[0].text;
+    const found = JSON.parse(text);
+    assert.equal(found.returned, found.matches.length);
+    assert.ok(found.payloadTruncated === true, 'the payload must report that it was capped');
+    assert.ok(found.droppedMatches > 0, 'and how many matches were dropped');
+    assert.ok(
+      text.length <= 20000,
+      `the serialized payload must stay under MAX_GREP_PAYLOAD_CHARS, got ${text.length}`,
+    );
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read_spill with query keeps every match when the payload already fits the cap', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-fit-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: "const rows = Array.from({ length: 400 }, (_, i) => `NEEDLE${i}`); return { text: rows.join('\\n') };" },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+
+    // 355 matches serialize to 19 945 chars: under the 20 000 cap, so nothing has to be dropped. The
+    // reserve for the bookkeeping fields (~150 chars) used to be subtracted unconditionally, and the
+    // while loop then dropped a match from a payload that was never going to grow.
+    const searched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'NEEDLE', contextChars: 0, maxMatches: 355 },
+    }).promise;
+    const text = searched.result.content[0].text;
+    const found = JSON.parse(text);
+    assert.ok(text.length <= 20000, `the payload fits the cap, got ${text.length}`);
+    assert.equal(found.returned, 355, 'a payload that fits must not lose a match');
+    assert.equal(found.payloadTruncated, undefined, 'and must not be flagged as capped');
+    assert.equal(found.droppedMatches, undefined);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function hasLoneSurrogate(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+test('read_spill with query never splits a surrogate pair at the 500-char match cap', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-surrogate-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    // The match is 499 ASCII chars plus an emoji: the 500-unit cut lands between the emoji's halves.
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: "return { text: 'x'.repeat(499) + '😀' + 'y'.repeat(10) };" },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    const searched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'x+😀y+', contextChars: 0 },
+    }).promise;
+    const found = JSON.parse(searched.result.content[0].text);
+    assert.equal(found.returned, 1);
+    const match = found.matches[0].match;
+    assert.ok(match.endsWith('…[truncated]'), 'the long match is still trimmed');
+    assert.equal(hasLoneSurrogate(match), false, `a lone surrogate leaked into the match: ${JSON.stringify(match.slice(-4))}`);
+    assert.equal(match.slice(0, -'…[truncated]'.length), 'x'.repeat(499), 'the cut moves back to the pair start');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('read_spill with query never splits a surrogate pair at the context boundary', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-grep-context-surrogate-'));
+  const outDir = join(dir, 'out');
+  const srv = startServer([], { CODEMODE_OUT_DIR: outDir, CODEMODE_MAX_OUTPUT_CHARS: '300' });
+  try {
+    // Odd contextChars on a text made of emoji: both the left and the right cut land mid-pair.
+    const ran = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: "return { text: '😀'.repeat(100) + 'NEEDLE' + '😀'.repeat(100) };" },
+    }).promise;
+    const envelope = JSON.parse(ran.result.content[0].text);
+    const searched = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'read_spill',
+      arguments: { path: envelope.spill.path, query: 'NEEDLE', contextChars: 5 },
+    }).promise;
+    const found = JSON.parse(searched.result.content[0].text);
+    assert.equal(found.returned, 1);
+    const { before, after } = found.matches[0];
+    assert.equal(hasLoneSurrogate(before), false, `before-context holds a lone surrogate: ${JSON.stringify(before)}`);
+    assert.equal(hasLoneSurrogate(after), false, `after-context holds a lone surrogate: ${JSON.stringify(after)}`);
+    // Extending left to keep the pair costs one extra unit; shrinking right loses one.
+    assert.ok(before.length >= 5 && before.length <= 6, `before=${before.length}`);
+    assert.ok(after.length >= 4 && after.length <= 5, `after=${after.length}`);
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

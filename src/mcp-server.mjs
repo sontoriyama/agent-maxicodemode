@@ -586,25 +586,50 @@ export async function runMcpServer({
   const MAX_GREP_PAYLOAD_CHARS = 20000;
 
   function trimGrepText(text) {
-    return typeof text === 'string' && text.length > MAX_GREP_MATCH_CHARS
-      ? `${text.slice(0, MAX_GREP_MATCH_CHARS)}…[truncated]`
-      : text;
+    if (typeof text !== 'string' || text.length <= MAX_GREP_MATCH_CHARS) return text;
+    let cut = MAX_GREP_MATCH_CHARS;
+    // Cutting between the two halves of a surrogate pair leaves a lone code unit, which travels as
+    // U+FFFD through JSON and UTF-8: move the cut back to the start of the pair.
+    const last = text.charCodeAt(cut - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+    return `${text.slice(0, cut)}…[truncated]`;
   }
 
   // The model pays for every character in this payload, so cap each match and the total, and say so.
   function capGrepPayload(found) {
+    const capHint = (dropped) => `${found.hint ? `${found.hint}; ` : ''}payload capped at ${MAX_GREP_PAYLOAD_CHARS} chars and ${MAX_GREP_MATCH_CHARS} per match: narrow the pattern or lower maxMatches/contextChars (dropped ${dropped})`;
+    // `payloadTruncated`, `droppedMatches` and `hint` are serialized together with the matches, so
+    // their worst case has to leave the budget *before* trimming. Adding them after the size check
+    // overshot the cap by exactly their length.
+    const reserve = JSON.stringify({
+      truncated: true,
+      payloadTruncated: true,
+      droppedMatches: Number.MAX_SAFE_INTEGER,
+      hint: capHint(Number.MAX_SAFE_INTEGER),
+    }).length;
+    const budget = MAX_GREP_PAYLOAD_CHARS - reserve;
+    let fieldTrimmed = false;
+    const trimField = (text) => {
+      const out = trimGrepText(text);
+      if (out !== text) fieldTrimmed = true;
+      return out;
+    };
     const matches = Array.isArray(found.matches)
       ? found.matches.map((m) => ({
         ...m,
-        match: trimGrepText(m.match),
-        before: trimGrepText(m.before),
-        after: trimGrepText(m.after),
+        match: trimField(m.match),
+        before: trimField(m.before),
+        after: trimField(m.after),
       }))
       : [];
     const capped = { ...found, matches, returned: matches.length };
+    if (fieldTrimmed) capped.truncated = true;
     let payload = JSON.stringify(capped);
     let dropped = 0;
-    while (payload.length > MAX_GREP_PAYLOAD_CHARS && capped.matches.length > 0) {
+    // A payload that already fits the cap gets no reserve charged against it: subtracting the reserve
+    // unconditionally used to discard a whole match from a 19 900-char payload that was never trimmed.
+    if (payload.length <= MAX_GREP_PAYLOAD_CHARS) return capped;
+    while (payload.length > budget && capped.matches.length > 0) {
       capped.matches.pop();
       capped.returned = capped.matches.length;
       capped.truncated = true;
@@ -614,7 +639,7 @@ export async function runMcpServer({
     if (dropped > 0) {
       capped.payloadTruncated = true;
       capped.droppedMatches = dropped;
-      capped.hint = `${found.hint ? `${found.hint}; ` : ''}payload capped at ${MAX_GREP_PAYLOAD_CHARS} chars and ${MAX_GREP_MATCH_CHARS} per match: narrow the pattern or lower maxMatches/contextChars`;
+      capped.hint = capHint(dropped);
     }
     return capped;
   }
