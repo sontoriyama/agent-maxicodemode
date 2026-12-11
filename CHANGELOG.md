@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-11
+
+Feature release: an opt-in call cache, an embeddable library entry point, and a reproducible
+benchmark against the two nearest projects. Nothing is turned on by default; existing commands,
+flags and envelope fields keep their behaviour and their meaning.
+
+### Added
+
+- **Call cache** for read-only tool results: `--cache <dir>`, `--cache-ttl <s>`, `--no-cache` and
+  `CODEMODE_CACHE_DIR`. The key is `sha256(alias|tool|canonical args)` and the value is the upstream
+  response, so a hit returns exactly what the upstream returned. Only tools whose upstream declares
+  `annotations.readOnlyHint === true` are cacheable: a mutating tool is never stored, and an
+  unreadable, malformed or expired entry is a miss, never an error. The envelope reports
+  `stats.cache: { hits, misses }`. `--cache-ttl` without a cache location is a usage error.
+- **`mcp-code-mode/lib`**: `runProgram({ code | file, args, config })` runs one program in-process and
+  resolves with `{ envelope }`, without writing to stdout or stderr and without taking over
+  `process.exit`. Ships `types.d.ts` (hand-written, no build step), `docs/lib.md` with the semver
+  promise, and `examples/embed.mjs`.
+- **`bench/compare.mjs`** and `bench/results/`: one fixed task measured with the same method across a
+  plain MCP client, this package (with and without an upstream), `context-mode` and `elusznik`, with
+  the raw JSON, the machine, the date, and the losses published next to the win.
+
+### Changed
+
+- MCP tool descriptors now keep the upstream `annotations`, so `--list-tools` shows them. Additive:
+  no existing field changed.
+
 ## [0.10.16] - 2026-12-11
 
 Patch release: the MCP `2026-07-28` HTTP client silently stopped recovering on a conforming server, the
