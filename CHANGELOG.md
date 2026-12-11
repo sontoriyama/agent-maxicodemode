@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.16] - 2026-12-11
+
+Patch release: the MCP `2026-07-28` HTTP client silently stopped recovering on a conforming server, the
+`spill.grep` streaming window could carry a whole extra chunk per deferred match, and the grep payload cap
+dropped a match that already fit. No contract, flag, default or envelope changes; `err.message` is capped.
+
+### Fixed
+
+- **Every recovery path was dead against an in-band JSON-RPC error (`src/mcp-http-client.mjs`).** The
+  `-32020` retry and the `-32022` version fallback were gated on `err.httpStatus` being 4xx, but a
+  conforming stateless server answers with **HTTP 200 OK** (or an SSE event) and an `error` body, where the
+  transport never sets a status. `isRecoverableRpcStatus()` treats `undefined`/`2xx` as recoverable, keeps
+  401/403 and 5xx as fatal, and both call sites use it. Covered by two new HTTP 200 tests.
+- **The JSON-RPC code was dropped when the error body was the only source (`src/mcp-http-client.mjs`).**
+  `parseJsonRpcError` now feeds `err.code` and `err.data`, so a non-2xx body carrying `-32020`/`-32022`
+  still drives the retry and the negotiation instead of surfacing as a bare status.
+- **A deferred match froze the streaming window (`src/executor.mjs`).** When a match was held back because
+  its trailing context needed unread text, `scanned` did not move, `dropTo` could not move either, and the
+  window grew to the whole file (multi-chunk rescans, 27 s and 262 144 chars peak on a 256 KiB spill). The
+  scanned prefix is now released before deferring: peak stays at one chunk plus `windowKeepChars`.
+- **The held-back tail was scanned to its edge (`src/executor.mjs`).** The loop now runs on the whole
+  window and stops at `scanLimit`, so a quantifier or a literal that straddles the chunk border is not
+  shortened by an artificial end of string, and `before`/`after` are only emitted once they are whole.
+- **`read_spill({ query })` dropped a match from a payload that already fit (`src/mcp-server.mjs`).** The
+  reserve for the bookkeeping fields was subtracted unconditionally, so a 19 945-char payload (under the
+  20 000 cap) lost its last match and was flagged as capped.
+- **Context and match slices could split a surrogate pair (`src/executor.mjs`, `src/mcp-server.mjs`).**
+  An odd `contextChars`, or a 500-character match cut, could land between an emoji's halves and emit a lone
+  code unit (U+FFFD through JSON). Both paths now pull the cut back to the start of the pair.
+- **A 40 KiB server message was interpolated into `err.message` (`src/mcp-http-client.mjs`).** The text the
+  model reads is capped at 1 KB, a dangling `: ` is omitted when the server message is empty, and the raw
+  text stays in `err.rpcMessage` — which the envelope builder does not serialize.
+
+### Removed
+
+- **`hasEdgeAnchors()` (`src/executor.mjs`).** Dead since streaming became size-driven: never called, and
+  the anchor only affects the hint text.
+
+### Changed
+
+- **Shared `tools/list` no longer shares the first caller's signal (`src/mcp-http-client.mjs`).** The
+  single-flight promise now runs without any caller's signal and each waiter races its own via
+  `raceWithAbort`, so one caller aborting cannot cancel the listing the others are waiting for. A tool that
+  a concurrent caller already demoted is rejected before spending another round trip.
+- **Packaged skills:** `antigravity` 2→3, `commandcode` 3→4 (the grep snippet now guards
+  `hits.matches[0]`), and the default `SKILL.md` distinguishes `spill.read()` / `spill.read(nameOrPath)`
+  (envelope) from `spill.read({ offset, maxChars })` (paged `{ text }`). `--doctor` flags installs holding
+  the previous text.
+
 ## [0.10.15] - 2026-12-11
 
 Patch release: four production bugs in the `spill.grep` path and three in the MCP `2026-07-28` HTTP client,
