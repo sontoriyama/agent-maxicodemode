@@ -1,0 +1,196 @@
+// Embeddable library API (M6, see odd/tasks/sprint-3-final.md S3).
+//
+// `runProgram` runs one code-mode program in-process and returns the envelope the
+// CLI would have printed, without writing to stdout or stderr. Stability is
+// documented in docs/lib.md: the signature and the envelope fields are the stable
+// surface; everything else is experimental.
+import { readFileSync } from 'node:fs';
+import { basename, extname, resolve } from 'node:path';
+
+import { createCallCache } from './cache.mjs';
+import { mergeSignals } from './core.mjs';
+import {
+  createSpillHelper,
+  executeProgram,
+  ExecutionTimeoutError,
+  formatBoundedEnvelope,
+  measurePayloadChars,
+  parseMaxChars,
+  resolveOutDirConfig,
+} from './executor.mjs';
+import { createMcpBridge, loadMcpConfig } from './mcp-client.mjs';
+import { parseCatalogTimeoutMs } from './mcp-server.mjs';
+import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
+import { VERSION } from './version.mjs';
+
+export const DEFAULT_LIBRARY_TIMEOUT_MS = 120000;
+
+function requireProgram({ code, file }) {
+  const hasCode = typeof code === 'string';
+  const hasFile = typeof file === 'string' && file.trim() !== '';
+  if (hasCode && hasFile) {
+    throw new TypeError('runProgram: pass either `code` or `file`, not both');
+  }
+  if (!hasCode && !hasFile) {
+    throw new TypeError('runProgram: one of `code` or `file` is required');
+  }
+  return { hasCode, hasFile };
+}
+
+/**
+ * Run one code-mode program and return `{ envelope }`.
+ *
+ * @param {object} options
+ * @param {string} [options.code] Inline program source.
+ * @param {string} [options.file] Program file path (alternative to `code`).
+ * @param {object} [options.args] JSON-serialisable `args` visible to the program.
+ * @param {object} [options.config] CLI-equivalent options (see docs/lib.md).
+ * @returns {Promise<{ envelope: object }>}
+ */
+export async function runProgram(options = {}) {
+  const { code, file, args = {}, config = {} } = options ?? {};
+  const { hasCode, hasFile } = requireProgram(options ?? {});
+  const cfg = config ?? {};
+
+  const maxChars = Number.isInteger(cfg.maxChars) ? cfg.maxChars : parseMaxChars();
+  const timeoutMs = Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs > 0
+    ? cfg.timeoutMs
+    : DEFAULT_LIBRARY_TIMEOUT_MS;
+  const programPath = hasFile ? resolve(file) : undefined;
+  const source = hasCode
+    ? code
+    : readFileSync(programPath, 'utf8').replace(/^\uFEFF/, '');
+  const label = cfg.label ?? (hasFile ? basename(programPath) : 'inline');
+  const spillStem = hasFile ? (basename(programPath, extname(programPath)) || label) : label;
+
+  const controller = new AbortController();
+  // One signal for everything the run touches: the internal controller plus whatever the
+  // host passed. It must exist before the tool wrappers capture it.
+  const signal = mergeSignals(controller.signal, cfg.signal);
+  const cache = cfg.cacheDir && !cfg.noCache
+    ? createCallCache({ dir: cfg.cacheDir, ttlMs: Number.isInteger(cfg.cacheTtlMs) ? cfg.cacheTtlMs : 0 })
+    : null;
+  const cacheableTools = new Set();
+  const callCacheHook = cache
+    ? {
+      key: (alias, tool, callArgs) => cache.key(alias, tool, callArgs),
+      get: (key) => cache.get(key),
+      set: (key, value) => cache.set(key, value),
+      isCacheable: (fullName) => cacheableTools.has(fullName),
+    }
+    : null;
+
+  const mcpServers = Object.create(null);
+  if (cfg.mcpConfigPath) Object.assign(mcpServers, loadMcpConfig(cfg.mcpConfigPath));
+  if (cfg.mcpServers && typeof cfg.mcpServers === 'object') Object.assign(mcpServers, cfg.mcpServers);
+  const mcpBridge = Object.keys(mcpServers).length > 0
+    ? createMcpBridge(mcpServers, callCacheHook ? { callCache: callCacheHook } : undefined)
+    : null;
+  const registry = createRegistry({
+    plugins: Array.isArray(cfg.plugins) ? cfg.plugins : [],
+    manifestPath: cfg.manifestPath || undefined,
+    mcpBridge: mcpBridge || undefined,
+  });
+
+  const isAllowed = makeAllowMatcher(cfg.allowTools ?? null);
+  const outConfig = resolveOutDirConfig(process.env, process.cwd(), cfg.spillDir ?? cfg.outDir);
+  const runUnavailable = new Set();
+  let toolCalls = 0;
+  let upstreamChars = 0;
+
+  const scopedRegistry = createScopedTools(registry, {
+    signal,
+    isAllowed,
+    onToolCall: () => { toolCalls += 1; },
+    onToolResult: (_name, value) => { upstreamChars += measurePayloadChars(value); },
+  });
+
+  const listTools = async (filter) => {
+    const staticTools = registry.describe(filter);
+    const mcpResult = mcpBridge
+      ? await mcpBridge.listAllWithStatus(filter, {
+        timeout: parseCatalogTimeoutMs(),
+        signal,
+      })
+      : { tools: [], unavailable: [] };
+    for (const alias of mcpResult.unavailable) runUnavailable.add(alias);
+    return [...staticTools, ...mcpResult.tools]
+      .filter((entry) => isAllowed(entry.name))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .map((entry) => ({ name: entry.name, description: entry.description, params: entry.params }));
+  };
+
+  const callTool = async (name, input, callOpts) => {
+    const toolName = String(name);
+    if (!isAllowed(toolName)) {
+      throw new ToolCallError(toolName, `tool not allowed by allowTools: ${toolName}`);
+    }
+    toolCalls += 1;
+    const res = await registry.call(toolName, input ?? {}, {
+      ...(callOpts ?? {}),
+      signal: mergeSignals(signal, callOpts?.signal),
+    });
+    upstreamChars += measurePayloadChars(res);
+    return res;
+  };
+
+  const loadCacheableTools = async () => {
+    if (!cache || !mcpBridge) return;
+    try {
+      const listed = await mcpBridge.listAllWithStatus(undefined, {
+        timeout: parseCatalogTimeoutMs(),
+        signal,
+      });
+      for (const entry of listed.tools) {
+        if (entry?.annotations?.readOnlyHint === true) cacheableTools.add(entry.name);
+      }
+    } catch {
+      // An unreadable catalog means nothing is provably read-only: cache nothing.
+    }
+  };
+
+  let timer = null;
+  try {
+    if (cache) await loadCacheableTools();
+    timer = setTimeout(() => controller.abort(new ExecutionTimeoutError(timeoutMs, label)), timeoutMs);
+    timer.unref?.();
+    const outcome = await executeProgram({
+      mode: 'code',
+      source,
+      programPath,
+      args,
+      registry: scopedRegistry,
+      spill: createSpillHelper(outConfig),
+      outDir: outConfig,
+      alwaysSpill: Boolean(cfg.alwaysSpill),
+      includeStack: Boolean(cfg.includeStack),
+      label,
+      spillStem,
+      version: VERSION,
+      maxChars,
+      timeoutMs,
+      signal,
+      listTools,
+      callTool,
+      getUnavailable: () => [...runUnavailable],
+      getToolCallCount: () => toolCalls,
+      getUpstreamChars: () => upstreamChars,
+      getCacheStats: cache ? () => cache.stats() : undefined,
+      // An embedding must not hijack the host's process.stdout/process.exit.
+      isolateProcess: false,
+      emptySourceMessage: hasFile ? 'program file is empty' : 'inline program is empty',
+      // Nothing may reach the host's stderr either.
+      log: () => {},
+    });
+    const spillBasename = outcome.spillPath ? basename(outcome.spillPath) : null;
+    const { text } = formatBoundedEnvelope(outcome, {
+      hint: spillBasename
+        ? `Truncated; inspect with spill.read("${spillBasename}").`
+        : 'Truncated; output exceeded limit.',
+    });
+    return { envelope: JSON.parse(text) };
+  } finally {
+    if (timer) clearTimeout(timer);
+    await mcpBridge?.closeAll();
+  }
+}

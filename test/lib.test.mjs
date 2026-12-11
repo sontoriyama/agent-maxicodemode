@@ -1,0 +1,130 @@
+// M6 · library API. Contract: odd/tasks/sprint-3-final.md, S3.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+
+import { runProgram } from '../src/lib.mjs';
+
+const RUNNER = resolve('src/run.mjs');
+const MOCK = resolve('test/fixtures/mock-mcp-server.mjs');
+
+const PROGRAM = 'const r = await tools.mcp.mock.echo_item({ id: 7, tag: "a" }); console.log("ran"); return { id: r.id, tag: r.tag };';
+const MCP_SERVERS = { mock: { command: process.execPath, args: [MOCK] } };
+
+function runCli(args) {
+  return new Promise((resolveRun) => {
+    const child = spawn(process.execPath, [RUNNER, ...args], {
+      env: { ...process.env, CODEMODE_QUIET: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdin.end();
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+// The envelope carries wall-clock stamps and a measured duration; those are the only
+// fields allowed to differ between two runs of the same program.
+function stable(envelope) {
+  const copy = JSON.parse(JSON.stringify(envelope));
+  delete copy.startedAt;
+  delete copy.finishedAt;
+  if (copy.stats) delete copy.stats.durationMs;
+  return copy;
+}
+
+test('M6: runProgram returns { envelope } and writes nothing to stdout or stderr', { timeout: 120000 }, async () => {
+  let out = '';
+  let err = '';
+  const originalOut = process.stdout.write.bind(process.stdout);
+  const originalErr = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (chunk) => { out += String(chunk); return true; };
+  process.stderr.write = (chunk) => { err += String(chunk); return true; };
+  let result;
+  try {
+    result = await runProgram({ code: 'console.log("inside"); return 1;' });
+  } finally {
+    process.stdout.write = originalOut;
+    process.stderr.write = originalErr;
+  }
+  assert.deepEqual(out, '');
+  assert.deepEqual(err, '');
+  assert.ok(result && result.envelope, 'must return { envelope }');
+  assert.equal(result.envelope.ok, true);
+  assert.equal(result.envelope.result, 1);
+  assert.deepEqual(result.envelope.logs, ['inside']);
+});
+
+test('M6: the library envelope matches the CLI envelope for the same program and mock', { timeout: 120000 }, async () => {
+  const cli = await runCli(['-e', PROGRAM, '--mcp', `mock=${process.execPath} "${MOCK}"`]);
+  assert.equal(cli.code, 0, cli.stderr);
+  const cliEnvelope = JSON.parse(cli.stdout.trim());
+
+  const { envelope } = await runProgram({ code: PROGRAM, config: { mcpServers: MCP_SERVERS } });
+
+  assert.deepEqual(stable(envelope), stable(cliEnvelope));
+});
+
+test('M6: code and file are mutually exclusive and one of them is required', { timeout: 120000 }, async () => {
+  await assert.rejects(() => runProgram({}), /one of `code` or `file` is required/);
+  await assert.rejects(
+    () => runProgram({ code: 'return 1;', file: RUNNER }),
+    /pass either `code` or `file`, not both/,
+  );
+});
+
+test('M6: a program file runs like inline code and args reach the program', { timeout: 120000 }, async () => {
+  const { envelope } = await runProgram({
+    file: resolve('test/fixtures/lib-program-fixture.mjs'),
+    args: { who: 'world' },
+  });
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.result, 'hello world');
+  assert.equal(envelope.program, 'lib-program-fixture.mjs');
+});
+
+test('M6: a throwing program resolves with ok:false instead of rejecting', { timeout: 120000 }, async () => {
+  const { envelope } = await runProgram({ code: 'throw new Error("boom-lib");' });
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.error.message, 'boom-lib');
+});
+
+test('M6: config.outDir is honoured for spilled output', { timeout: 120000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'codemode-lib-outdir-'));
+  const spills = join(dir, 'spills');
+  try {
+    const { envelope } = await runProgram({
+      code: 'return "y".repeat(5000);',
+      config: { outDir: spills, maxChars: 500, alwaysSpill: true },
+    });
+    assert.ok(envelope.spill?.path, 'must spill');
+    // Windows folds path case (mkdtemp keeps the TEMP casing, realpath does not).
+    assert.ok(
+      envelope.spill.path.toLowerCase().startsWith(spills.toLowerCase()),
+      `spill must land under config.outDir, got ${envelope.spill.path}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M6: config.signal aborts an in-flight MCP call instead of waiting it out', { timeout: 120000 }, async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  setTimeout(() => controller.abort(new Error('caller cancelled')), 150);
+  const { envelope } = await runProgram({
+    code: 'return await tools.mcp.mock.slow_op({ ms: 5000 });',
+    config: { mcpServers: MCP_SERVERS, signal: controller.signal },
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.cancelled, true);
+  assert.ok(elapsed < 3000, `abort must not wait for the upstream; took ${elapsed}ms`);
+});
