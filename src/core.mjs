@@ -58,6 +58,22 @@ export function assertFields(toolName, fields) {
   return fields;
 }
 
+export function assertHttpUrl(toolName, url) {
+  if (typeof url !== 'string' || url.trim().length === 0 || url !== url.trim() || url.startsWith('-') || /[\r\n\0]/.test(url)) {
+    throw new ToolCallError(toolName, 'url must be a valid http(s) URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ToolCallError(toolName, 'url must be a valid http(s) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ToolCallError(toolName, 'url protocol must be http: or https:');
+  }
+  return url;
+}
+
 function extractErrorDetail(err, cmd) {
   const candidates = [err?.stderr, err?.stdout, err?.message];
   let detail = '';

@@ -18,10 +18,14 @@ import {
 import { createManifestTools, loadManifest } from './manifest.mjs';
 import { engram, engramCatalog } from './plugins/engram.mjs';
 import { gh, ghCatalog, ISSUE_FIELDS, PR_FIELDS } from './plugins/gh.mjs';
+import { moli, moliCatalog } from './plugins/moli.mjs';
+import { obscura, obscuraCatalog } from './plugins/obscura.mjs';
 
 const BUILTIN_PLUGINS = {
   gh: { namespace: 'gh', api: gh, catalog: ghCatalog },
   engram: { namespace: 'engram', api: engram, catalog: engramCatalog },
+  moli: { namespace: 'moli', api: moli, catalog: moliCatalog },
+  obscura: { namespace: 'obscura', api: obscura, catalog: obscuraCatalog },
 };
 
 export const BUILTIN_PLUGIN_NAMES = Object.freeze(Object.keys(BUILTIN_PLUGINS));
@@ -163,9 +167,21 @@ export function makeAllowMatcher(allowTools) {
   return (name) => exact.has(name) || prefixes.some((prefix) => name.startsWith(prefix));
 }
 
-export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall } = {}) {
+export function createScopedTools(registry, { signal, isAllowed = () => true, onToolCall, onToolResult } = {}) {
   const denied = (name) => new ToolCallError(name, `tool not allowed by --allow-tools: ${name}`);
   const track = typeof onToolCall === 'function' ? onToolCall : null;
+  const trackResult = typeof onToolResult === 'function' ? onToolResult : null;
+  const withResult = (name, res) => {
+    if (!trackResult) return res;
+    if (res && typeof res.then === 'function') {
+      return res.then((val) => {
+        trackResult(name, val);
+        return val;
+      });
+    }
+    trackResult(name, res);
+    return res;
+  };
   const withSignal = (opts) => {
     const mergedSignal = mergeSignals(signal, opts?.signal);
     if (!mergedSignal) return opts;
@@ -175,7 +191,8 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
     if (!isAllowed(name)) throw denied(name);
     if (countable && track) track(name);
     const nextOpts = withSignal(opts);
-    return nextOpts === undefined ? fn(input) : fn(input, nextOpts);
+    const res = nextOpts === undefined ? fn(input) : fn(input, nextOpts);
+    return countable ? withResult(name, res) : res;
   };
   // Wrap over a fresh, extensible target: the real registry is frozen, and a
   // Proxy over non-configurable properties must return the exact same value.
@@ -198,7 +215,8 @@ export function createScopedTools(registry, { signal, isAllowed = () => true, on
               if (!isAllowed(full)) throw denied(full);
               if (track) track(full);
               const nextOpts = withSignal(opts);
-              return nextOpts === undefined ? value(raw, input) : value(raw, input, nextOpts);
+              const res = nextOpts === undefined ? value(raw, input) : value(raw, input, nextOpts);
+              return withResult(full, res);
             };
           }
           const isMcpControl = (prefix === 'mcp' || prefix.startsWith('mcp.'))
@@ -240,6 +258,8 @@ export {
   loadManifest,
   mapBounded,
   MAX_CONCURRENCY,
+  moli,
+  obscura,
   PR_FIELDS,
   REPO_RE,
   SAFE_TOKEN_RE,

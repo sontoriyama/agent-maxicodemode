@@ -39,10 +39,12 @@
     "./manifest": "./src/manifest.mjs",
     "./mcp": "./src/mcp-client.mjs",
     "./plugins/gh": "./src/plugins/gh.mjs",
-    "./plugins/engram": "./src/plugins/engram.mjs"
+    "./plugins/engram": "./src/plugins/engram.mjs",
+    "./plugins/moli": "./src/plugins/moli.mjs",
+    "./plugins/obscura": "./src/plugins/obscura.mjs"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=2 test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs test/v010.test.mjs",
+    "test": "node --test --test-concurrency=2 test/codemode.test.mjs test/mcp-client.test.mjs test/mcp-server.test.mjs test/v092.test.mjs test/v093.test.mjs test/v010.test.mjs test/sprint1.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "demo": "node examples/serve-mcp-demo.mjs",
     "prepublishOnly": "npm test"
