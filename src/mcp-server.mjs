@@ -500,7 +500,11 @@ export function createDispatcher({
                 runs: sessionStats.runs + 1,
                 toolCalls: sessionStats.toolCalls + toolCalls,
                 turnsSaved: sessionStats.turnsSaved + turnsSaved,
-                ...(avoided > 0 ? { context: { avoidedChars: avoided } } : {}),
+                // The session figure is a lower bound as soon as one run was capped; when the
+                // token estimate rounds to 0 this is the only field that can carry that fact.
+                ...(avoided > 0
+                  ? { context: { avoidedChars: avoided, ...(bounded ? { bound: 'min' } : {}) } }
+                  : {}),
                 ...(estimate > 0
                   ? {
                     tokens: {
