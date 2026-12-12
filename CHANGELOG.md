@@ -5,11 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.12.0] - 2026-12-12
+## [0.12.1] - 2026-12-12
 
 Feature release: `--setup` writes the MCP entry for you, the envelope now separates what it measured
 from what it estimated, and a headless probe records which installed agents can actually reach the
 server. Existing commands, flags and envelope fields keep their behaviour except where noted.
+
+The `v0.12.0` tag never published: its CI caught a `--setup` test that only passed on a machine where
+the package was already installed globally, so the conflict it asserts was never reached. The test now
+puts the command on a `PATH` that holds nothing else. `0.12.1` is the first build published from this
+branch.
 
 ### Added
 
