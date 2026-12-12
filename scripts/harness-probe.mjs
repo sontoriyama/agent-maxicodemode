@@ -21,26 +21,39 @@ const REPO = resolve(HERE, '..');
 // Portable default: an absolute drive path would be created literally (`./C:/...`) on POSIX.
 const DEFAULT_BANK = process.env.CODEMODE_HARNESS_BANK || join(homedir(), 'provesharneses');
 
+// A flag that takes a value must fail loudly when the value is missing. `argv[++i]` past the end is
+// `undefined`, and every caller down the line treated that as "use the default": `--prompt-file`
+// with nothing after it probed once with the standard prompt, without saying so.
+function requireValue(argv, index, flag) {
+  const value = argv[index];
+  if (value === undefined || value.trim() === '' || value.startsWith('-')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
 export function parseArgs(argv) {
   const opts = { mode: 'list', ids: [], bank: DEFAULT_BANK, timeoutMs: 240_000, manifest: null, promptFile: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--list') opts.mode = 'list';
-    else if (arg === '--print-cmd') { opts.mode = 'print'; opts.ids.push(...(argv[++i] ?? 'all').split(',')); }
-    else if (arg === '--run') { opts.mode = 'run'; opts.ids.push(...(argv[++i] ?? 'all').split(',')); }
+    else if (arg === '--print-cmd') { opts.mode = 'print'; opts.ids.push(...requireValue(argv, ++i, arg).split(',')); }
+    else if (arg === '--run') { opts.mode = 'run'; opts.ids.push(...requireValue(argv, ++i, arg).split(',')); }
     else if (arg === '--install-skill') opts.mode = 'install-skill';
-    else if (arg === '--bank') opts.bank = argv[++i];
+    else if (arg === '--bank') opts.bank = requireValue(argv, ++i, arg);
     else if (arg.startsWith('--bank=')) opts.bank = arg.slice('--bank='.length);
     else if (arg === '--timeout') {
-      const seconds = Number(argv[++i]);
-      // NaN silently disables spawnSync's timeout, which turns a typo into a hung probe.
-      if (!Number.isFinite(seconds) || seconds <= 0) {
-        throw new Error(`--timeout requires a positive number of seconds (got ${argv[i] ?? 'nothing'})`);
+      const raw = argv[++i];
+      const seconds = Number(raw);
+      // NaN silently disables spawnSync's timeout, which turns a typo into a hung probe; a missing
+      // value must not fall back to the default either.
+      if (raw === undefined || raw.trim() === '' || !Number.isFinite(seconds) || seconds <= 0) {
+        throw new Error(`--timeout requires a positive number of seconds (got ${raw ?? 'nothing'})`);
       }
       opts.timeoutMs = seconds * 1000;
     }
-    else if (arg === '--manifest') opts.manifest = argv[++i];
-    else if (arg === '--prompt-file') opts.promptFile = argv[++i];
+    else if (arg === '--manifest') opts.manifest = requireValue(argv, ++i, arg);
+    else if (arg === '--prompt-file') opts.promptFile = requireValue(argv, ++i, arg);
     else if (arg === '--help' || arg === '-h') opts.mode = 'help';
     else throw new Error(`unknown argument: ${arg}`);
   }
@@ -75,19 +88,41 @@ function probeArgv(harness, prompt, { flatten }) {
   return harness.headless.map((part) => part.replace('{prompt}', text));
 }
 
+// One shape for both --print-cmd and the run record: the command as it is actually invoked,
+// executable first. Recording only the arguments left the record ambiguous about what ran.
+function fullArgv(harness, prompt, { flatten }) {
+  return [harness.bin, ...probeArgv(harness, prompt, { flatten })];
+}
+
 // cmd.exe treats | < > & as operators, so every argument is quoted and an embedded double quote
 // becomes an apostrophe: the probe prompt has no code in it, only prose.
+//
+// Percent signs are deliberately left alone. Measured on Windows: `cmd /c echo 100%% ok` prints
+// `100%%`, while `100% ok` prints `100%` — the `%%` escape only works inside .bat/.cmd files, so
+// doubling every percent corrupted the arguments this probe sends. A lone percent is literal.
 export function quoteForCmd(text) {
-  // `%%` is how cmd.exe passes a literal `%` through an argument: unescaped, `%VAR%` would expand.
-  return `"${String(text).replace(/"/g, "'").replace(/%/g, '%%')}"`;
+  return `"${String(text).replace(/"/g, "'")}"`;
+}
+
+// `%NAME%` is expanded by cmd.exe before the child sees it, even inside double quotes, and no
+// quoting or caret keeps it literal there. Refusing it is the only honest option: the alternative
+// is a probe that runs something different from what its record says it ran.
+const ENV_REFERENCE = /%[A-Za-z_][A-Za-z0-9_]*%/;
+
+export function buildCmdLine(bin, args) {
+  for (const arg of [bin, ...args]) {
+    if (ENV_REFERENCE.test(arg)) {
+      throw new Error(`cannot pass "${arg}" through cmd.exe: %NAME% is expanded by cmd.exe even inside double quotes, so the probe would run something else`);
+    }
+  }
+  return [bin, ...args]
+    .map((arg) => (/[\s"&|<>^]/.test(arg) || arg === '' ? quoteForCmd(arg) : arg))
+    .join(' ');
 }
 
 function invocation(harness, args) {
   if (process.platform !== 'win32') return { file: harness.bin, args, shell: false };
-  const line = [harness.bin, ...args]
-    .map((arg) => (/[\s"&|<>^]/.test(arg) || arg === '' ? quoteForCmd(arg) : arg))
-    .join(' ');
-  return { file: line, args: [], shell: true };
+  return { file: buildCmdLine(harness.bin, args), args: [], shell: true };
 }
 
 function runProcess(harness, args, { timeout }) {
@@ -152,14 +187,18 @@ function main() {
       manifest: manifest.file,
       prompt: prompt.file,
       bank: opts.bank,
-      harnesses: harnesses.map((h) => ({
-        id: h.id,
-        label: h.label,
-        installed: commandResolves(h.bin),
-        version: commandResolves(h.bin) ? version(h) : null,
-        mcpEntry: mcpEntryStatus(h),
-        skillTarget: h.skillTarget ?? null,
-      })),
+      harnesses: harnesses.map((h) => {
+        // Resolving the command spawns a shell probe on Windows: once is enough.
+        const installed = commandResolves(h.bin);
+        return {
+          id: h.id,
+          label: h.label,
+          installed,
+          version: installed ? version(h) : null,
+          mcpEntry: mcpEntryStatus(h),
+          skillTarget: h.skillTarget ?? null,
+        };
+      }),
     }, null, 2));
     return 0;
   }
@@ -167,7 +206,7 @@ function main() {
   if (opts.mode === 'print') {
     console.log(JSON.stringify(harnesses.map((h) => ({
       id: h.id,
-      argv: [h.bin, ...probeArgv(h, prompt.text, { flatten })],
+      argv: fullArgv(h, prompt.text, { flatten }),
       promptMode: flatten ? 'single-line' : 'verbatim',
     })), null, 2));
     return 0;
@@ -192,7 +231,7 @@ function main() {
     const record = {
       ...base,
       version: version(harness),
-      argv,
+      argv: fullArgv(harness, prompt.text, { flatten }),
       commandLine: invocation(harness, argv).args.length === 0 ? invocation(harness, argv).file : null,
       promptMode: flatten ? 'single-line' : 'verbatim',
       startedAt,
