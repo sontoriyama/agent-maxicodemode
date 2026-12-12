@@ -41,7 +41,12 @@ export function parseArgs(argv) {
     else if (arg === '--run') { opts.mode = 'run'; opts.ids.push(...requireValue(argv, ++i, arg).split(',')); }
     else if (arg === '--install-skill') opts.mode = 'install-skill';
     else if (arg === '--bank') opts.bank = requireValue(argv, ++i, arg);
-    else if (arg.startsWith('--bank=')) opts.bank = arg.slice('--bank='.length);
+    else if (arg.startsWith('--bank=')) {
+      const value = arg.slice('--bank='.length);
+      // `--bank=` is as empty as no value at all, and used to write ./runs silently.
+      if (value.trim() === '') throw new Error('--bank requires a value');
+      opts.bank = value;
+    }
     else if (arg === '--timeout') {
       const raw = argv[++i];
       const seconds = Number(raw);
@@ -83,9 +88,11 @@ function loadPrompt(manifest, promptFile) {
 
 // cmd.exe has no reliable way to pass a multi-line quoted argument, so on Windows the prompt is
 // flattened to one line and recorded as such; POSIX hosts get it verbatim.
-function probeArgv(harness, prompt, { flatten }) {
+export function probeArgv(harness, prompt, { flatten }) {
   const text = flatten ? prompt.replace(/\s+/g, ' ').trim() : prompt;
-  return harness.headless.map((part) => part.replace('{prompt}', text));
+  // A function replacement: with a string one, `$$` and `$&` in the prompt are interpreted by
+  // String.replace and silently rewritten before the child ever sees them.
+  return harness.headless.map((part) => part.replace('{prompt}', () => text));
 }
 
 // One shape for both --print-cmd and the run record: the command as it is actually invoked,
@@ -228,6 +235,10 @@ function main() {
     const startedAt = new Date().toISOString();
     const startedMs = Date.now();
     const out = runProcess(harness, argv, { timeout: opts.timeoutMs });
+    // The timestamps are taken before anything else spawns: `version()` starts a second process
+    // (up to 20 s if `--version` hangs), and reading the clock afterwards charged that to the probe.
+    const finishedAt = new Date().toISOString();
+    const durationMs = Date.now() - startedMs;
     const record = {
       ...base,
       version: version(harness),
@@ -235,12 +246,14 @@ function main() {
       commandLine: invocation(harness, argv).args.length === 0 ? invocation(harness, argv).file : null,
       promptMode: flatten ? 'single-line' : 'verbatim',
       startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
+      finishedAt,
+      durationMs,
       exitCode: out.status,
       timedOut: out.error?.code === 'ETIMEDOUT',
       stdout: String(out.stdout ?? ''),
       stderr: String(out.stderr ?? ''),
+      // A process killed by a signal reports exitCode null and no error: the signal is the cause.
+      ...(out.signal ? { signal: out.signal } : {}),
       // Recording only code-less errors hid ENOBUFS, EACCES and ENOENT behind exitCode: null.
       ...(out.error ? { error: { message: out.error.message, code: out.error.code ?? null } } : {}),
     };

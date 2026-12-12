@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { parseArgs, quoteForCmd, buildCmdLine } from '../scripts/harness-probe.mjs';
+import { parseArgs, quoteForCmd, buildCmdLine, probeArgv } from '../scripts/harness-probe.mjs';
+
+const SCRIPT = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'harness-probe.mjs');
 
 test('harness-probe: --timeout must be a positive number of seconds (Gemini audit)', () => {
   assert.throws(() => parseArgs(['--run', 'pi', '--timeout', 'abc']), /positive number of seconds/);
@@ -42,5 +47,48 @@ test('harness-probe: value flags reject a missing value instead of falling back 
     assert.throws(() => parseArgs([flag]), /requires a value/);
     assert.throws(() => parseArgs([flag, '--list']), /requires a value/);
   }
+  // `--bank=` is just as empty as `--bank` followed by nothing, and used to write ./runs.
+  assert.throws(() => parseArgs(['--bank=']), /requires a value/);
   assert.equal(parseArgs(['--run', 'all']).ids.join(','), 'all');
+});
+
+test('harness-probe: the prompt reaches the child byte for byte, dollar signs included', () => {
+  // String.replace interprets $$ and $& in the replacement: a prompt containing them was rewritten
+  // silently before it was sent.
+  const prompt = 'cuesta $$5 y $& sigue igual';
+  assert.deepEqual(
+    probeArgv({ headless: ['-p', '{prompt}'] }, prompt, { flatten: false }),
+    ['-p', prompt],
+  );
+});
+
+test('harness-probe: a run record measures the probe, not its own --version spawn', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-'));
+  try {
+    writeFileSync(join(dir, 'probe.md'), 'probe');
+    writeFileSync(join(dir, 'harnesses.json'), JSON.stringify({
+      promptFile: 'probe.md',
+      harnesses: [{
+        id: 'stub',
+        label: 'Stub',
+        bin: process.execPath,
+        // Deliberately slow: if the version probe ran inside the measured window, durationMs
+        // would report it instead of the probe.
+        versionArgs: ['-e', 'setTimeout(() => {}, 1200)'],
+        headless: ['-e', 'console.log("probe ok")'],
+        mcpTarget: 'claude',
+      }],
+    }));
+    const res = spawnSync(process.execPath, [SCRIPT, '--run', 'stub', '--manifest', join(dir, 'harnesses.json'), '--bank', dir, '--timeout', '60'], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    // The summary strips stdout/stderr on purpose; the record file is the evidence.
+    const record = JSON.parse(readFileSync(join(dir, 'runs', out.runId, 'stub.json'), 'utf8'));
+    assert.equal(record.exitCode, 0);
+    assert.match(record.stdout, /probe ok/);
+    assert.ok(record.durationMs < 1000, `durationMs ${record.durationMs} must not include the --version spawn`);
+    assert.equal(record.argv[0], process.execPath, 'the record carries the executable it actually ran');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
