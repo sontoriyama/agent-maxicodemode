@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-12
+
+Patch release: the README that 0.12.1 shipped did not show `--setup` where a new user actually looks,
+and the token rule was written down twice.
+
+Nothing changes in what a command does: same keys, same order, same numbers.
+
+### Changed
+
+- **The quick start shows `--setup`** — right after the install line and before any manual MCP wiring:
+  `--dry-run` first, then the real write. It was documented in `docs/setup.md` and reachable from
+  `--help`, but a reader following the README never met it.
+- **The token rule lives once** — `tokenEstimate()` in `src/core.mjs` is now the single source for
+  `stats.tokens`, shared by the per-run envelope and the `--serve-mcp` session projection, and the
+  published `method` is derived from `CHARS_PER_TOKEN` instead of restating the literal. Two copies of
+  a rule are two numbers that can drift apart without a test comparing them.
+
+### Tests
+
+- The envelope tests now assert that each published `tokens` block equals exactly what the shared
+  rule says for its own `avoidedChars`, capped case included, so the two envelopes cannot disagree.
+
 ## [0.12.1] - 2026-12-12
 
 Feature release: `--setup` writes the MCP entry for you, the envelope now separates what it measured
