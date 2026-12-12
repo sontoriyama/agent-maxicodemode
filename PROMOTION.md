@@ -39,15 +39,15 @@
 
 ### Día 1 — Validación técnica (comunidades con criterio)
 1. **Hacker News (`Show HN`)** — martes o miércoles, 14:00–16:00 CET (08:00–10:00 EST).
-   - **Título:** `Show HN: mcp-code-mode – Collapse MCP tool bloat into 3 tools (-91% schema tokens)`
+   - **Título:** `Show HN: mcp-code-mode – Collapse MCP tool bloat into 3 tools (-88% schema tokens)`
    - **Primer comentario (autor):** explicar en 3 párrafos cortos el problema (conectar GitHub + Filesystem MCP inyecta ~22 KB de JSON schema en cada turno y quema 10 turnos para leer y filtrar 10 issues), cómo funciona (`--serve-mcp --catalog-limit 0` o CLI `-e`), que es 0 dependencias en Node >= 20 con stdio + Streamable HTTP/SSE, y ser explícito en las limitaciones (no es una sandbox, no sirve para 1 llamada simple).
 2. **Reddit (`r/ClaudeAI`, `r/cursor`, `r/LocalLLaMA`, `r/mcp`)** — adaptar el enfoque a cada comunidad:
-   - `r/cursor` y `r/ClaudeAI`: énfasis en `--serve-mcp --catalog-limit 0` (1 minuto de setup en `.cursor/mcp.json` o `claude mcp add`, invariant prompt caching, -91% schema tokens).
+   - `r/cursor` y `r/ClaudeAI`: énfasis en `--serve-mcp --catalog-limit 0` (1 minuto de setup en `.cursor/mcp.json` o `claude mcp add`, invariant prompt caching, -88% schema tokens).
    - `r/mcp`: énfasis técnico en dual-era (`2026-07-28` + `2025-11-25`), Streamable HTTP + SSE fallback sin dependencias, y `stats.turnsSaved`.
 
 ### Día 2–3 — Distribución y directorios (tráfico evergreen)
 3. **X / Twitter (hilo corto de 4 tweets + `demo.gif`)**:
-   - Tweet 1: Gancho + GIF ("Connecting GitHub + Filesystem MCP injects 21.9 KB of tool schemas into EVERY turn. We collapsed 42 tools into 3 static tools (2.1 KB, -91%) and batched 10 calls into 1 turn. Zero deps, Node >= 20, stdio + HTTP/SSE.")
+   - Tweet 1: Gancho + GIF ("Connecting GitHub + Filesystem MCP injects 21.9 KB of tool schemas into EVERY turn. We collapsed 42 tools into 3 static tools (2.7 KB, -88%) and batched 10 calls into 1 turn. Zero deps, Node >= 20, stdio + HTTP/SSE.")
    - Tweet 2: El setup de 1 minuto (`claude mcp add` / `.cursor/mcp.json`) con `--catalog-limit 0`.
    - Tweet 3: Qué devuelve el envelope (`stats: { toolCalls: 10, turnsSaved: 9 }`, `spill.path` lossless, `--include-stack` opt-in).
    - Tweet 4: Link a GitHub + npm + nota honesta ("Skip it for 1-step calls; it's a local runner, not a sandbox").
