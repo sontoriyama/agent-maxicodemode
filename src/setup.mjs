@@ -5,7 +5,7 @@
 // foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
 // preserved, and an existing entry that differs is a conflict unless --force is passed.
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter as pathSeparator, dirname, join } from 'node:path';
 
@@ -130,20 +130,32 @@ function isRegularFile(target) {
   }
 }
 
+// On POSIX a file on PATH that is not executable will fail the moment the host spawns it.
+function isRunnableFile(target) {
+  if (!isRegularFile(target)) return false;
+  if (process.platform === 'win32') return true;
+  try {
+    accessSync(target, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // An MCP entry that points at a missing binary is a lie, so --setup checks the command first.
 // Absolute paths must exist and be files; bare names must resolve to a file on PATH (a directory
 // with the same name is not a command).
 export function commandResolves(command, env = process.env) {
   if (!command) return false;
   if (command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command)) {
-    return isRegularFile(command);
+    return isRunnableFile(command);
   }
   const pathVar = env.PATH ?? env.Path ?? '';
   const names = commandCandidates(command, { platform: process.platform, pathext: env.PATHEXT });
   for (const dir of String(pathVar).split(pathSeparator).filter(Boolean)) {
     for (const name of names) {
       try {
-        if (isRegularFile(join(dir, name))) return true;
+        if (isRunnableFile(join(dir, name))) return true;
       } catch {
         // An unreadable PATH entry is simply not a match.
       }
@@ -283,6 +295,16 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// TOML allows an indented table header, so the search for the next table must accept that. Using a
+// bare `^\[` here once swallowed an indented foreign table into ours and deleted it on --force,
+// with the verification blind to it because it searched the same way.
+const NEXT_TABLE_LINE = /^[ \t]*\[/m;
+
+function findTableEnd(text, afterHeader) {
+  const rel = text.slice(afterHeader).search(NEXT_TABLE_LINE);
+  return rel === -1 ? text.length : afterHeader + rel;
+}
+
 // A trailing comment after the header (`[mcp_servers.codemode] # note`) is still the same table;
 // not recognising it would append a second, duplicate table and produce invalid TOML.
 function tableHeaderRegExp(serverName) {
@@ -296,8 +318,7 @@ function removeOwnTable(text, serverName) {
   if (!header) return text;
   const start = header.index;
   const afterHeader = start + header[0].length;
-  const rel = text.slice(afterHeader).search(/^\[/m);
-  const end = rel === -1 ? text.length : afterHeader + rel;
+  const end = findTableEnd(text, afterHeader);
   return text.slice(0, start) + text.slice(end);
 }
 
@@ -332,8 +353,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     status = text === null ? 'created' : 'added';
   } else {
     const afterHeader = header.index + header[0].length;
-    const rel = src.slice(afterHeader).search(/^\[/m);
-    const end = rel === -1 ? src.length : afterHeader + rel;
+    const end = findTableEnd(src, afterHeader);
     const current = src.slice(header.index, end);
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim()) {
       return { ok: true, status: 'up-to-date', written: false, ...base };
@@ -545,8 +565,7 @@ export function describeMcpEntry({
       return { ...base, status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
     }
     const afterHeader = header.index + header[0].length;
-    const rel = text.slice(afterHeader).search(/^\[/m);
-    const end = rel === -1 ? text.length : afterHeader + rel;
+    const end = findTableEnd(text, afterHeader);
     const current = text.slice(header.index, end);
     const expected = [
       `[mcp_servers.${serverName}]`,

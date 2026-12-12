@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -463,6 +463,42 @@ test('describeMcpEntry: a commented TOML header is ok, not differs (Gemini audit
     );
     const described = describeMcpEntry({ command, targetId: 'codex', homeDir: home });
     assert.equal(described.status, 'ok', '--doctor must agree with --setup on a commented header');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an indented foreign TOML table survives --force (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const original = `[mcp_servers.codemode]\ncommand = "/old"\n\n  [mcp_servers.other]\ncommand = "other"\n`;
+    const filePath = writeHomeFile(home, ['.codex', 'config.toml'], original);
+    const out = setupMcpEntries({ command, agents: ['codex'], homeDir: home, force: true });
+    assert.equal(out.results[0].status, 'updated');
+    const text = readFileSync(filePath, 'utf8');
+    assert.ok(text.includes('command = "other"'), 'the indented foreign table must not be deleted');
+    assert.match(text, /\[mcp_servers\.other\]/);
+    assert.equal(text.match(/\[mcp_servers\.codemode\]/g).length, 1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('commandResolves: a PATH file without execute permission is not runnable (POSIX)', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('executable permission is a POSIX concept');
+    return;
+  }
+  const home = makeHome();
+  try {
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const tool = join(binDir, 'tool');
+    writeFileSync(tool, '#!/bin/sh\necho ok\n', { mode: 0o644 });
+    const env = { ...process.env, PATH: binDir };
+    assert.equal(commandResolves('tool', env), false, 'a non-executable file is not a command');
+    chmodSync(tool, 0o755);
+    assert.equal(commandResolves('tool', env), true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
