@@ -273,6 +273,12 @@ function normalizeEol(text) {
   return String(text).replace(/\r\n/g, '\n');
 }
 
+// A comment on the header line belongs to the user: it is ignored when comparing, so a table is
+// never rewritten (and the comment never lost) because of something that does not change the TOML.
+function withoutHeaderComment(table) {
+  return normalizeEol(table).replace(/^(\s*\[mcp_servers\.[^\]]+\])[ \t]*#.*$/m, '$1');
+}
+
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -329,10 +335,6 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     const rel = src.slice(afterHeader).search(/^\[/m);
     const end = rel === -1 ? src.length : afterHeader + rel;
     const current = src.slice(header.index, end);
-    // Un comentario en la línea del encabezado es del usuario: se ignora al comparar para no
-    // reescribir la tabla (y perderlo) por una diferencia que no cambia el TOML.
-    const withoutHeaderComment = (table) =>
-      normalizeEol(table).replace(/^(\s*\[mcp_servers\.[^\]]+\])[ \t]*#.*$/m, '$1');
     if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim()) {
       return { ok: true, status: 'up-to-date', written: false, ...base };
     }
@@ -352,7 +354,9 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
 
   // Verify: outside our table, the file must be byte-identical to what it was. Appending at the
   // end also adds one blank separator line, so trailing blank lines are the only normalisation.
-  const squashEnd = (value) => value.replace(/(\r?\n[ \t]*)+$/, '\n');
+  // Strip, do not normalise to '\n': a config whose last line has no trailing newline must compare
+  // equal to itself, or every such file is rejected as verify-failed.
+  const squashEnd = (value) => value.replace(/(\r?\n[ \t]*)+$/, '');
   if (squashEnd(removeOwnTable(next, serverName)) !== squashEnd(removeOwnTable(src, serverName))) {
     return {
       ok: false,
@@ -549,7 +553,9 @@ export function describeMcpEntry({
       `command = ${tomlString(entry.command)}`,
       `args = [${entry.args.map(tomlString).join(', ')}]`,
     ].join(text.includes('\r\n') ? '\r\n' : '\n');
-    if (normalizeEol(current).trim() === normalizeEol(expected).trim()) return { ...base, status: 'ok', entry };
+    if (withoutHeaderComment(current).trim() === withoutHeaderComment(expected).trim()) {
+      return { ...base, status: 'ok', entry };
+    }
     return { ...base, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;

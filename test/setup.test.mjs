@@ -437,3 +437,33 @@ test('describeMcpEntry: a broken config reports unparseable, not missing (Gemini
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('setup: a TOML without a trailing newline is written, not rejected (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const filePath = writeHomeFile(home, ['.codex', 'config.toml'], 'model = "gpt-5"');
+    const out = setupMcpEntries({ command, agents: ['codex'], homeDir: home });
+    assert.equal(out.results[0].status, 'added', out.results[0].message ?? '');
+    assert.equal(out.results[0].written, true);
+    const text = readFileSync(filePath, 'utf8');
+    assert.ok(text.startsWith('model = "gpt-5"'), 'the existing line must survive untouched');
+    assert.ok(text.includes('[mcp_servers.codemode]'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('describeMcpEntry: a commented TOML header is ok, not differs (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    writeHomeFile(
+      home,
+      ['.codex', 'config.toml'],
+      `model = "x"\n\n[mcp_servers.codemode] # el runner\ncommand = ${tq(command)}\nargs = [${tq('--serve-mcp')}]\n`,
+    );
+    const described = describeMcpEntry({ command, targetId: 'codex', homeDir: home });
+    assert.equal(described.status, 'ok', '--doctor must agree with --setup on a commented header');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
