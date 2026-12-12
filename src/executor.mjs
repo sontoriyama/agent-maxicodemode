@@ -1491,6 +1491,12 @@ export async function executeProgram({
     // number that no longer matches the output. Bounded because the field width is stable.
     let returnedChars = 0;
     let returnedCharsBound = null;
+    // The token block is always present whenever context was measured: its presence must not depend
+    // on the length that it changes. Gating it on avoidedChars made it flip in and out (adding the
+    // block grew the text, which recomputed avoidedChars, which removed the block...), and the loop
+    // could end publishing a returnedChars that matched neither state. Fixed presence => only the
+    // digits vary, and `estimate: 0` states the truth when nothing was avoided.
+    const emitTokens = true;
     const applyContext = () => {
       const avoidedChars = Math.max(0, upstreamChars - returnedChars);
       stats.context = {
@@ -1503,7 +1509,7 @@ export async function executeProgram({
       // heuristic is declared with its method, and `bound: 'min'` marks savings computed
       // from a capped stdout (the real saving is larger).
       const estimatedTokens = Math.round(avoidedChars / 4);
-      if (estimatedTokens > 0) {
+      if (emitTokens) {
         stats.tokens = {
           estimate: estimatedTokens,
           charsPerToken: 4,

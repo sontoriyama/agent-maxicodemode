@@ -357,7 +357,8 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
     version: '0.10.16',
     maxChars: 32000,
   });
-  assert.equal(noSave.envelope.stats.tokens, undefined);
+  // El bloque va siempre que se midió contexto: `estimate: 0` es la verdad, no una omisión.
+  assert.deepEqual(noSave.envelope.stats.tokens, { estimate: 0, charsPerToken: 4, method: 'chars/4' });
   assert.equal(noSave.envelope.stats.context.avoidedChars, 0);
   // Eliminado el campo de tokens, el sobre igual cambió: el texto entregado debe llevarlo.
   assert.deepEqual(JSON.parse(noSave.text).stats.context, noSave.envelope.stats.context);
@@ -395,5 +396,43 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
     }
   } finally {
     await srv.close();
+  }
+});
+
+test('M8b: the reported returnedChars always equals the envelope that is written', async () => {
+  // Barrido alrededor del tamaño del sobre: ahí se disparaba la oscilación del punto fijo.
+  for (const size of [360, 400, 440, 480, 520, 600]) {
+    let upstreamChars = 0;
+    let calls = 0;
+    const registry = {
+      mock: {
+        payload: async () => {
+          calls += 1;
+          const value = 'y'.repeat(size);
+          upstreamChars += value.length;
+          return value;
+        },
+      },
+    };
+    const out = await executeProgram({
+      mode: 'code',
+      source: 'const s = await tools.mock.payload(); return s.slice(0, 5);',
+      registry,
+      getToolCallCount: () => calls,
+      getUpstreamChars: () => upstreamChars,
+      version: '0.10.16',
+      maxChars: 32000,
+    });
+    assert.equal(
+      out.envelope.stats.context.returnedChars,
+      out.text.length,
+      `size ${size}: returnedChars must describe the envelope that was written`,
+    );
+    assert.equal(JSON.parse(out.text).stats.context.returnedChars, out.text.length);
+    assert.equal(
+      out.envelope.stats.context.avoidedChars,
+      Math.max(0, upstreamChars - out.text.length),
+      `size ${size}: avoidedChars must derive from the real length`,
+    );
   }
 });
