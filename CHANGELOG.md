@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-12-12
+
+Documentation only: the numbers this project quotes now match what it produces.
+
+Running `node bench/benchmark.mjs --markdown` did not reproduce the table in the README. The static
+schema was ~682 tokens, not ~654; the payload row was -98.3%, not -98.8%; the 20-tool saving was
+-40%, not -42%. Those figures were taken before the envelope grew (`stats.tokens` and the session
+projection added ~28 characters-worth of digits to every `chars / 4` estimate) and were never
+re-run. `PROMOTION.md` carried an even older build (-91%, 532 tokens, -92%).
+
+### Fixed
+
+- **The README table carries the reproduced numbers**, with the raw output committed at
+  `bench/results/benchmark-2026-12-12.md` and the date in the baseline line.
+- **The cold-start figure has a source**: a 7-run median with a date instead of an unsourced ~140 ms.
+- **`PROMOTION.md` no longer quotes a build that no longer exists.**
+- **The Harness Fit table says what it is**: a design target probed against `pi` alone, which came
+  back negative, not a measurement of every listed product.
+
+No behaviour change, no code change.
+
 ## [0.12.2] - 2026-12-12
 
 Patch release: the README that 0.12.1 shipped did not show `--setup` where a new user actually looks,
