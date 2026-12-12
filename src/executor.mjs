@@ -1415,10 +1415,10 @@ export async function executeProgram({
   );
   const canProjectSession = typeof projectSessionStats === 'function';
   let sessionSnapshot = canProjectSession
-    ? projectSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 })
+    ? projectSessionStats({ toolCalls, turnsSaved, avoidedChars: 0, avoidedCharsBound: false })
     : null;
   if (upstreamChars === 0 && typeof commitSessionStats === 'function') {
-    commitSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 });
+    commitSessionStats({ toolCalls, turnsSaved, avoidedChars: 0, avoidedCharsBound: false });
   }
   // Present only when a call cache is configured for this run (M5).
   const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
@@ -1516,7 +1516,12 @@ export async function executeProgram({
       // Session totals are projected here, inside the fixed point, so the envelope that carries
       // them is the same one their numbers describe. They are committed once, after the loop.
       if (canProjectSession) {
-        sessionSnapshot = projectSessionStats({ toolCalls, turnsSaved, avoidedChars });
+        sessionSnapshot = projectSessionStats({
+          toolCalls,
+          turnsSaved,
+          avoidedChars,
+          avoidedCharsBound: returnedCharsBound === 'max',
+        });
         stats.session = sessionSnapshot;
       }
     };
@@ -1533,9 +1538,17 @@ export async function executeProgram({
     }
     applyContext();
     if (typeof commitSessionStats === 'function') {
-      commitSessionStats({ toolCalls, turnsSaved, avoidedChars: stats.context.avoidedChars });
+      commitSessionStats({
+        toolCalls,
+        turnsSaved,
+        avoidedChars: stats.context.avoidedChars,
+        avoidedCharsBound: stats.context.returnedCharsBound === 'max',
+      });
     }
-    if (!forceSpill && (stats.tokens || sessionSnapshot)) {
+    // `stats.context` is always added here, so the envelope that was measured is never the text
+    // that gets written unless this re-serialises. Guarding it on tokens/session left the delivered
+    // JSON without the very fields it had just computed.
+    if (!forceSpill) {
       serialized = serialize(null);
       truncated = serialized.text.length > maxChars;
     }

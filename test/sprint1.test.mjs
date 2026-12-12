@@ -359,6 +359,8 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
   });
   assert.equal(noSave.envelope.stats.tokens, undefined);
   assert.equal(noSave.envelope.stats.context.avoidedChars, 0);
+  // Eliminado el campo de tokens, el sobre igual cambió: el texto entregado debe llevarlo.
+  assert.deepEqual(JSON.parse(noSave.text).stats.context, noSave.envelope.stats.context);
 
   // Session accumulation via --serve-mcp
   const srv = startMcpServer(['--catalog-limit', '0']);

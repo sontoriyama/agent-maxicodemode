@@ -120,7 +120,7 @@ export function createDispatcher({
   timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   catalogLimit = DEFAULT_CATALOG_LIMIT_CHARS,
   spillIndex = false,
-  sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0 },
+  sessionStats = { runs: 0, toolCalls: 0, turnsSaved: 0, avoidedChars: 0, boundLower: false },
   stderrWrite = process.stderr.write.bind(process.stderr),
 }) {
   const isAllowed = makeAllowMatcher(allowTools);
@@ -490,8 +490,10 @@ export function createDispatcher({
             // Projected inside the run's fixed point (pure, repeatable) and committed once after
             // it: committing on every pass would double count, and a session block appended after
             // the loop would change the envelope its own numbers claim to describe.
-            projectSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0 }) => {
+            projectSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0, avoidedCharsBound = false }) => {
               const avoided = sessionStats.avoidedChars + Math.max(0, avoidedChars);
+              // Once any run of the session was capped, the session figure is a lower bound too.
+              const bounded = sessionStats.boundLower || avoidedCharsBound;
               // Same declared heuristic as the per-run envelope: never a measured token count.
               const estimate = Math.round(avoided / 4);
               return {
@@ -499,14 +501,24 @@ export function createDispatcher({
                 toolCalls: sessionStats.toolCalls + toolCalls,
                 turnsSaved: sessionStats.turnsSaved + turnsSaved,
                 ...(avoided > 0 ? { context: { avoidedChars: avoided } } : {}),
-                ...(estimate > 0 ? { tokens: { estimate, charsPerToken: 4, method: 'chars/4' } } : {}),
+                ...(estimate > 0
+                  ? {
+                    tokens: {
+                      estimate,
+                      charsPerToken: 4,
+                      method: 'chars/4',
+                      ...(bounded ? { bound: 'min' } : {}),
+                    },
+                  }
+                  : {}),
               };
             },
-            commitSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0 }) => {
+            commitSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0, avoidedCharsBound = false }) => {
               sessionStats.runs += 1;
               sessionStats.toolCalls += toolCalls;
               sessionStats.turnsSaved += turnsSaved;
               sessionStats.avoidedChars += Math.max(0, avoidedChars);
+              if (avoidedCharsBound) sessionStats.boundLower = true;
             },
             listTools: async (filter) => {
               const entries = await ensureCatalog();

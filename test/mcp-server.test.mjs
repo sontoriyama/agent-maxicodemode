@@ -1191,3 +1191,25 @@ test('run_code: stats.context.returnedChars equals the envelope text the client 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('run_code: once a run is capped, the session saving reports itself as a lower bound (S1)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-bound-'));
+  const srv = startServer(['--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    // Un upstream mayor que CODEMODE_MAX_OUTPUT_CHARS (32000 por defecto) fuerza el tope.
+    const big = 'const s = await execTool("t.big", process.execPath, ["-e", "process.stdout.write(\\"x\\".repeat(40000))"]); return s.slice(0, 35000);';
+    const first = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code: big } }).promise;
+    const firstEnvelope = JSON.parse(first.result.content[0].text);
+    assert.equal(firstEnvelope.truncated, true, 'this run must hit the stdout cap');
+    const second = await srv.call('tools/call', {
+      _meta: meta(),
+      name: 'run_code',
+      arguments: { code: 'return 1 + 1;' },
+    }).promise;
+    const envelope = JSON.parse(second.result.content[0].text);
+    assert.equal(envelope.stats.session.tokens.bound, 'min', 'a capped run makes the session figure a lower bound');
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
