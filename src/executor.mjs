@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
-import { mergeSignals } from './core.mjs';
+import { mergeSignals, tokenEstimate } from './core.mjs';
 import {
   ensureOutDir,
   listRecentSpillSiblings,
@@ -1507,16 +1507,10 @@ export async function executeProgram({
         ...(returnedCharsBound ? { returnedCharsBound } : {}),
         avoidedChars,
       };
-      // Tokens are never measured here, so they are never published as a bare count: the
-      // heuristic is declared with its method, and `bound: 'min'` marks savings computed
-      // from a capped stdout (the real saving is larger).
-      const estimatedTokens = Math.round(avoidedChars / 4);
-      stats.tokens = {
-        estimate: estimatedTokens,
-        charsPerToken: 4,
-        method: 'chars/4',
-        ...(returnedCharsBound ? { bound: 'min' } : {}),
-      };
+      // Tokens are never measured here, so they are never published as a bare count: the shared
+      // rule carries its own method, and `bound: 'min'` marks savings computed from a capped stdout
+      // (the real saving is larger).
+      stats.tokens = tokenEstimate(avoidedChars, { bound: returnedCharsBound === 'max' });
       // Session totals are projected here, inside the fixed point, so the envelope that carries
       // them is the same one their numbers describe. They are committed once, after the loop.
       if (canProjectSession) {

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { tokenEstimate } from '../src/core.mjs';
 import { createMcpBridge } from '../src/mcp-client.mjs';
 
 import { DEFAULT_CATALOG_TIMEOUT_MS, parseCatalogTimeoutMs } from '../src/mcp-server.mjs';
@@ -1208,6 +1209,9 @@ test('run_code: once a run is capped, the session saving reports itself as a low
     }).promise;
     const envelope = JSON.parse(second.result.content[0].text);
     assert.equal(envelope.stats.session.tokens.bound, 'min', 'a capped run makes the session figure a lower bound');
+    // El bloque de tokens lo emite `projectSessionStats`, no el ejecutor: si las dos copias de la
+    // regla divergen, esto lo dice.
+    assert.deepEqual(envelope.stats.session.tokens, tokenEstimate(envelope.stats.session.context.avoidedChars, { bound: true }));
     // Cuando la estimación redondea a 0, `context` es el único campo que puede declarar la cota.
     assert.equal(envelope.stats.session.context.bound, 'min', 'session context declares its own bound');
   } finally {

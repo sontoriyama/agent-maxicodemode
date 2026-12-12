@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { installAllSkills, installSkill, parseSkillVersion, redactUrl, renderSkill, runDoctor } from '../src/doctor.mjs';
+import { tokenEstimate } from '../src/core.mjs';
 import { normalizeError } from '../src/executor.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from '../src/mcp-client.mjs';
 import { EXIT_CODES, formatBoundedEnvelope, parseCliArgs, parseQuietEnv } from '../src/run.mjs';
@@ -171,6 +172,10 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     assert.equal(env1.stats.turnsSaved, 2);
     // Los bloques de medición van siempre, con ceros cuando no se ahorró nada: condicionarlos a su
     // propio valor reintroducía la oscilación del punto fijo en el camino de --serve-mcp.
+    // El ejecutor y `projectSessionStats` calculan el bloque de tokens cada uno: la atadura es que
+    // los dos produzcan exactamente lo que dice la regla compartida.
+    assert.deepEqual(env1.stats.tokens, tokenEstimate(env1.stats.context.avoidedChars));
+    assert.deepEqual(env1.stats.session.tokens, tokenEstimate(env1.stats.session.context.avoidedChars));
     assert.deepEqual(env1.stats.session, {
       runs: 1,
       toolCalls: 3,
@@ -213,6 +218,11 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     // the committed counter one ahead of the runs that really happened.
     const r4 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 2 + 2;' } });
     const env4 = JSON.parse(r4.result.content[0].text);
+    // A run that moves no upstream bytes publishes no measurement at all: without `context` there is
+    // no token block to tie, and inventing one would publish a number nobody measured.
+    assert.equal(env4.stats.context, undefined);
+    assert.equal(env4.stats.tokens, undefined);
+    assert.deepEqual(env4.stats.session.tokens, tokenEstimate(env4.stats.session.context.avoidedChars));
     assert.deepEqual(env4.stats.session, {
       runs: 4,
       toolCalls: 4,

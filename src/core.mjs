@@ -32,6 +32,22 @@ export function mergeSignals(primary, secondary) {
   return controller.signal;
 }
 
+// The token figure is never measured, so it is never published as a bare count: it is one declared
+// rule (`chars/4`) computed from characters. It lives here because two envelopes publish it — the
+// per-run one built by the executor and the session projection built in --serve-mcp — and a second
+// copy of a rule is a number that can quietly start lying on one side only.
+export const CHARS_PER_TOKEN = 4;
+
+export function tokenEstimate(avoidedChars, { bound = false } = {}) {
+  const chars = Math.max(0, Number(avoidedChars) || 0);
+  return {
+    estimate: Math.round(chars / CHARS_PER_TOKEN),
+    charsPerToken: CHARS_PER_TOKEN,
+    method: 'chars/4',
+    ...(bound ? { bound: 'min' } : {}),
+  };
+}
+
 export function assertPositiveInt(toolName, field, value) {
   const n = Number(value);
   if (!Number.isInteger(n) || n <= 0) {

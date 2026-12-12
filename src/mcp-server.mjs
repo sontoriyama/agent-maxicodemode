@@ -7,7 +7,7 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import { capGrepPayload, createSpillHelper, executeProgram, ExecutionTimeoutError, formatBoundedEnvelope, grepSpill, listSpills, measurePayloadChars, parseIncludeStackEnv, parseMaxChars, readSpillPage, resolveOutDirConfig, safeJsonStringify } from './executor.mjs';
-import { mergeSignals } from './core.mjs';
+import { mergeSignals, tokenEstimate } from './core.mjs';
 import { createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 
 export { createScopedTools, makeAllowMatcher };
@@ -494,8 +494,8 @@ export function createDispatcher({
               const avoided = sessionStats.avoidedChars + Math.max(0, avoidedChars);
               // Once any run of the session was capped, the session figure is a lower bound too.
               const bounded = sessionStats.boundLower || avoidedCharsBound;
-              // Same declared heuristic as the per-run envelope: never a measured token count.
-              const estimate = Math.round(avoided / 4);
+              // Same declared rule as the per-run envelope, from the same place: a second copy of it
+              // would let one envelope keep publishing the old number after the other changed.
               // Presencia constante, por la misma razón que en el ejecutor: condicionar estos
               // bloques a su propio valor hacía que aparecieran y desaparecieran entre pasadas del
               // punto fijo, que entonces no converge y publica un `returnedChars` que no es el del
@@ -505,12 +505,7 @@ export function createDispatcher({
                 toolCalls: sessionStats.toolCalls + toolCalls,
                 turnsSaved: sessionStats.turnsSaved + turnsSaved,
                 context: { avoidedChars: avoided, ...(bounded ? { bound: 'min' } : {}) },
-                tokens: {
-                  estimate,
-                  charsPerToken: 4,
-                  method: 'chars/4',
-                  ...(bounded ? { bound: 'min' } : {}),
-                },
+                tokens: tokenEstimate(avoided, { bound: bounded }),
               };
             },
             commitSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0, avoidedCharsBound = false }) => {

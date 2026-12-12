@@ -13,6 +13,7 @@ import {
   listSpills,
   resolveOutDirConfig,
 } from '../src/executor.mjs';
+import { tokenEstimate } from '../src/core.mjs';
 import { parseCliArgs } from '../src/run.mjs';
 import { createRegistry } from '../src/tools.mjs';
 
@@ -378,6 +379,8 @@ test('M8: stats.context is measured, stats.tokens is a declared estimate and no 
       });
       const env1 = JSON.parse(r1.result.content[0].text);
       assert.ok(env1.stats.tokens.estimate > 4500);
+      assert.deepEqual(env1.stats.tokens, tokenEstimate(env1.stats.context.avoidedChars));
+      assert.deepEqual(env1.stats.session.tokens, tokenEstimate(env1.stats.session.context.avoidedChars));
       assert.equal(env1.stats.session.tokens.estimate, env1.stats.tokens.estimate);
       assert.equal(env1.stats.session.context.avoidedChars, env1.stats.context.avoidedChars);
 
