@@ -36,7 +36,18 @@ function stable(envelope) {
   const copy = JSON.parse(JSON.stringify(envelope));
   delete copy.startedAt;
   delete copy.finishedAt;
-  if (copy.stats) delete copy.stats.durationMs;
+  if (copy.stats) {
+    delete copy.stats.durationMs;
+    // `stats.context` y `stats.tokens` miden el propio sobre, y el sobre lleva `durationMs`, cuyos
+    // dígitos cambian entre dos corridas del mismo programa. Un char de diferencia ahí es
+    // comportamiento correcto: compararlo exigiría que dos ejecuciones durasen lo mismo.
+    delete copy.stats.context;
+    delete copy.stats.tokens;
+    if (copy.stats.session) {
+      delete copy.stats.session.context;
+      delete copy.stats.session.tokens;
+    }
+  }
   return copy;
 }
 

@@ -1484,6 +1484,8 @@ export async function executeProgram({
 
   const forceSpill = Boolean(alwaysSpill);
   let serialized = forceSpill ? null : serialize(null);
+  // Se define dentro del bloque que mide; el camino del volcado lo reutiliza después.
+  let refineAgainst = null;
   let truncated = serialized ? serialized.text.length > maxChars : false;
   if (upstreamChars > 0) {
     // Measured context reduction. `returnedChars` describes the envelope that is actually written,
@@ -1494,9 +1496,8 @@ export async function executeProgram({
     // The token block is always present whenever context was measured: its presence must not depend
     // on the length that it changes. Gating it on avoidedChars made it flip in and out (adding the
     // block grew the text, which recomputed avoidedChars, which removed the block...), and the loop
-    // could end publishing a returnedChars that matched neither state. Fixed presence => only the
-    // digits vary, and `estimate: 0` states the truth when nothing was avoided.
-    const emitTokens = true;
+    // could end publishing a returnedChars that matched neither state. Only the digits vary, and
+    // `estimate: 0` states the truth when nothing was avoided.
     const applyContext = () => {
       const avoidedChars = Math.max(0, upstreamChars - returnedChars);
       stats.context = {
@@ -1509,16 +1510,12 @@ export async function executeProgram({
       // heuristic is declared with its method, and `bound: 'min'` marks savings computed
       // from a capped stdout (the real saving is larger).
       const estimatedTokens = Math.round(avoidedChars / 4);
-      if (emitTokens) {
-        stats.tokens = {
-          estimate: estimatedTokens,
-          charsPerToken: 4,
-          method: 'chars/4',
-          ...(returnedCharsBound ? { bound: 'min' } : {}),
-        };
-      } else {
-        delete stats.tokens;
-      }
+      stats.tokens = {
+        estimate: estimatedTokens,
+        charsPerToken: 4,
+        method: 'chars/4',
+        ...(returnedCharsBound ? { bound: 'min' } : {}),
+      };
       // Session totals are projected here, inside the fixed point, so the envelope that carries
       // them is the same one their numbers describe. They are committed once, after the loop.
       if (canProjectSession) {
@@ -1531,29 +1528,26 @@ export async function executeProgram({
         stats.session = sessionSnapshot;
       }
     };
-    for (let pass = 0; pass < 5; pass += 1) {
-      applyContext();
-      const probeText = serialize(null).text;
-      const probeTruncated = probeText.length > maxChars;
-      const nextReturned = probeTruncated ? maxChars : probeText.length;
-      const nextBound = probeTruncated ? 'max' : null;
-      const settled = nextReturned === returnedChars && nextBound === returnedCharsBound;
-      returnedChars = nextReturned;
-      returnedCharsBound = nextBound;
-      if (settled) break;
-    }
-    applyContext();
-    if (typeof commitSessionStats === 'function') {
-      commitSessionStats({
-        toolCalls,
-        turnsSaved,
-        avoidedChars: stats.context.avoidedChars,
-        avoidedCharsBound: stats.context.returnedCharsBound === 'max',
-      });
-    }
-    // `stats.context` is always added here, so the envelope that was measured is never the text
-    // that gets written unless this re-serialises. Guarding it on tokens/session left the delivered
-    // JSON without the very fields it had just computed.
+    // Converges because the token and session blocks no longer appear and disappear: only their
+    // digits change, and those are the digits being measured.
+    refineAgainst = (measure) => {
+      for (let pass = 0; pass < 5; pass += 1) {
+        applyContext();
+        const measured = measure();
+        const capped = measured > maxChars;
+        const nextReturned = capped ? maxChars : measured;
+        const nextBound = capped ? 'max' : null;
+        const settled = nextReturned === returnedChars && nextBound === returnedCharsBound;
+        returnedChars = nextReturned;
+        returnedCharsBound = nextBound;
+        if (settled) return;
+      }
+    };
+    // First against the envelope with no spill path: that is what decides whether it gets truncated.
+    refineAgainst(() => serialize(null).text.length);
+    // `stats.context` is always added here, so the measured envelope is never the text that gets
+    // written unless this re-serialises. Guarding it on tokens/session left the delivered JSON
+    // without the very fields it had just computed.
     if (!forceSpill) {
       serialized = serialize(null);
       truncated = serialized.text.length > maxChars;
@@ -1569,6 +1563,12 @@ export async function executeProgram({
       const realOutDir = ensureOutDir(outConfig);
       outPath = resolve(realOutDir, `${spillStem}-${stamp}-${suffix}.json`);
       serialized = serialize(outPath);
+      // El sobre entregado lleva `spill.path`: medir sin él dejaba `returnedChars` corto por la
+      // longitud del path y `avoidedChars` pasado. Segunda pasada, ahora contra lo que se entrega.
+      if (refineAgainst) {
+        refineAgainst(() => serialize(outPath).text.length);
+        serialized = serialize(outPath);
+      }
       truncated = serialized.text.length > maxChars;
       tmpPath = resolve(realOutDir, `.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
       writeFileSync(tmpPath, serialized.text, { mode: 0o600, flag: 'wx' });
@@ -1590,6 +1590,16 @@ export async function executeProgram({
       serialized = serialize(null);
       truncated = serialized.text.length > maxChars;
     }
+  }
+
+  // One commit, after every measurement (including the spill path) is final.
+  if (typeof commitSessionStats === 'function') {
+    commitSessionStats({
+      toolCalls,
+      turnsSaved,
+      avoidedChars: stats.context ? stats.context.avoidedChars : 0,
+      avoidedCharsBound: stats.context ? stats.context.returnedCharsBound === 'max' : false,
+    });
   }
 
   return {

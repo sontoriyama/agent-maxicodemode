@@ -169,7 +169,15 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     const env1 = JSON.parse(r1.result.content[0].text);
     assert.equal(env1.stats.toolCalls, 3);
     assert.equal(env1.stats.turnsSaved, 2);
-    assert.deepEqual(env1.stats.session, { runs: 1, toolCalls: 3, turnsSaved: 2 });
+    // Los bloques de medición van siempre, con ceros cuando no se ahorró nada: condicionarlos a su
+    // propio valor reintroducía la oscilación del punto fijo en el camino de --serve-mcp.
+    assert.deepEqual(env1.stats.session, {
+      runs: 1,
+      toolCalls: 3,
+      turnsSaved: 2,
+      context: { avoidedChars: 0 },
+      tokens: { estimate: 0, charsPerToken: 4, method: 'chars/4' },
+    });
 
     const r2 = await srv.request('tools/call', {
       name: 'run_code',
@@ -178,7 +186,13 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
     const env2 = JSON.parse(r2.result.content[0].text);
     assert.equal(env2.stats.toolCalls, 1);
     assert.equal(env2.stats.turnsSaved, 0);
-    assert.deepEqual(env2.stats.session, { runs: 2, toolCalls: 4, turnsSaved: 2 });
+    assert.deepEqual(env2.stats.session, {
+      runs: 2,
+      toolCalls: 4,
+      turnsSaved: 2,
+      context: { avoidedChars: 0 },
+      tokens: { estimate: 0, charsPerToken: 4, method: 'chars/4' },
+    });
   } finally {
     await srv.close();
   }

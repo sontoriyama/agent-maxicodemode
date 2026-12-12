@@ -496,25 +496,21 @@ export function createDispatcher({
               const bounded = sessionStats.boundLower || avoidedCharsBound;
               // Same declared heuristic as the per-run envelope: never a measured token count.
               const estimate = Math.round(avoided / 4);
+              // Presencia constante, por la misma razón que en el ejecutor: condicionar estos
+              // bloques a su propio valor hacía que aparecieran y desaparecieran entre pasadas del
+              // punto fijo, que entonces no converge y publica un `returnedChars` que no es el del
+              // sobre. Con `estimate: 0` y `avoidedChars: 0` se dice la verdad sin oscilar.
               return {
                 runs: sessionStats.runs + 1,
                 toolCalls: sessionStats.toolCalls + toolCalls,
                 turnsSaved: sessionStats.turnsSaved + turnsSaved,
-                // The session figure is a lower bound as soon as one run was capped; when the
-                // token estimate rounds to 0 this is the only field that can carry that fact.
-                ...(avoided > 0
-                  ? { context: { avoidedChars: avoided, ...(bounded ? { bound: 'min' } : {}) } }
-                  : {}),
-                ...(estimate > 0
-                  ? {
-                    tokens: {
-                      estimate,
-                      charsPerToken: 4,
-                      method: 'chars/4',
-                      ...(bounded ? { bound: 'min' } : {}),
-                    },
-                  }
-                  : {}),
+                context: { avoidedChars: avoided, ...(bounded ? { bound: 'min' } : {}) },
+                tokens: {
+                  estimate,
+                  charsPerToken: 4,
+                  method: 'chars/4',
+                  ...(bounded ? { bound: 'min' } : {}),
+                },
               };
             },
             commitSessionStats: ({ toolCalls, turnsSaved, avoidedChars = 0, avoidedCharsBound = false }) => {

@@ -436,3 +436,42 @@ test('M8b: the reported returnedChars always equals the envelope that is written
     );
   }
 });
+
+test('M8c: with alwaysSpill the measured envelope includes the spill path it delivers', async () => {
+  const spillDir = makeTempDir();
+  try {
+    let upstreamChars = 0;
+    let calls = 0;
+    const registry = {
+      mock: {
+        small: async () => {
+          calls += 1;
+          const value = 'z'.repeat(300);
+          upstreamChars += value.length;
+          return value;
+        },
+      },
+    };
+    const out = await executeProgram({
+      mode: 'code',
+      source: 'const s = await tools.mock.small(); return s.slice(0, 3);',
+      registry,
+      outDir: spillDir,
+      alwaysSpill: true,
+      getToolCallCount: () => calls,
+      getUpstreamChars: () => upstreamChars,
+      version: '0.10.16',
+      maxChars: 32000,
+    });
+    assert.ok(out.envelope.spill?.path, 'the delivered envelope carries the spill path');
+    assert.equal(
+      out.envelope.stats.context.returnedChars,
+      out.text.length,
+      'returnedChars must include the spill path it delivers',
+    );
+    assert.equal(JSON.parse(out.text).stats.context.returnedChars, out.text.length);
+    assert.equal(out.envelope.stats.context.avoidedChars, Math.max(0, upstreamChars - out.text.length));
+  } finally {
+    rmSync(spillDir, { recursive: true, force: true });
+  }
+});
