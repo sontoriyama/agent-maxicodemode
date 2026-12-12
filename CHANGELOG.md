@@ -5,7 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-12
+
+Feature release: `--setup` writes the MCP entry for you, the envelope now separates what it measured
+from what it estimated, and a headless probe records which installed agents can actually reach the
+server. Existing commands, flags and envelope fields keep their behaviour except where noted.
+
+### Added
+
+- **`--setup` writes the MCP entry into each known agent's config** — `~/.claude.json`,
+  `~/.codex/config.toml`, `~/.cursor/mcp.json`, `~/.gemini/settings.json` and `~/.pi/agent/mcp.json`
+  — so registering `mcp-code-mode --serve-mcp` no longer means hand-editing them (`docs/setup.md`).
+  With `--agents <csv|all>` it limits the targets; without it, only detected agents are touched.
+  The write is atomic (temporary file in the same directory, then a rename), keeps a backup with a
+  random suffix, reports `up-to-date` without touching a file whose entry already matches, reports
+  `conflict` instead of overwriting a different entry (`--force` replaces only ours), refuses a
+  config it cannot parse or one that is a symlink, preserves foreign keys, servers, indentation and
+  CRLF line endings, and never writes an entry whose command does not exist. `opencode.jsonc` is
+  reported as unsupported instead of rewritten, because rewriting it would drop its comments. Where
+  a TOML table ends is decided by one shared function, so writing, removing and diagnosing cannot
+  disagree.
+- **`--doctor` reports `mcpEntries`**: per-agent status plus the exact command that fixes it. It is
+  advisory, writes nothing, and never fails the check by itself.
+- **Headless distribution probe** (`scripts/harness-probe.mjs`, `bench/harnesses.json`,
+  `bench/prompts/probe.md`): asks each installed agent, non-interactively, whether it can use the
+  server, and records the exact argv, prompt mode, exit code, signal and duration of every run. It
+  never modifies an agent's config: the entry is only reported through an internal
+  `--setup --dry-run`.
 
 ### Changed (breaking, envelope only)
 
