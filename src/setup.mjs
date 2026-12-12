@@ -74,7 +74,8 @@ function commit({ filePath, next, previous }) {
   let mode = 0o644;
   if (previous !== null) {
     mode = statSync(filePath).mode & 0o777;
-    backup = `${filePath}.bak-${stamp()}`;
+    // A second-granular stamp collides when the same file is written twice in one second.
+    backup = `${filePath}.bak-${stamp()}-${randomBytes(3).toString('hex')}`;
     copyFileSync(filePath, backup);
   }
   writeAtomic(filePath, next, mode);

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   buildServerEntry,
@@ -257,6 +259,64 @@ test('setup: an entry whose command does not resolve is refused, and --force wri
     assert.equal(forced.ok, true);
     assert.equal(forced.commandResolved, false);
     assert.equal(JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')).mcpServers.codemode.command, missing);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: the backup holds the exact bytes of the file it replaced (S2)', () => {
+  const home = makeHome();
+  try {
+    const original = '{\n  "mcpServers": { "codemode": { "command": "/old" } },\n  "theme": "dark"\n}\n';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+    const hash = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+    const before = hash(filePath);
+    const out = setupMcpEntries({ command, agents: ['claude'], homeDir: home, force: true });
+    assert.equal(out.results[0].status, 'updated');
+    assert.equal(hash(out.results[0].backup), before);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a write leaves no .mcp-setup.tmp file behind (S2 atomic write)', () => {
+  const home = makeHome();
+  try {
+    writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": {}\n}\n');
+    setupMcpEntries({ command, agents: ['claude'], homeDir: home });
+    assert.deepEqual(readdirSync(home).filter((f) => f.startsWith('.mcp-setup.tmp')), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a dry run on a conflicting entry reports the conflict and writes no backup (S2)', () => {
+  const home = makeHome();
+  try {
+    const original = '{\n  "mcpServers": { "codemode": { "command": "/old" } }\n}\n';
+    const filePath = writeHomeFile(home, ['.claude.json'], original);
+    const out = setupMcpEntries({ command, agents: ['claude'], homeDir: home, dryRun: true });
+    assert.equal(out.ok, false);
+    assert.equal(out.results[0].status, 'conflict');
+    assert.equal(readFileSync(filePath, 'utf8'), original);
+    assert.equal(readdirSync(home).filter((f) => f.includes('.bak-')).length, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: the CLI prints one JSON object and exits non-zero on a conflict (S2)', () => {
+  const home = makeHome();
+  try {
+    writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": { "codemode": { "command": "/old" } }\n}\n');
+    const run = spawnSync(process.execPath, [resolve('src/run.mjs'), '--setup', '--agents', 'claude'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
+    assert.notEqual(run.status, 0);
+    const report = JSON.parse(run.stdout);
+    assert.equal(report.results[0].status, 'conflict');
+    assert.equal(report.results[0].written, false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -1223,7 +1223,8 @@ export async function executeProgram({
   getUnavailable,
   getToolCallCount,
   getUpstreamChars,
-  getSessionStats,
+  projectSessionStats,
+  commitSessionStats,
   getCacheStats,
   isolateProcess = false,
   emptySourceMessage,
@@ -1412,9 +1413,13 @@ export async function executeProgram({
     0,
     (typeof getUpstreamChars === 'function' ? Number(getUpstreamChars()) || 0 : 0) + directExecChars,
   );
-  let sessionStats = upstreamChars === 0 && typeof getSessionStats === 'function'
-    ? getSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 })
+  const canProjectSession = typeof projectSessionStats === 'function';
+  let sessionSnapshot = canProjectSession
+    ? projectSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 })
     : null;
+  if (upstreamChars === 0 && typeof commitSessionStats === 'function') {
+    commitSessionStats({ toolCalls, turnsSaved, avoidedChars: 0 });
+  }
   // Present only when a call cache is configured for this run (M5).
   const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
   const stats = {
@@ -1422,7 +1427,7 @@ export async function executeProgram({
     turnsSaved,
     durationMs,
     ...(cacheStats ? { cache: cacheStats } : {}),
-    ...(sessionStats ? { session: sessionStats } : {}),
+    ...(sessionSnapshot ? { session: sessionSnapshot } : {}),
   };
   const stamp = startedAt.replace(/[:.]/g, '-');
   const suffix = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -1508,6 +1513,12 @@ export async function executeProgram({
       } else {
         delete stats.tokens;
       }
+      // Session totals are projected here, inside the fixed point, so the envelope that carries
+      // them is the same one their numbers describe. They are committed once, after the loop.
+      if (canProjectSession) {
+        sessionSnapshot = projectSessionStats({ toolCalls, turnsSaved, avoidedChars });
+        stats.session = sessionSnapshot;
+      }
     };
     for (let pass = 0; pass < 5; pass += 1) {
       applyContext();
@@ -1521,11 +1532,10 @@ export async function executeProgram({
       if (settled) break;
     }
     applyContext();
-    if (typeof getSessionStats === 'function') {
-      sessionStats = getSessionStats({ toolCalls, turnsSaved, avoidedChars: stats.context.avoidedChars });
-      stats.session = sessionStats;
+    if (typeof commitSessionStats === 'function') {
+      commitSessionStats({ toolCalls, turnsSaved, avoidedChars: stats.context.avoidedChars });
     }
-    if (!forceSpill && (stats.tokens || sessionStats)) {
+    if (!forceSpill && (stats.tokens || sessionSnapshot)) {
       serialized = serialize(null);
       truncated = serialized.text.length > maxChars;
     }

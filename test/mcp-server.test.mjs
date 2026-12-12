@@ -1161,3 +1161,33 @@ test('read_spill with query never splits a surrogate pair at the context boundar
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('run_code: stats.context.returnedChars equals the envelope text the client receives (S1)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'maxicodemode-serve-stats-'));
+  const srv = startServer(['--mcp', mockSpec()], { CODEMODE_OUT_DIR: join(dir, 'out') });
+  try {
+    const code = 'const r = await callTool("mcp.mock.echo_item", { id: 1 }); return { echoed: r.echoed };';
+    for (const round of [1, 2]) {
+      const ran = await srv.call('tools/call', { _meta: meta(), name: 'run_code', arguments: { code } }).promise;
+      const text = ran.result.content[0].text;
+      const envelope = JSON.parse(text);
+      assert.equal(
+        envelope.stats.context.returnedChars,
+        text.length,
+        `round ${round}: returnedChars must equal the length of the envelope actually written`,
+      );
+      assert.equal(
+        envelope.stats.context.avoidedChars,
+        Math.max(0, envelope.stats.context.upstreamChars - text.length),
+      );
+      // Session totals mirror the per-run figure when this run actually avoided anything; on a
+      // tiny payload there is no saving to accumulate and `context` is omitted on purpose.
+      if (envelope.stats.context.avoidedChars > 0) {
+        assert.equal(envelope.stats.session.context.avoidedChars, envelope.stats.context.avoidedChars);
+      }
+    }
+  } finally {
+    await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
