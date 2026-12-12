@@ -14,3 +14,6 @@ ultima_respuesta_gemini.txt
 DIFF-PARA-AUDITAR.TXT
 enviar-a-gemi*.md
 dist/
+
+# Notas de trabajo del arnés ODD (no son del producto: no se versionan)
+odd/
