@@ -43,7 +43,7 @@ export function tokenEstimate(avoidedChars, { bound = false } = {}) {
   return {
     estimate: Math.round(chars / CHARS_PER_TOKEN),
     charsPerToken: CHARS_PER_TOKEN,
-    method: 'chars/4',
+    method: `chars/${CHARS_PER_TOKEN}`,
     ...(bound ? { bound: 'min' } : {}),
   };
 }
