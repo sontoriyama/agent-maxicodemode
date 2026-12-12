@@ -193,6 +193,33 @@ test('envelope stats reports toolCalls, turnsSaved, durationMs, and cumulative s
       context: { avoidedChars: 0 },
       tokens: { estimate: 0, charsPerToken: 4, method: 'chars/4' },
     });
+
+    // A run that moves no upstream bytes (no tool calls) must still count as exactly one run: the
+    // session commit happens once, at the end, on every path. Committing early on the
+    // upstreamChars === 0 branch counted those runs twice, so every later envelope inflated
+    // `runs` from the second call onwards.
+    const r3 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 1 + 1;' } });
+    const env3 = JSON.parse(r3.result.content[0].text);
+    assert.equal(env3.stats.toolCalls, 0);
+    assert.deepEqual(env3.stats.session, {
+      runs: 3,
+      toolCalls: 4,
+      turnsSaved: 2,
+      context: { avoidedChars: 0 },
+      tokens: { estimate: 0, charsPerToken: 4, method: 'chars/4' },
+    });
+
+    // A second run with nothing from upstream exposes the corruption: the first one already left
+    // the committed counter one ahead of the runs that really happened.
+    const r4 = await srv.request('tools/call', { name: 'run_code', arguments: { code: 'return 2 + 2;' } });
+    const env4 = JSON.parse(r4.result.content[0].text);
+    assert.deepEqual(env4.stats.session, {
+      runs: 4,
+      toolCalls: 4,
+      turnsSaved: 2,
+      context: { avoidedChars: 0 },
+      tokens: { estimate: 0, charsPerToken: 4, method: 'chars/4' },
+    });
   } finally {
     await srv.close();
   }

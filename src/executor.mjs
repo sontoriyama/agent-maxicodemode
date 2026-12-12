@@ -1417,9 +1417,10 @@ export async function executeProgram({
   let sessionSnapshot = canProjectSession
     ? projectSessionStats({ toolCalls, turnsSaved, avoidedChars: 0, avoidedCharsBound: false })
     : null;
-  if (upstreamChars === 0 && typeof commitSessionStats === 'function') {
-    commitSessionStats({ toolCalls, turnsSaved, avoidedChars: 0, avoidedCharsBound: false });
-  }
+  // No commit here: `commitSessionStats` mutates the session counters and is not idempotent, and
+  // the single commit at the end of this function runs on every path. Committing early when
+  // `upstreamChars === 0` counted those runs twice, so `stats.session.runs` (and every other
+  // cumulative figure) drifted one ahead per run that moved no upstream bytes.
   // Present only when a call cache is configured for this run (M5).
   const cacheStats = typeof getCacheStats === 'function' ? getCacheStats() : null;
   const stats = {
