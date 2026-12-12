@@ -277,8 +277,10 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// A trailing comment after the header (`[mcp_servers.codemode] # note`) is still the same table;
+// not recognising it would append a second, duplicate table and produce invalid TOML.
 function tableHeaderRegExp(serverName) {
-  return new RegExp(`^\\[mcp_servers\\.${escapeRegExp(serverName)}\\]\\s*$`, 'm');
+  return new RegExp(`^[ \\t]*\\[mcp_servers\\.${escapeRegExp(serverName)}\\][ \\t]*(?:#.*)?$`, 'm');
 }
 
 // Removes our own `[mcp_servers.<name>]` table, so the rest of a file can be compared before and
@@ -327,7 +329,11 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     const rel = src.slice(afterHeader).search(/^\[/m);
     const end = rel === -1 ? src.length : afterHeader + rel;
     const current = src.slice(header.index, end);
-    if (normalizeEol(current).trim() === normalizeEol(block).trim()) {
+    // Un comentario en la línea del encabezado es del usuario: se ignora al comparar para no
+    // reescribir la tabla (y perderlo) por una diferencia que no cambia el TOML.
+    const withoutHeaderComment = (table) =>
+      normalizeEol(table).replace(/^(\s*\[mcp_servers\.[^\]]+\])[ \t]*#.*$/m, '$1');
+    if (withoutHeaderComment(current).trim() === withoutHeaderComment(block).trim()) {
       return { ok: true, status: 'up-to-date', written: false, ...base };
     }
     if (!force) {
@@ -523,7 +529,17 @@ export function describeMcpEntry({
   if (text === null) return { ...base, status: 'missing-file', fix: `mcp-code-mode --setup --agents ${spec.id}` };
   if (spec.form === 'toml') {
     const header = tableHeaderRegExp(serverName).exec(text);
-    if (!header) return { ...base, status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    if (!header) {
+      const dotted = new RegExp(`^\\s*mcp_servers\\.${escapeRegExp(serverName)}\\.`, 'm').test(text);
+      if (dotted) {
+        return {
+          ...base,
+          status: 'differs',
+          message: `"${serverName}" is defined with dotted keys in ${filePath}; --setup does not rewrite that form, edit it by hand`,
+        };
+      }
+      return { ...base, status: 'missing', fix: `mcp-code-mode --setup --agents ${spec.id}` };
+    }
     const afterHeader = header.index + header[0].length;
     const rel = text.slice(afterHeader).search(/^\[/m);
     const end = rel === -1 ? text.length : afterHeader + rel;
@@ -542,7 +558,12 @@ export function describeMcpEntry({
   } catch {
     return { ...base, status: 'unparseable' };
   }
-  const servers = isPlainObject(root) && isPlainObject(root.mcpServers) ? root.mcpServers : {};
+  // A config we cannot read is not an empty config: reporting `missing` would invite --setup to
+  // overwrite a file it does not understand.
+  if (!isPlainObject(root) || (root.mcpServers !== undefined && !isPlainObject(root.mcpServers))) {
+    return { ...base, status: 'unparseable' };
+  }
+  const servers = isPlainObject(root.mcpServers) ? root.mcpServers : {};
   if (!Object.hasOwn(servers, serverName)) {
     return { ...base, status: 'missing', commandResolved: commandResolves(command), fix: `mcp-code-mode --setup --agents ${spec.id}` };
   }

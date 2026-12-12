@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -387,7 +387,8 @@ test('setup: a symlinked config is refused instead of being replaced (Gemini aud
     const out = setupMcpEntries({ command, agents: ['claude'], homeDir: home, force: true });
     assert.equal(out.results[0].status, 'symlink');
     assert.equal(out.results[0].written, false);
-    assert.equal(statSync(link).isSymbolicLink(), true, 'the symlink must still be a symlink');
+    // statSync follows the link, so it can never report a symlink: lstatSync is the one that can.
+    assert.equal(lstatSync(link).isSymbolicLink(), true, 'the symlink must still be a symlink');
     assert.equal(readFileSync(real, 'utf8'), '{\n  "mcpServers": {}\n}\n');
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -404,6 +405,34 @@ test('setup: an unsupported agent does not make the whole run fail (Gemini audit
     assert.equal(out.ok, true, 'ok:true means no actionable failure; opencode is reported, not failed');
     assert.equal(out.results.find((r) => r.target === 'opencode').status, 'unsupported');
     assert.equal(out.results.find((r) => r.target === 'pi').status, 'created');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a table header with a trailing comment is still recognised (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const original = `model = "x"\n\n[mcp_servers.codemode] # el runner\ncommand = ${tq(command)}\nargs = [${tq('--serve-mcp')}]\n`;
+    const filePath = writeHomeFile(home, ['.codex', 'config.toml'], original);
+    const out = setupMcpEntries({ command, agents: ['codex'], homeDir: home, force: true });
+    assert.equal(out.results[0].status, 'up-to-date', 'the commented header is the same table, not a new one');
+    const text = readFileSync(filePath, 'utf8');
+    assert.equal(text.match(/\[mcp_servers\.codemode\]/g).length, 1, 'a second table would make the TOML invalid');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('describeMcpEntry: a broken config reports unparseable, not missing (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": []\n}\n');
+    assert.equal(describeMcpEntry({ command, targetId: 'claude', homeDir: home }).status, 'unparseable');
+    writeHomeFile(home, ['.codex', 'config.toml'], 'mcp_servers.codemode.command = "old"\n');
+    const dotted = describeMcpEntry({ command, targetId: 'codex', homeDir: home });
+    assert.equal(dotted.status, 'differs', 'a dotted-key definition exists; it is not missing');
+    assert.match(dotted.message, /by hand/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
