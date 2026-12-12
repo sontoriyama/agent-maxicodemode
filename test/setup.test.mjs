@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   buildServerEntry,
+  commandCandidates,
+  commandResolves,
   describeMcpEntry,
   detectedTargets,
   setupMcpEntries,
@@ -204,7 +206,7 @@ test('setup: unsupported and unknown targets are reported, never written', () =>
   try {
     const filePath = writeHomeFile(home, ['.config', 'opencode', 'opencode.jsonc'], '{\n  // comment\n  "mcp": {}\n}\n');
     const out = setupMcpEntries({ command,  agents: ['opencode'], homeDir: home });
-    assert.equal(out.ok, false);
+    assert.equal(out.ok, true, 'an unsupported agent is reported, not counted as a failure');
     assert.equal(out.results[0].status, 'unsupported');
     assert.match(out.results[0].message, /comments/);
     assert.equal(readFileSync(filePath, 'utf8'), '{\n  // comment\n  "mcp": {}\n}\n');
@@ -317,6 +319,91 @@ test('setup: the CLI prints one JSON object and exits non-zero on a conflict (S2
     const report = JSON.parse(run.stdout);
     assert.equal(report.results[0].status, 'conflict');
     assert.equal(report.results[0].written, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a command that already carries its extension still resolves (Gemini audit, PATHEXT)', () => {
+  const win = { platform: 'win32', pathext: '.EXE;.CMD;.BAT' };
+  assert.ok(commandCandidates('tool.cmd', win).includes('tool.cmd'), 'tool.cmd must be probed as-is');
+  assert.ok(commandCandidates('node.exe', win).includes('node.exe'));
+  assert.ok(commandCandidates('tool', win).some((n) => n.toLowerCase() === 'tool.cmd'), 'PATHEXT extensions are probed');
+  assert.deepEqual(commandCandidates('tool', { platform: 'linux', pathext: '.EXE' }), ['tool']);
+});
+
+test('setup: a directory on PATH is not a runnable command (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const binDir = join(home, 'bin');
+    mkdirSync(join(binDir, 'shadowed'), { recursive: true });
+    const env = { ...process.env, PATH: binDir, Path: binDir };
+    assert.equal(commandResolves('shadowed', env), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an entry whose keys are in a different order is still the same entry (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const same = { args: entry.args, command: entry.command };
+    writeHomeFile(home, ['.claude.json'], `${JSON.stringify({ mcpServers: { codemode: same } }, null, 2)}\n`);
+    const out = setupMcpEntries({ command, agents: ['claude'], homeDir: home });
+    assert.equal(out.results[0].status, 'up-to-date');
+    assert.equal(out.ok, true);
+    assert.equal(describeMcpEntry({ command, targetId: 'claude', homeDir: home }).status, 'ok');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a CRLF TOML config is reported ok right after --setup writes it (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    const original = 'model = "gpt-5"\r\n\r\n[mcp_servers.other]\r\ncommand = "other"\r\n';
+    const filePath = writeHomeFile(home, ['.codex', 'config.toml'], original);
+    const out = setupMcpEntries({ command, agents: ['codex'], homeDir: home });
+    assert.equal(out.results[0].status, 'added');
+    assert.ok(readFileSync(filePath, 'utf8').includes('\r\n'), 'CRLF must survive');
+    const described = describeMcpEntry({ command, targetId: 'codex', homeDir: home });
+    assert.equal(described.status, 'ok', '--doctor must not report differs after a successful write');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: a symlinked config is refused instead of being replaced (Gemini audit)', (t) => {
+  const home = makeHome();
+  try {
+    const real = writeHomeFile(home, ['dotfiles', 'claude.json'], '{\n  "mcpServers": {}\n}\n');
+    const link = join(home, '.claude.json');
+    try {
+      symlinkSync(real, link);
+    } catch {
+      t.skip('this host does not allow creating symlinks');
+      return;
+    }
+    const out = setupMcpEntries({ command, agents: ['claude'], homeDir: home, force: true });
+    assert.equal(out.results[0].status, 'symlink');
+    assert.equal(out.results[0].written, false);
+    assert.equal(statSync(link).isSymbolicLink(), true, 'the symlink must still be a symlink');
+    assert.equal(readFileSync(real, 'utf8'), '{\n  "mcpServers": {}\n}\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('setup: an unsupported agent does not make the whole run fail (Gemini audit)', () => {
+  const home = makeHome();
+  try {
+    mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
+    writeHomeFile(home, ['.config', 'opencode', 'opencode.jsonc'], '{}\n');
+    mkdirSync(join(home, '.pi'), { recursive: true });
+    const out = setupMcpEntries({ command, agents: ['all'], homeDir: home });
+    assert.equal(out.ok, true, 'ok:true means no actionable failure; opencode is reported, not failed');
+    assert.equal(out.results.find((r) => r.target === 'opencode').status, 'unsupported');
+    assert.equal(out.results.find((r) => r.target === 'pi').status, 'created');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

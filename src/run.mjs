@@ -14,7 +14,7 @@ import { mergeSignals } from './core.mjs';
 import { cacheKey, createCallCache } from './cache.mjs';import { VERSION } from './version.mjs';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.mjs';
 import { installSkill, renderSkill, runDoctor, SKILL_FILES, VALID_SKILLS_POLICIES } from './doctor.mjs';
-import { setupMcpEntries } from './setup.mjs';
+import { setupMcpEntries, SetupUsageError } from './setup.mjs';
 import { createMcpBridge, loadMcpConfig, parseMcpInlineSpec } from './mcp-client.mjs';
 import { createRegistry, createScopedTools, makeAllowMatcher, ToolCallError } from './tools.mjs';
 import {
@@ -405,6 +405,10 @@ export function parseCliArgs(argv, env = process.env) {
     if (opts.skillPath) {
       throw new Error('--skill-path cannot be combined with --setup (use --install-skill for skill files)');
     }
+    // These flags belong to --http / --serve-mcp; accepting them here would ignore them silently.
+    if (opts.httpHost !== null || opts.httpPort !== null || opts.allowRemote) {
+      throw new Error('--host / --port / --allow-remote require --http (or --serve-mcp --http), not --setup');
+    }
     return opts;
   }
   if (opts.setupAgents !== null && opts.mode !== 'setup') {
@@ -633,9 +637,14 @@ async function main() {
         dryRun: opts.validate,
       });
     } catch (e) {
+      // Only a caller mistake is a usage error; an unexpected failure must not print the usage
+      // text as if the command line were wrong.
       console.error(`[codemode] ${e instanceof Error ? e.message : String(e)}`);
-      printUsage();
-      process.exit(EXIT_CODES.USAGE_ERROR);
+      if (e instanceof SetupUsageError) {
+        printUsage();
+        process.exit(EXIT_CODES.USAGE_ERROR);
+      }
+      process.exit(EXIT_CODES.PROGRAM_ERROR);
     }
     console.log(safeJsonStringify(report, 2));
     process.exitCode = report.ok ? EXIT_CODES.OK : EXIT_CODES.PROGRAM_ERROR;

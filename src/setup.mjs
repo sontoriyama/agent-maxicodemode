@@ -5,9 +5,18 @@
 // foreign servers, foreign keys and (for JSON) the file's own indentation and line endings are
 // preserved, and an existing entry that differs is a conflict unless --force is passed.
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter as pathSeparator, dirname, join } from 'node:path';
+
+// A caller mistake (bad --agents) must not be reported as an internal failure, and the reverse.
+export class SetupUsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SetupUsageError';
+    this.code = 'SETUP_USAGE';
+  }
+}
 
 export const SERVER_NAME = 'codemode';
 export const DEFAULT_COMMAND = 'mcp-code-mode';
@@ -87,25 +96,54 @@ function detectIndent(text) {
   return match ? match[1] : '  ';
 }
 
+// Key order is not part of a JSON entry's meaning: `{command,args}` and `{args,command}` are the
+// same server, and comparing their serialisation would report a false conflict.
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
 function sameJson(a, b) {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return canonicalJson(a) === canonicalJson(b);
+}
+
+// The file names a bare command may have on Windows: the name as given (it may already carry
+// `.exe` or `.cmd`) plus every PATHEXT extension. Never drop the as-given form.
+export function commandCandidates(command, { platform = process.platform, pathext = process.env.PATHEXT } = {}) {
+  if (platform !== 'win32') return [command];
+  const exts = String(pathext ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);
+  const lower = String(command).toLowerCase();
+  // A name that already carries a PATHEXT extension is used exactly as given.
+  if (exts.some((ext) => lower.endsWith(ext.toLowerCase()))) return [command];
+  return [command, ...exts.map((ext) => `${command}${ext}`)];
+}
+
+function isRegularFile(target) {
+  try {
+    return statSync(target).isFile();
+  } catch {
+    return false;
+  }
 }
 
 // An MCP entry that points at a missing binary is a lie, so --setup checks the command first.
-// Absolute paths must exist; bare names are looked up on PATH (with PATHEXT on Windows).
+// Absolute paths must exist and be files; bare names must resolve to a file on PATH (a directory
+// with the same name is not a command).
 export function commandResolves(command, env = process.env) {
   if (!command) return false;
   if (command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command)) {
-    return existsSync(command);
+    return isRegularFile(command);
   }
   const pathVar = env.PATH ?? env.Path ?? '';
-  const exts = process.platform === 'win32'
-    ? ['', ...(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')].filter(Boolean)
-    : [''];
+  const names = commandCandidates(command, { platform: process.platform, pathext: env.PATHEXT });
   for (const dir of String(pathVar).split(pathSeparator).filter(Boolean)) {
-    for (const ext of exts) {
+    for (const name of names) {
       try {
-        if (existsSync(join(dir, `${command}${ext}`))) return true;
+        if (isRegularFile(join(dir, name))) return true;
       } catch {
         // An unreadable PATH entry is simply not a match.
       }
@@ -230,6 +268,11 @@ function tomlString(value) {
   return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+// The same table written with CRLF and read back with LF is the same table.
+function normalizeEol(text) {
+  return String(text).replace(/\r\n/g, '\n');
+}
+
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -284,7 +327,7 @@ function setupTomlTarget({ spec, filePath, text, entry, serverName, force, dryRu
     const rel = src.slice(afterHeader).search(/^\[/m);
     const end = rel === -1 ? src.length : afterHeader + rel;
     const current = src.slice(header.index, end);
-    if (current.trim() === block.trim()) {
+    if (normalizeEol(current).trim() === normalizeEol(block).trim()) {
       return { ok: true, status: 'up-to-date', written: false, ...base };
     }
     if (!force) {
@@ -357,7 +400,7 @@ export function resolveSetupTargets({ agents = null, homeDir = homedir() } = {})
   }
   const unknown = ids.filter((id) => !TARGET_BY_ID.has(id));
   if (unknown.length > 0) {
-    throw new Error(`unknown --agents value: ${unknown.join(', ')} (supported: all, ${KNOWN_MCP_TARGETS.map((t) => t.id).join(', ')})`);
+    throw new SetupUsageError(`unknown --agents value: ${unknown.join(', ')} (supported: all, ${KNOWN_MCP_TARGETS.map((t) => t.id).join(', ')})`);
   }
   return { targets: ids.map((id) => TARGET_BY_ID.get(id)), detected: false };
 }
@@ -411,6 +454,31 @@ export function setupMcpEntries({
         message: spec.unsupported,
       };
     }
+    try {
+      if (lstatSync(filePath).isSymbolicLink()) {
+        return {
+          ok: false,
+          status: 'symlink',
+          written: false,
+          target: spec.id,
+          label: spec.label,
+          path: filePath,
+          message: `refusing to write ${filePath}: it is a symbolic link (dotfile managers such as stow or chezmoi own the real file)`,
+        };
+      }
+    } catch (e) {
+      if (e?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          status: 'unreadable',
+          written: false,
+          target: spec.id,
+          label: spec.label,
+          path: filePath,
+          message: `could not inspect ${filePath}: ${e instanceof Error ? e.message : String(e)}`,
+        };
+      }
+    }
     let text;
     try {
       text = readText(filePath);
@@ -428,8 +496,9 @@ export function setupMcpEntries({
     const common = { spec, filePath, text, entry, serverName, force, dryRun };
     return spec.form === 'toml' ? setupTomlTarget(common) : setupJsonTarget(common);
   });
+  // Un agente no soportado se informa, pero no convierte en fallo una corrida correcta.
   return {
-    ok: results.every((r) => r.ok),
+    ok: results.every((r) => r.ok || r.status === 'unsupported'),
     ...header,
     ...(results.length === 0 ? { message: 'no known agent configuration was detected; pass --agents <csv> or --agents all' } : {}),
     results,
@@ -463,8 +532,8 @@ export function describeMcpEntry({
       `[mcp_servers.${serverName}]`,
       `command = ${tomlString(entry.command)}`,
       `args = [${entry.args.map(tomlString).join(', ')}]`,
-    ].join('\n');
-    if (current.trim() === expected.trim()) return { ...base, status: 'ok', entry };
+    ].join(text.includes('\r\n') ? '\r\n' : '\n');
+    if (normalizeEol(current).trim() === normalizeEol(expected).trim()) return { ...base, status: 'ok', entry };
     return { ...base, status: 'differs', entry, fix: `mcp-code-mode --setup --agents ${spec.id} --force` };
   }
   let root;
