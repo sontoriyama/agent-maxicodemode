@@ -311,9 +311,19 @@ test('setup: the CLI prints one JSON object and exits non-zero on a conflict (S2
   const home = makeHome();
   try {
     writeHomeFile(home, ['.claude.json'], '{\n  "mcpServers": { "codemode": { "command": "/old" } }\n}\n');
+    // The conflict is only reachable when the command we would write actually resolves. On a machine
+    // without the package installed globally (CI) this stopped earlier at `command-not-found`, so
+    // the test passed locally for the wrong reason: its stub now puts the command on PATH.
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const stub = join(binDir, process.platform === 'win32' ? 'mcp-code-mode.cmd' : 'mcp-code-mode');
+    writeFileSync(stub, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    // PATH holds the stub alone: the inherited PATH would still find a globally installed copy and
+    // hide a stub that never resolved, which is how the original version of this test lied.
+    const path = binDir;
     const run = spawnSync(process.execPath, [resolve('src/run.mjs'), '--setup', '--agents', 'claude'], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: home, USERPROFILE: home },
+      env: { ...process.env, HOME: home, USERPROFILE: home, PATH: path, Path: path },
     });
     assert.notEqual(run.status, 0);
     const report = JSON.parse(run.stdout);
