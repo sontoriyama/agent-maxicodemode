@@ -10,6 +10,7 @@
 //   node scripts/harness-probe.mjs --install-skill --bank C:/provesharneses
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installSkill } from '../src/doctor.mjs';
@@ -17,9 +18,10 @@ import { commandResolves, setupMcpEntries } from '../src/setup.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
-const DEFAULT_BANK = process.env.CODEMODE_HARNESS_BANK || 'C:/provesharneses';
+// Portable default: an absolute drive path would be created literally (`./C:/...`) on POSIX.
+const DEFAULT_BANK = process.env.CODEMODE_HARNESS_BANK || join(homedir(), 'provesharneses');
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = { mode: 'list', ids: [], bank: DEFAULT_BANK, timeoutMs: 240_000, manifest: null, promptFile: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -29,7 +31,14 @@ function parseArgs(argv) {
     else if (arg === '--install-skill') opts.mode = 'install-skill';
     else if (arg === '--bank') opts.bank = argv[++i];
     else if (arg.startsWith('--bank=')) opts.bank = arg.slice('--bank='.length);
-    else if (arg === '--timeout') opts.timeoutMs = Number(argv[++i]) * 1000;
+    else if (arg === '--timeout') {
+      const seconds = Number(argv[++i]);
+      // NaN silently disables spawnSync's timeout, which turns a typo into a hung probe.
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new Error(`--timeout requires a positive number of seconds (got ${argv[i] ?? 'nothing'})`);
+      }
+      opts.timeoutMs = seconds * 1000;
+    }
     else if (arg === '--manifest') opts.manifest = argv[++i];
     else if (arg === '--prompt-file') opts.promptFile = argv[++i];
     else if (arg === '--help' || arg === '-h') opts.mode = 'help';
@@ -68,8 +77,9 @@ function probeArgv(harness, prompt, { flatten }) {
 
 // cmd.exe treats | < > & as operators, so every argument is quoted and an embedded double quote
 // becomes an apostrophe: the probe prompt has no code in it, only prose.
-function quoteForCmd(text) {
-  return `"${String(text).replace(/"/g, "'")}"`;
+export function quoteForCmd(text) {
+  // `%%` is how cmd.exe passes a literal `%` through an argument: unescaped, `%VAR%` would expand.
+  return `"${String(text).replace(/"/g, "'").replace(/%/g, '%%')}"`;
 }
 
 function invocation(harness, args) {
@@ -192,7 +202,8 @@ function main() {
       timedOut: out.error?.code === 'ETIMEDOUT',
       stdout: String(out.stdout ?? ''),
       stderr: String(out.stderr ?? ''),
-      ...(out.error && !out.error.code ? { error: out.error.message } : {}),
+      // Recording only code-less errors hid ENOBUFS, EACCES and ENOENT behind exitCode: null.
+      ...(out.error ? { error: { message: out.error.message, code: out.error.code ?? null } } : {}),
     };
     writeRecord(opts.bank, runId, harness, record);
     summary.push({ ...record, stdout: undefined, stderr: undefined, ok: out.status === 0 });
@@ -205,9 +216,12 @@ function main() {
   return summary.every((s) => s.skipped || s.ok) ? 0 : 1;
 }
 
-try {
-  process.exitCode = main();
-} catch (e) {
-  console.error(`[harness-probe] ${e instanceof Error ? e.message : String(e)}`);
-  process.exitCode = 2;
+// Run only as a command: importing it (its own test does) must not execute a probe.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main();
+  } catch (e) {
+    console.error(`[harness-probe] ${e instanceof Error ? e.message : String(e)}`);
+    process.exitCode = 2;
+  }
 }

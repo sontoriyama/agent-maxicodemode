@@ -10,7 +10,7 @@ Tarea, en este orden:
 
 1. Comprobá si tenés disponible la herramienta `run_code` del servidor `codemode` (listá tus herramientas MCP o intentá llamarla).
 2. Si está disponible, llamala con un programa que devuelva la suma de los enteros de 1 a 100.
-3. Si está disponible, llamá otra vez con un programa que genere 40 000 caracteres de texto y devuelva solo los primeros 50, y después usá `read_spill` para leer un trozo del volcado.
+3. Si está disponible, llamá otra vez con un programa que genere 40 000 caracteres de texto y **devuelva 35 000** (el tope por defecto de `stdout` es 32 000, así que el sobre se trunca y el volcado se escribe), y después usá `read_spill` para leer un trozo de ese volcado.
 4. No instales nada ni modifiques configuración: si la herramienta no está, eso es un resultado válido y suficiente.
 
 Respondé exactamente en este formato, sin texto adicional antes ni después:
